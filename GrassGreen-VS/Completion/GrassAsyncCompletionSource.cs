@@ -16,6 +16,8 @@ namespace GrassGreen.VisualStudio.Completion
 {
     public class GrassAsyncCompletionSource : IAsyncCompletionSource
     {
+        private readonly ITextDocumentFactoryService _documentFactory;
+
         private static ImageElement CreateIcon(Microsoft.VisualStudio.Imaging.Interop.ImageMoniker moniker)
         {
             return new ImageElement(new ImageId(moniker.Guid, moniker.Id));
@@ -23,47 +25,63 @@ namespace GrassGreen.VisualStudio.Completion
 
         private static readonly ImageElement KeywordIcon = CreateIcon(KnownMonikers.IntellisenseKeyword);
         private static readonly ImageElement DirectiveIcon = CreateIcon(KnownMonikers.Module);
-        private static readonly ImageElement TypeIcon = CreateIcon(KnownMonikers.Type);
+        private static readonly ImageElement TypeIcon = CreateIcon(KnownMonikers.ClassPublic);
+        private static readonly ImageElement EnumIcon = CreateIcon(KnownMonikers.EnumerationPublic);
+        private static readonly ImageElement EnumItemIcon = CreateIcon(KnownMonikers.EnumerationItemPublic);
         private static readonly ImageElement FunctionIcon = CreateIcon(KnownMonikers.Method);
         private static readonly ImageElement VariableIcon = CreateIcon(KnownMonikers.LocalVariable);
         private static readonly ImageElement ConstantIcon = CreateIcon(KnownMonikers.Constant);
         private static readonly ImageElement StreamIcon = CreateIcon(KnownMonikers.Property);
         private static readonly ImageElement FieldIcon = CreateIcon(KnownMonikers.Field);
 
+        public GrassAsyncCompletionSource() : this(null)
+        {
+        }
+
+        public GrassAsyncCompletionSource(ITextDocumentFactoryService documentFactory)
+        {
+            _documentFactory = documentFactory;
+        }
+
         public CompletionStartData InitializeCompletion(CompletionTrigger trigger, SnapshotPoint triggerLocation, CancellationToken token)
         {
-            // 1. Never trigger inside strings or comments
             if (IsInsideStringOrComment(triggerLocation))
             {
                 return CompletionStartData.DoesNotParticipateInCompletion;
             }
 
-            // 2. Explicit manual invoke (Ctrl+Space) always participates
             if (trigger.Reason == CompletionTriggerReason.Invoke)
             {
                 SnapshotSpan span = FindApplicableSpan(triggerLocation);
                 return new CompletionStartData(CompletionParticipation.ProvidesItems, span);
             }
 
-            // 3. For typed characters, validate triggers strictly
             if (trigger.Reason == CompletionTriggerReason.Insertion)
             {
                 char ch = trigger.Character;
 
-                // Never popup on whitespace, Enter, Tab, semicolon, brackets, parentheses or commas
-                if (char.IsWhiteSpace(ch) || ch == ';' || ch == '{' || ch == '}' || ch == '(' || ch == ')' || ch == '[' || ch == ']' || ch == ',' || ch == ':')
+                if (char.IsWhiteSpace(ch) || ch == ';' || ch == '{' || ch == '}' || ch == '(' || ch == ')' || ch == '[' || ch == ']' || ch == ',')
                 {
                     return CompletionStartData.DoesNotParticipateInCompletion;
                 }
 
-                // Allowed triggers: letters, underscore, dot (for members), exclamation mark (for directives)
+                if (ch == ':')
+                {
+                    // Trigger on "::" for Enum::MEMBER
+                    if (triggerLocation.Position >= 2 && triggerLocation.Snapshot[triggerLocation.Position - 2] == ':')
+                    {
+                        SnapshotSpan span = FindApplicableSpan(triggerLocation);
+                        return new CompletionStartData(CompletionParticipation.ProvidesItems, span);
+                    }
+                    return CompletionStartData.DoesNotParticipateInCompletion;
+                }
+
                 if (char.IsLetter(ch) || ch == '_' || ch == '.' || ch == '!')
                 {
                     SnapshotSpan span = FindApplicableSpan(triggerLocation);
                     return new CompletionStartData(CompletionParticipation.ProvidesItems, span);
                 }
 
-                // Digits are only allowed when continuing an identifier (e.g. var1)
                 if (char.IsDigit(ch) && triggerLocation.Position > 1)
                 {
                     char prev = triggerLocation.Snapshot[triggerLocation.Position - 2];
@@ -77,13 +95,12 @@ namespace GrassGreen.VisualStudio.Completion
                 return CompletionStartData.DoesNotParticipateInCompletion;
             }
 
-            // Backspace / deletion: participate only if cursor touches an identifier, dot, or directive
             if (trigger.Reason == CompletionTriggerReason.Backspace || trigger.Reason == CompletionTriggerReason.Deletion)
             {
                 if (triggerLocation.Position > 0)
                 {
                     char prev = triggerLocation.Snapshot[triggerLocation.Position - 1];
-                    if (char.IsLetterOrDigit(prev) || prev == '_' || prev == '.' || prev == '!')
+                    if (char.IsLetterOrDigit(prev) || prev == '_' || prev == '.' || prev == '!' || prev == ':')
                     {
                         SnapshotSpan span = FindApplicableSpan(triggerLocation);
                         return new CompletionStartData(CompletionParticipation.ProvidesItems, span);
@@ -92,6 +109,21 @@ namespace GrassGreen.VisualStudio.Completion
             }
 
             return CompletionStartData.DoesNotParticipateInCompletion;
+        }
+
+        private string TryGetFilePath(ITextBuffer buffer)
+        {
+            try
+            {
+                if (_documentFactory != null && _documentFactory.TryGetTextDocument(buffer, out ITextDocument doc) && doc != null)
+                    return doc.FilePath;
+                if (buffer.Properties.TryGetProperty(typeof(ITextDocument), out ITextDocument propDoc) && propDoc != null)
+                    return propDoc.FilePath;
+            }
+            catch
+            {
+            }
+            return null;
         }
 
         public Task<CompletionContext> GetCompletionContextAsync(
@@ -104,10 +136,10 @@ namespace GrassGreen.VisualStudio.Completion
             var builder = ImmutableArray.CreateBuilder<CompletionItem>();
             ITextSnapshot snapshot = triggerLocation.Snapshot;
             ITextBuffer buffer = snapshot.TextBuffer;
+            string currentFilePath = TryGetFilePath(buffer);
 
-            // Retrieve or produce AST parse result
             GrassParseResult parseResult = null;
-            if (buffer.Properties.TryGetProperty("GrassLatestParseResult", out GrassParseResult res))
+            if (buffer.Properties.TryGetProperty("GrassLatestParseResult", out GrassParseResult res) && res != null)
             {
                 parseResult = res;
             }
@@ -115,131 +147,124 @@ namespace GrassGreen.VisualStudio.Completion
             {
                 var lexer = new GrassLexer(snapshot.GetText());
                 var tokens = lexer.Tokenize();
-                var parser = new GrassParser(tokens);
+                var parser = new GrassParser(tokens, currentFilePath);
                 parseResult = parser.Parse();
             }
 
-            // Check if member access (dot completion)
-            bool isDotAccess = false;
-            string targetObj = null;
+            WorkspaceIndexResult workspaceIndex = GrassWorkspaceSymbolIndex.Collect(currentFilePath);
+
+            // Detect member access ('.' or '::')
             int spanStart = applicableToSpan.Start.Position;
+            bool isDoubleColonAccess = spanStart >= 2 && snapshot[spanStart - 1] == ':' && snapshot[spanStart - 2] == ':';
+            bool isDotAccess = !isDoubleColonAccess && spanStart > 0 && snapshot[spanStart - 1] == '.';
 
-            if (spanStart > 0 && snapshot[spanStart - 1] == '.')
+            if (isDotAccess || isDoubleColonAccess)
             {
-                isDotAccess = true;
-                int dotPos = spanStart - 1;
-                int objEnd = dotPos;
-                while (objEnd > 0 && char.IsWhiteSpace(snapshot[objEnd - 1]))
-                {
-                    objEnd--;
-                }
-                int objStart = objEnd;
-                while (objStart > 0)
-                {
-                    char c = snapshot[objStart - 1];
-                    if (char.IsLetterOrDigit(c) || c == '_') objStart--;
-                    else break;
-                }
-                if (objEnd > objStart)
-                {
-                    targetObj = snapshot.GetText(objStart, objEnd - objStart);
-                }
-            }
-
-            // --- DOT MEMBER COMPLETION ---
-            if (isDotAccess)
-            {
-                AddMemberCompletions(builder, targetObj, parseResult, triggerLocation.Position);
+                int accessPos = isDoubleColonAccess ? spanStart - 2 : spanStart - 1;
+                ExtractReceiverExpression(snapshot, accessPos, out string targetObj, out bool isIndexedElement);
+                AddMemberCompletions(builder, targetObj, isIndexedElement, isDoubleColonAccess, parseResult, workspaceIndex, triggerLocation.Position);
                 return Task.FromResult(new CompletionContext(builder.ToImmutable()));
             }
 
-            // Check if typing a directive starting with '!'
-            bool isTypingDirective = applicableToSpan.Length > 0 && applicableToSpan.GetText().StartsWith("!");
+            bool isTypingDirective = applicableToSpan.Length > 0 && applicableToSpan.GetText().StartsWith("!", StringComparison.Ordinal);
 
-            // Determine active scope at caret position
             int caretPos = triggerLocation.Position;
-            string activeScope = "global";
-            GrassSymbol activeFunc = null;
+            GrassSymbol activeFunc = FindEnclosingFunction(parseResult, caretPos);
+            GrassSymbol activeStruct = FindEnclosingStruct(parseResult, caretPos);
 
+            var seenSymbols = new HashSet<string>(StringComparer.Ordinal);
+
+            // 1. Current buffer symbols (locals, params, class fields/methods, functions, classes, enums)
             if (parseResult?.Symbols != null)
             {
                 foreach (var sym in parseResult.Symbols)
                 {
-                    if (sym.Kind == GrassSymbolKind.Function && sym.BodyStart > 0 && sym.BodyEnd > 0)
-                    {
-                        if (caretPos >= sym.BodyStart && caretPos <= sym.BodyEnd)
-                        {
-                            activeScope = sym.Name;
-                            activeFunc = sym;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            // 1. User variables and parameters (Scope-Aware)
-            if (parseResult?.Symbols != null)
-            {
-                var seenSymbols = new HashSet<string>(StringComparer.Ordinal);
-
-                foreach (var sym in parseResult.Symbols)
-                {
-                    // Exclude symbols declared below cursor
-                    if (sym.Start >= caretPos) continue;
-
                     if (sym.Kind == GrassSymbolKind.Parameter)
                     {
-                        // Parameters of current function only
-                        if (activeFunc != null && sym.ScopeName == activeFunc.Name)
+                        if (sym.Start < caretPos && activeFunc != null && sym.ScopeName == activeFunc.Name && seenSymbols.Add(sym.Name))
                         {
-                            if (!seenSymbols.Add(sym.Name)) continue;
                             AddSymbolItem(builder, sym, "00_" + sym.Name, VariableIcon, "(parameter)");
                         }
                     }
                     else if (sym.Kind == GrassSymbolKind.Variable)
                     {
-                        if (activeFunc != null && sym.ScopeName == activeFunc.Name)
+                        if (sym.Start >= caretPos) continue;
+                        if (activeFunc != null && sym.ScopeName == activeFunc.Name && seenSymbols.Add(sym.Name))
                         {
-                            // Local variable of current function
-                            if (!seenSymbols.Add(sym.Name)) continue;
                             AddSymbolItem(builder, sym, "00_" + sym.Name, VariableIcon, "(local)");
                         }
-                        else if (sym.ScopeName == "global")
+                        else if (sym.ScopeName == "global" && seenSymbols.Add(sym.Name))
                         {
-                            // Global variable
-                            if (!seenSymbols.Add(sym.Name)) continue;
                             AddSymbolItem(builder, sym, "01_" + sym.Name, VariableIcon, "(global)");
                         }
-                        // Variables from other functions are strictly ignored!
                     }
-                }
-
-                // 2. User functions
-                foreach (var sym in parseResult.Symbols)
-                {
-                    if (sym.Kind == GrassSymbolKind.Function)
+                    else if (sym.Kind == GrassSymbolKind.Function && sym.ScopeName == "global")
                     {
-                        // Do not suggest main() inside main()
                         if (activeFunc != null && activeFunc.Name == "main" && sym.Name == "main") continue;
-                        if (!seenSymbols.Add(sym.Name)) continue;
-                        AddSymbolItem(builder, sym, "02_" + sym.Name, FunctionIcon, "()");
+                        if (seenSymbols.Add(sym.Name))
+                        {
+                            AddSymbolItem(builder, sym, "02_" + sym.Name, FunctionIcon, "()");
+                        }
                     }
-                }
-
-                // 3. User structs
-                foreach (var sym in parseResult.Symbols)
-                {
-                    if (sym.Kind == GrassSymbolKind.Struct)
+                    else if (sym.Kind == GrassSymbolKind.Struct)
                     {
-                        if (!seenSymbols.Add(sym.Name)) continue;
-                        AddSymbolItem(builder, sym, "03_" + sym.Name, TypeIcon, "(struct)");
+                        if (seenSymbols.Add(sym.Name))
+                        {
+                            AddSymbolItem(builder, sym, "03_" + sym.Name, TypeIcon, $"({sym.TypeName})");
+                        }
+                    }
+                    else if (sym.Kind == GrassSymbolKind.Enum)
+                    {
+                        if (seenSymbols.Add(sym.Name))
+                        {
+                            AddSymbolItem(builder, sym, "03_" + sym.Name, EnumIcon, "(enum)");
+                        }
                     }
                 }
             }
 
-            // 4. Primitive Types (03_)
+            // Inside a class/struct method, also suggest fields and methods of current class directly
+            if (activeStruct != null)
+            {
+                foreach (var f in activeStruct.Fields)
+                {
+                    if (seenSymbols.Add(f.Name))
+                    {
+                        var item = new CompletionItem(f.Name, this, FieldIcon, ImmutableArray<CompletionFilter>.Empty, $" (field) : {f.TypeName}", f.Name, "00_" + f.Name, f.Name, ImmutableArray<ImageElement>.Empty);
+                        item.Properties.AddProperty("GrassDescription", $"Поле {activeStruct.Name}: {f.TypeName} {f.Name}");
+                        builder.Add(item);
+                    }
+                }
+                foreach (var m in activeStruct.Methods)
+                {
+                    if (m.Name != activeStruct.Name && seenSymbols.Add(m.Name))
+                    {
+                        string p = string.Join(", ", m.Parameters);
+                        var item = new CompletionItem(m.Name, this, FunctionIcon, ImmutableArray<CompletionFilter>.Empty, $"({p}) : {m.ReturnType}", m.Name, "01_" + m.Name, m.Name, ImmutableArray<ImageElement>.Empty);
+                        item.Properties.AddProperty("GrassDescription", $"Метод {activeStruct.Name}: {m.GetSignature()}");
+                        builder.Add(item);
+                    }
+                }
+            }
+
+            // 2. Symbols from all *.grass files in project directory and C:\GrassGreen\stdlib\*.grass
+            foreach (var sym in workspaceIndex.Symbols)
+            {
+                if (!seenSymbols.Add(sym.Name)) continue;
+                if (sym.Kind == GrassSymbolKind.Function)
+                    AddSymbolItem(builder, sym, "02_" + sym.Name, FunctionIcon, "()");
+                else if (sym.Kind == GrassSymbolKind.Struct)
+                    AddSymbolItem(builder, sym, "03_" + sym.Name, TypeIcon, $"({sym.TypeName})");
+                else if (sym.Kind == GrassSymbolKind.Enum)
+                    AddSymbolItem(builder, sym, "03_" + sym.Name, EnumIcon, "(enum)");
+                else if (sym.Kind == GrassSymbolKind.Variable)
+                    AddSymbolItem(builder, sym, "01_" + sym.Name, VariableIcon, "(global)");
+            }
+
+            // 3. Primitive & built-in Types (03_)
             foreach (var ty in GrassLanguageData.Types)
             {
+                if (!seenSymbols.Add(ty)) continue;
                 var item = new CompletionItem(
                     displayText: ty,
                     source: this,
@@ -254,9 +279,10 @@ namespace GrassGreen.VisualStudio.Completion
                 builder.Add(item);
             }
 
-            // 5. Cleaned Keywords (04_)
+            // 4. Keywords (04_)
             foreach (var kw in GrassLanguageData.Keywords)
             {
+                if (!seenSymbols.Add(kw)) continue;
                 var item = new CompletionItem(
                     displayText: kw,
                     source: this,
@@ -267,13 +293,14 @@ namespace GrassGreen.VisualStudio.Completion
                     sortText: "04_" + kw,
                     filterText: kw,
                     attributeIcons: ImmutableArray<ImageElement>.Empty);
-                item.Properties.AddProperty("GrassDescription", $"Ключевое слово языка GrassGreen: {kw}");
+                item.Properties.AddProperty("GrassDescription", $"Ключевое слово GrassGreen: {kw}");
                 builder.Add(item);
             }
 
-            // 6. Streams (05_)
+            // 5. Streams (05_)
             foreach (var st in GrassLanguageData.Streams)
             {
+                if (!seenSymbols.Add(st)) continue;
                 var item = new CompletionItem(
                     displayText: st,
                     source: this,
@@ -288,12 +315,13 @@ namespace GrassGreen.VisualStudio.Completion
                 builder.Add(item);
             }
 
-            // 7. Built-in functions filtered by included modules or core (06_)
+            // 6. Built-in functions (core + included modules) (06_)
             HashSet<string> incMods = parseResult?.IncludedModules ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var fn in GrassLanguageData.BuiltinFunctions)
             {
                 if (fn.Module == "core" || GrassLanguageData.IsModuleIncluded(fn.Module, incMods))
                 {
+                    if (!seenSymbols.Add(fn.Name)) continue;
                     var item = new CompletionItem(
                         displayText: fn.Name,
                         source: this,
@@ -309,10 +337,12 @@ namespace GrassGreen.VisualStudio.Completion
                 }
             }
 
-            // 8. Directives (07_ normally, or 00_ if typing '!')
+            // 7. Directives (built-in + discovered *.grass in project & stdlib)
             string dirSortPrefix = isTypingDirective ? "00_" : "07_";
+            var seenDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var mod in GrassLanguageData.Modules)
             {
+                if (!seenDirs.Add(mod.Name)) continue;
                 var item = new CompletionItem(
                     displayText: mod.Name,
                     source: this,
@@ -326,10 +356,27 @@ namespace GrassGreen.VisualStudio.Completion
                 item.Properties.AddProperty("GrassDescription", $"Директива модуля GrassGreen:\n{mod.Name}\n\n{mod.Documentation}");
                 builder.Add(item);
             }
+            foreach (var discDir in workspaceIndex.DiscoveredDirectives)
+            {
+                if (!seenDirs.Add(discDir)) continue;
+                var item = new CompletionItem(
+                    displayText: discDir,
+                    source: this,
+                    icon: DirectiveIcon,
+                    filters: ImmutableArray<CompletionFilter>.Empty,
+                    suffix: " (file module)",
+                    insertText: discDir,
+                    sortText: dirSortPrefix + discDir,
+                    filterText: discDir,
+                    attributeIcons: ImmutableArray<ImageElement>.Empty);
+                item.Properties.AddProperty("GrassDescription", $"Модуль проекта / stdlib: {discDir}");
+                builder.Add(item);
+            }
 
-            // 9. Constants (08_)
+            // 8. Constants (08_)
             foreach (var c in GrassLanguageData.Constants)
             {
+                if (!seenSymbols.Add(c)) continue;
                 var item = new CompletionItem(
                     displayText: c,
                     source: this,
@@ -356,90 +403,269 @@ namespace GrassGreen.VisualStudio.Completion
             return Task.FromResult<object>(item.DisplayText);
         }
 
-        private void AddMemberCompletions(ImmutableArray<CompletionItem>.Builder builder, string targetObj, GrassParseResult parseResult, int caretPos = 0)
+        private static void ExtractReceiverExpression(ITextSnapshot snapshot, int accessPos, out string identifier, out bool isIndexedElement)
+        {
+            identifier = null;
+            isIndexedElement = false;
+
+            int end = accessPos;
+            while (end > 0 && char.IsWhiteSpace(snapshot[end - 1]))
+                end--;
+
+            if (end > 0 && snapshot[end - 1] == ']')
+            {
+                isIndexedElement = true;
+                int depth = 1;
+                end--;
+                while (end > 0 && depth > 0)
+                {
+                    if (snapshot[end - 1] == ']') depth++;
+                    else if (snapshot[end - 1] == '[') depth--;
+                    end--;
+                }
+                while (end > 0 && char.IsWhiteSpace(snapshot[end - 1]))
+                    end--;
+            }
+
+            int start = end;
+            while (start > 0 && (char.IsLetterOrDigit(snapshot[start - 1]) || snapshot[start - 1] == '_'))
+                start--;
+
+            if (end > start)
+                identifier = snapshot.GetText(start, end - start);
+        }
+
+        private static GrassSymbol FindEnclosingFunction(GrassParseResult parseResult, int caretPos)
+        {
+            if (parseResult?.Symbols == null) return null;
+            foreach (var sym in parseResult.Symbols)
+            {
+                if (sym.Kind == GrassSymbolKind.Function && sym.ScopeName == "global" && sym.BodyStart > 0 && sym.BodyEnd > 0)
+                {
+                    if (caretPos >= sym.BodyStart && caretPos <= sym.BodyEnd)
+                        return sym;
+                }
+            }
+            return null;
+        }
+
+        private static GrassSymbol FindEnclosingStruct(GrassParseResult parseResult, int caretPos)
+        {
+            if (parseResult?.Structs == null) return null;
+            foreach (var kvp in parseResult.Structs)
+            {
+                if (kvp.Value.BodyStart > 0 && kvp.Value.BodyEnd > 0 && caretPos >= kvp.Value.BodyStart && caretPos <= kvp.Value.BodyEnd)
+                    return kvp.Value;
+            }
+            return null;
+        }
+
+        private static GrassSymbol FindEnumDefinition(string enumName, GrassParseResult local, WorkspaceIndexResult workspace)
+        {
+            if (string.IsNullOrEmpty(enumName)) return null;
+            if (local?.Enums != null && local.Enums.TryGetValue(enumName, out var e1)) return e1;
+            if (workspace?.Enums != null && workspace.Enums.TryGetValue(enumName, out var e2)) return e2;
+            return null;
+        }
+
+        private static GrassSymbol FindStructDefinition(string structName, GrassParseResult local, WorkspaceIndexResult workspace)
+        {
+            if (string.IsNullOrEmpty(structName)) return null;
+            string clean = CleanTypeName(structName);
+            if (local?.Structs != null && local.Structs.TryGetValue(clean, out var s1)) return s1;
+            if (workspace?.Structs != null && workspace.Structs.TryGetValue(clean, out var s2)) return s2;
+            return null;
+        }
+
+        private static string CleanTypeName(string typeName)
+        {
+            if (string.IsNullOrEmpty(typeName)) return string.Empty;
+            string s = typeName.Trim().TrimEnd('*').Trim();
+            int nsIdx = s.LastIndexOf("::", StringComparison.Ordinal);
+            if (nsIdx >= 0) s = s.Substring(nsIdx + 2);
+            return s;
+        }
+
+        private static bool IsVectorType(string typeName, out string elemType)
+        {
+            elemType = null;
+            if (string.IsNullOrEmpty(typeName)) return false;
+            string clean = typeName.Trim().TrimEnd('*').Trim();
+            if (clean.Equals("array", StringComparison.OrdinalIgnoreCase) ||
+                clean.Equals("vec", StringComparison.OrdinalIgnoreCase) ||
+                clean.Equals("vector", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (clean.StartsWith("vec<", StringComparison.Ordinal) || clean.StartsWith("vector<", StringComparison.Ordinal))
+            {
+                int lt = clean.IndexOf('<');
+                int gt = clean.LastIndexOf('>');
+                if (lt >= 0 && gt > lt)
+                {
+                    elemType = clean.Substring(lt + 1, gt - lt - 1).Trim();
+                }
+                return true;
+            }
+            return false;
+        }
+
+        private static string ResolveVariableType(string varName, GrassParseResult local, WorkspaceIndexResult workspace, int caretPos)
+        {
+            if (string.IsNullOrEmpty(varName)) return null;
+
+            GrassSymbol enclosingStruct = FindEnclosingStruct(local, caretPos);
+            if (local?.Symbols != null)
+            {
+                // Prefer closest symbol in current function/scope before global
+                GrassSymbol match = null;
+                foreach (var s in local.Symbols)
+                {
+                    if ((s.Kind == GrassSymbolKind.Variable || s.Kind == GrassSymbolKind.Parameter) &&
+                        string.Equals(s.Name, varName, StringComparison.Ordinal) &&
+                        s.Start <= caretPos)
+                    {
+                        match = s;
+                    }
+                }
+                if (match != null) return match.TypeName;
+            }
+
+            if (enclosingStruct != null)
+            {
+                var field = enclosingStruct.Fields.Find(f => string.Equals(f.Name, varName, StringComparison.Ordinal));
+                if (field != null) return field.TypeName;
+            }
+
+            if (workspace?.Symbols != null)
+            {
+                foreach (var s in workspace.Symbols)
+                {
+                    if (s.Kind == GrassSymbolKind.Variable && string.Equals(s.Name, varName, StringComparison.Ordinal))
+                        return s.TypeName;
+                }
+            }
+
+            return null;
+        }
+
+        private void AddMemberCompletions(
+            ImmutableArray<CompletionItem>.Builder builder,
+            string targetObj,
+            bool isIndexedElement,
+            bool isDoubleColonAccess,
+            GrassParseResult parseResult,
+            WorkspaceIndexResult workspaceIndex,
+            int caretPos)
         {
             if (string.IsNullOrEmpty(targetObj)) return;
 
-            // 1. input.getline
+            // 1. Enum values: e.g. TokenType.NUMBER or TokenType::NUMBER
+            GrassSymbol enumDef = FindEnumDefinition(targetObj, parseResult, workspaceIndex);
+            if (enumDef != null)
+            {
+                for (int i = 0; i < enumDef.EnumValues.Count; i++)
+                {
+                    string valName = enumDef.EnumValues[i];
+                    var item = new CompletionItem(
+                        displayText: valName,
+                        source: this,
+                        icon: EnumItemIcon,
+                        filters: ImmutableArray<CompletionFilter>.Empty,
+                        suffix: $" ({enumDef.Name})",
+                        insertText: valName,
+                        sortText: $"00_{i:D4}_{valName}",
+                        filterText: valName,
+                        attributeIcons: ImmutableArray<ImageElement>.Empty);
+                    item.Properties.AddProperty("GrassDescription", $"Элемент перечисления {enumDef.Name}.{valName}");
+                    builder.Add(item);
+                }
+                return;
+            }
+
+            if (isDoubleColonAccess)
+                return;
+
+            // 2. input.getline
             if (targetObj.Equals("input", StringComparison.OrdinalIgnoreCase))
             {
-                var item = new CompletionItem(
-                    displayText: "getline",
-                    source: this,
-                    icon: FunctionIcon,
-                    filters: ImmutableArray<CompletionFilter>.Empty,
-                    suffix: "(prompt, target)",
-                    insertText: "getline",
-                    sortText: "00_getline",
-                    filterText: "getline",
-                    attributeIcons: ImmutableArray<ImageElement>.Empty);
+                var item = new CompletionItem("getline", this, FunctionIcon, ImmutableArray<CompletionFilter>.Empty, "(prompt, target)", "getline", "00_getline", "getline", ImmutableArray<ImageElement>.Empty);
                 item.Properties.AddProperty("GrassDescription", "input.getline(prompt, target_var)\nСчитывание строки целиком вместе с пробелами до нажатия Enter.");
                 builder.Add(item);
                 return;
             }
 
-            // 2. Check if targetObj is an array
-            bool isArray = false;
-            GrassSymbol varSym = parseResult?.Symbols?.Find(s => s.Name == targetObj);
-            if (varSym != null && varSym.TypeName.Equals("array", StringComparison.OrdinalIgnoreCase))
+            string resolvedType = ResolveVariableType(targetObj, parseResult, workspaceIndex, caretPos);
+
+            // Handle indexed element access: tokens[i]. -> unwrap vec<Token> to Token
+            if (isIndexedElement && IsVectorType(resolvedType, out string vecElem))
             {
-                isArray = true;
-            }
-            else if (targetObj.EndsWith("arr", StringComparison.OrdinalIgnoreCase) ||
-                     targetObj.EndsWith("list", StringComparison.OrdinalIgnoreCase) ||
-                     targetObj.EndsWith("items", StringComparison.OrdinalIgnoreCase))
-            {
-                isArray = true;
+                resolvedType = vecElem;
             }
 
-            if (isArray)
+            // 3. Vector methods (supports vec<T> and vec<T>* with auto-deref)
+            if (!isIndexedElement &&
+                (IsVectorType(resolvedType, out _) ||
+                 targetObj.EndsWith("arr", StringComparison.OrdinalIgnoreCase) ||
+                 targetObj.EndsWith("list", StringComparison.OrdinalIgnoreCase) ||
+                 targetObj.EndsWith("items", StringComparison.OrdinalIgnoreCase) ||
+                 targetObj.EndsWith("tokens", StringComparison.OrdinalIgnoreCase)))
             {
-                var pushItem = new CompletionItem("push", this, FunctionIcon, ImmutableArray<CompletionFilter>.Empty, "(val)", "push", "00_push", "push", ImmutableArray<ImageElement>.Empty);
-                pushItem.Properties.AddProperty("GrassDescription", "arr.push(val)\nДобавляет элемент val в конец динамического массива.");
-                builder.Add(pushItem);
-
-                var popItem = new CompletionItem("pop", this, FunctionIcon, ImmutableArray<CompletionFilter>.Empty, "()", "pop", "01_pop", "pop", ImmutableArray<ImageElement>.Empty);
-                popItem.Properties.AddProperty("GrassDescription", "arr.pop()\nУдаляет и возвращает последний элемент динамического массива.");
-                builder.Add(popItem);
-
-                var lenItem = new CompletionItem("len", this, FunctionIcon, ImmutableArray<CompletionFilter>.Empty, "()", "len", "02_len", "len", ImmutableArray<ImageElement>.Empty);
-                lenItem.Properties.AddProperty("GrassDescription", "arr.len()\nВозвращает текущую длину массива.");
-                builder.Add(lenItem);
+                int idx = 0;
+                foreach (var vm in GrassLanguageData.VecMethods)
+                {
+                    var item = new CompletionItem(
+                        displayText: vm.Name,
+                        source: this,
+                        icon: FunctionIcon,
+                        filters: ImmutableArray<CompletionFilter>.Empty,
+                        suffix: "()",
+                        insertText: vm.Name,
+                        sortText: $"0{idx}_{vm.Name}",
+                        filterText: vm.Name,
+                        attributeIcons: ImmutableArray<ImageElement>.Empty);
+                    item.Properties.AddProperty("GrassDescription", $"{vm.Signature}\n{vm.Documentation}");
+                    builder.Add(item);
+                    idx++;
+                }
                 return;
             }
 
-            // 3. Struct member completion
+            // 4. Class / Struct members (local, project, and stdlib)
+            GrassSymbol currentClass = FindEnclosingStruct(parseResult, caretPos);
             GrassSymbol structDef = null;
-            if (targetObj.Equals("this", StringComparison.Ordinal) || targetObj.Equals("this", StringComparison.OrdinalIgnoreCase))
+            bool allowPrivate = false;
+
+            if (targetObj.Equals("this", StringComparison.Ordinal))
             {
-                if (parseResult?.Structs != null)
-                {
-                    foreach (var kvp in parseResult.Structs)
-                    {
-                        if (caretPos >= kvp.Value.BodyStart && caretPos <= kvp.Value.BodyEnd)
-                        {
-                            structDef = kvp.Value;
-                            break;
-                        }
-                    }
-                }
+                structDef = currentClass;
+                allowPrivate = true;
             }
             else
             {
-                if (varSym != null && parseResult?.Structs != null && parseResult.Structs.TryGetValue(varSym.TypeName, out GrassSymbol foundStruct))
+                if (!string.IsNullOrEmpty(resolvedType))
                 {
-                    structDef = foundStruct;
+                    structDef = FindStructDefinition(resolvedType, parseResult, workspaceIndex);
                 }
-                else if (parseResult?.Structs != null && parseResult.Structs.TryGetValue(targetObj, out GrassSymbol directStruct))
+                if (structDef == null)
                 {
-                    structDef = directStruct;
+                    structDef = FindStructDefinition(targetObj, parseResult, workspaceIndex);
+                }
+                if (structDef != null && currentClass != null && string.Equals(structDef.Name, currentClass.Name, StringComparison.Ordinal))
+                {
+                    allowPrivate = true;
                 }
             }
 
             if (structDef != null)
             {
+                var seenMembers = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var f in structDef.Fields)
                 {
+                    if (!f.IsPublic && !allowPrivate) continue;
+                    if (!seenMembers.Add(f.Name)) continue;
+
                     var item = new CompletionItem(
                         displayText: f.Name,
                         source: this,
@@ -450,11 +676,16 @@ namespace GrassGreen.VisualStudio.Completion
                         sortText: "00_" + f.Name,
                         filterText: f.Name,
                         attributeIcons: ImmutableArray<ImageElement>.Empty);
-                    item.Properties.AddProperty("GrassDescription", $"Поле структуры {structDef.Name}: {f.TypeName} {f.Name}");
+                    item.Properties.AddProperty("GrassDescription", $"Поле {structDef.Name}: {f.TypeName} {f.Name}");
                     builder.Add(item);
                 }
+
                 foreach (var m in structDef.Methods)
                 {
+                    if (!m.IsPublic && !allowPrivate) continue;
+                    if (m.Name == structDef.Name) continue; // skip constructor
+                    if (!seenMembers.Add(m.Name)) continue;
+
                     string p = string.Join(", ", m.Parameters);
                     var item = new CompletionItem(
                         displayText: m.Name,
@@ -463,58 +694,11 @@ namespace GrassGreen.VisualStudio.Completion
                         filters: ImmutableArray<CompletionFilter>.Empty,
                         suffix: $"({p}) : {m.ReturnType}",
                         insertText: m.Name,
-                        sortText: "00_" + m.Name,
+                        sortText: "01_" + m.Name,
                         filterText: m.Name,
                         attributeIcons: ImmutableArray<ImageElement>.Empty);
-                    item.Properties.AddProperty("GrassDescription", $"Метод структуры {structDef.Name}: {m.GetSignature()}");
+                    item.Properties.AddProperty("GrassDescription", $"Метод {structDef.Name}: {m.GetSignature()}");
                     builder.Add(item);
-                }
-                return;
-            }
-
-            // Fallback: if struct type is not statically determined but structs exist in file, offer their fields & methods
-            if (parseResult?.Structs != null && parseResult.Structs.Count > 0)
-            {
-                var seen = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var kvp in parseResult.Structs)
-                {
-                    foreach (var f in kvp.Value.Fields)
-                    {
-                        if (seen.Add(f.Name))
-                        {
-                            var item = new CompletionItem(
-                                displayText: f.Name,
-                                source: this,
-                                icon: FieldIcon,
-                                filters: ImmutableArray<CompletionFilter>.Empty,
-                                suffix: $" : {f.TypeName} ({kvp.Key})",
-                                insertText: f.Name,
-                                sortText: "00_" + f.Name,
-                                filterText: f.Name,
-                                attributeIcons: ImmutableArray<ImageElement>.Empty);
-                            item.Properties.AddProperty("GrassDescription", $"Поле структуры {kvp.Key}: {f.TypeName} {f.Name}");
-                            builder.Add(item);
-                        }
-                    }
-                    foreach (var m in kvp.Value.Methods)
-                    {
-                        if (seen.Add(m.Name))
-                        {
-                            string p = string.Join(", ", m.Parameters);
-                            var item = new CompletionItem(
-                                displayText: m.Name,
-                                source: this,
-                                icon: FunctionIcon,
-                                filters: ImmutableArray<CompletionFilter>.Empty,
-                                suffix: $"({p}) : {m.ReturnType} ({kvp.Key})",
-                                insertText: m.Name,
-                                sortText: "00_" + m.Name,
-                                filterText: m.Name,
-                                attributeIcons: ImmutableArray<ImageElement>.Empty);
-                            item.Properties.AddProperty("GrassDescription", $"Метод структуры {kvp.Key}: {m.GetSignature()}");
-                            builder.Add(item);
-                        }
-                    }
                 }
             }
         }
@@ -542,7 +726,6 @@ namespace GrassGreen.VisualStudio.Completion
             int col = point.Position - line.Start.Position;
             if (col > lineText.Length) col = lineText.Length;
 
-            // Check single line comment
             int commentIdx = lineText.IndexOf("//", StringComparison.Ordinal);
             if (commentIdx >= 0 && commentIdx < col)
             {
@@ -555,7 +738,6 @@ namespace GrassGreen.VisualStudio.Completion
                 if (!inQuotesBefore) return true;
             }
 
-            // Check quotation parity before caret
             bool insideQuote = false;
             for (int i = 0; i < col; i++)
             {
@@ -564,9 +746,7 @@ namespace GrassGreen.VisualStudio.Completion
                     insideQuote = !insideQuote;
                 }
             }
-            if (insideQuote) return true;
-
-            return false;
+            return insideQuote;
         }
 
         private SnapshotSpan FindApplicableSpan(SnapshotPoint point)
@@ -574,24 +754,20 @@ namespace GrassGreen.VisualStudio.Completion
             ITextSnapshot snapshot = point.Snapshot;
             int pos = point.Position;
 
-            // If cursor is right after '.', the member prefix is empty
             if (pos > 0 && snapshot[pos - 1] == '.')
-            {
                 return new SnapshotSpan(snapshot, pos, 0);
-            }
+
+            if (pos >= 2 && snapshot[pos - 1] == ':' && snapshot[pos - 2] == ':')
+                return new SnapshotSpan(snapshot, pos, 0);
 
             int start = pos;
             while (start > 0)
             {
                 char ch = snapshot[start - 1];
                 if (char.IsLetterOrDigit(ch) || ch == '_' || ch == '!' || ch == '-')
-                {
                     start--;
-                }
                 else
-                {
                     break;
-                }
             }
 
             int end = pos;
@@ -599,13 +775,9 @@ namespace GrassGreen.VisualStudio.Completion
             {
                 char ch = snapshot[end];
                 if (char.IsLetterOrDigit(ch) || ch == '_' || ch == '!' || ch == '-')
-                {
                     end++;
-                }
                 else
-                {
                     break;
-                }
             }
 
             return new SnapshotSpan(snapshot, Span.FromBounds(start, end));

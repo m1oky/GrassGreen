@@ -353,11 +353,16 @@ namespace grass::codegen {
                             if (inst->type->element_type->is_struct()) {
                                 bytes = static_cast<uint32_t>(inst->type->element_type->size());
                                 if (bytes == 0) bytes = 8;
+                            } else {
+                                uint64_t esz = inst->type->element_type->size();
+                                if (esz > bytes) bytes = static_cast<uint32_t>(esz);
                             }
                         }
-                        alloca_stack_cursor = (alloca_stack_cursor + 15) & ~15;
+                        if (inst->alloca_count > 1) {
+                            bytes *= inst->alloca_count;
+                        }
+                        alloca_stack_cursor = (alloca_stack_cursor + bytes + 15) & ~15;
                         alloca_offsets[inst->result_id] = alloca_stack_cursor;
-                        alloca_stack_cursor += bytes;
                     }
                 }
             }

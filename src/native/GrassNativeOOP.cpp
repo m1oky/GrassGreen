@@ -43,6 +43,7 @@ namespace grass::native {
         current_class_.name = name;
         current_class_.is_class = false;
         current_class_.has_vtable = false;
+        current_class_.ir_struct_type = module_.context.get_struct_type(name, {}, {});
     }
 
     void GrassNativeOOP::begin_class(const std::string& name, const std::string& base_class) {
@@ -51,6 +52,7 @@ namespace grass::native {
         current_class_.name = name;
         current_class_.base_name = base_class;
         current_class_.is_class = true;
+        current_class_.ir_struct_type = module_.context.get_struct_type(name, {}, {});
 
         if (!base_class.empty()) {
             auto b_it = classes_.find(base_class);
@@ -97,7 +99,8 @@ namespace grass::native {
                                     const std::vector<ir::IRType*>& param_types,
                                     const std::vector<std::string>& param_names,
                                     bool is_virtual,
-                                    bool is_override) {
+                                    bool is_override,
+                                    bool is_static) {
         if (!is_building_) return;
         OOPMethod m;
         m.name = method_name;
@@ -105,7 +108,8 @@ namespace grass::native {
         m.return_type = return_type ? return_type : module_.context.get_void_type();
         m.param_types = param_types;
         m.param_names = param_names;
-        m.is_virtual = is_virtual || is_override;
+        m.is_static = is_static;
+        m.is_virtual = is_static ? false : (is_virtual || is_override);
         m.is_override = is_override;
 
         if (m.is_virtual) {
@@ -230,15 +234,26 @@ namespace grass::native {
             current_class_.methods.push_back(m);
         }
 
-        // Build IR struct type
-        std::vector<ir::IRType*> f_types;
-        std::vector<std::string> f_names;
-        for (const auto& f : current_class_.fields) {
-            f_types.push_back(f.type);
-            f_names.push_back(f.name);
+        // Populate IR struct type (reusing forward-declared struct type if present)
+        ir::IRType* st = current_class_.ir_struct_type;
+        if (!st) {
+            std::vector<ir::IRType*> f_types;
+            std::vector<std::string> f_names;
+            for (const auto& f : current_class_.fields) {
+                f_types.push_back(f.type);
+                f_names.push_back(f.name);
+            }
+            st = module_.context.get_struct_type(current_class_.name, f_types, f_names);
+        } else {
+            st->struct_fields.clear();
+            for (const auto& f : current_class_.fields) {
+                ir::StructField sf;
+                sf.name = f.name;
+                sf.type = f.type;
+                sf.offset = f.offset;
+                st->struct_fields.push_back(sf);
+            }
         }
-
-        ir::IRType* st = module_.context.get_struct_type(current_class_.name, f_types, f_names);
         st->cached_size = total;
         st->cached_align = max_align;
         for (size_t i = 0; i < current_class_.fields.size(); ++i) {
@@ -254,6 +269,9 @@ namespace grass::native {
     }
 
     const OOPClassDef* GrassNativeOOP::get_class(const std::string& name) const {
+        if (is_building_ && current_class_.name == name) {
+            return &current_class_;
+        }
         auto it = classes_.find(name);
         if (it != classes_.end()) {
             return &it->second;
@@ -262,7 +280,7 @@ namespace grass::native {
     }
 
     bool GrassNativeOOP::has_class(const std::string& name) const {
-        return classes_.find(name) != classes_.end();
+        return (is_building_ && current_class_.name == name) || classes_.find(name) != classes_.end();
     }
 
     ir::ValueId GrassNativeOOP::emit_field_gep(ir::IRBuilder& builder,
@@ -315,8 +333,10 @@ namespace grass::native {
         if (!md) return nullptr;
 
         ir::IRFunction* fn = module_.create_function(md->mangled_name, md->return_type);
-        ir::IRType* this_type = module_.context.get_ptr_type(cd->ir_struct_type);
-        fn->add_argument("this", this_type);
+        if (!md->is_static) {
+            ir::IRType* this_type = module_.context.get_ptr_type(cd->ir_struct_type);
+            fn->add_argument("this", this_type);
+        }
 
         for (size_t i = 0; i < md->param_types.size(); ++i) {
             std::string pname = (i < md->param_names.size() && !md->param_names[i].empty())
@@ -337,6 +357,10 @@ namespace grass::native {
         if (!cd) return ir::kInvalidValueId;
         const OOPMethod* md = cd->find_method(method_name);
         if (!md) return ir::kInvalidValueId;
+
+        if (md->is_static) {
+            return builder.create_call(md->mangled_name, md->return_type, user_args, name);
+        }
 
         if (md->is_virtual) {
             return emit_call_virtual(builder, instance_ptr, class_name, method_name, user_args, name);

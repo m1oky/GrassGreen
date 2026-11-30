@@ -596,6 +596,119 @@ namespace grass::backend {
             ctx.append_function("grass_print_double", code, rels);
         }
 
+        // 13. grass_str_eq(a, b) -> int64_t (1 if equal, 0 otherwise)
+        if (ctx.needed_symbols.count("grass_str_eq") > 0 && ctx.defined_symbols.count("grass_str_eq") == 0) {
+            std::vector<uint8_t> code;
+            auto emit = [&](std::initializer_list<uint8_t> b) { code.insert(code.end(), b); };
+            emit({0x48, 0x39, 0xD1});                                     // cmp rcx, rdx
+            emit({0x75, 0x00}); size_t jne_diff = code.size() - 1;        // jne .check_null
+            size_t ret_true = code.size();
+            emit({0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3});                   // mov eax, 1; ret
+            size_t check_null = code.size();
+            code[jne_diff] = static_cast<uint8_t>(check_null - (jne_diff + 1));
+            emit({0x48, 0x85, 0xC9});                                     // test rcx, rcx
+            emit({0x74, 0x00}); size_t jz_a = code.size() - 1;            // jz .ret_false
+            emit({0x48, 0x85, 0xD2});                                     // test rdx, rdx
+            emit({0x74, 0x00}); size_t jz_b = code.size() - 1;            // jz .ret_false
+            emit({0x45, 0x31, 0xC0});                                     // xor r8d, r8d
+            size_t loop_top = code.size();
+            emit({0x42, 0x8A, 0x04, 0x01});                               // mov al, [rcx + r8]
+            emit({0x42, 0x3A, 0x04, 0x02});                               // cmp al, [rdx + r8]
+            emit({0x75, 0x00}); size_t jne_loop = code.size() - 1;        // jne .ret_false
+            emit({0x84, 0xC0});                                           // test al, al
+            int8_t rel_true = static_cast<int8_t>(static_cast<int>(ret_true) - static_cast<int>(code.size() + 2));
+            emit({0x74, static_cast<uint8_t>(rel_true)});                 // jz .ret_true
+            emit({0x49, 0xFF, 0xC0});                                     // inc r8
+            int8_t back_loop = static_cast<int8_t>(static_cast<int>(loop_top) - static_cast<int>(code.size() + 2));
+            emit({0xEB, static_cast<uint8_t>(back_loop)});                // jmp .loop_top
+            size_t ret_false = code.size();
+            code[jz_a] = static_cast<uint8_t>(ret_false - (jz_a + 1));
+            code[jz_b] = static_cast<uint8_t>(ret_false - (jz_b + 1));
+            code[jne_loop] = static_cast<uint8_t>(ret_false - (jne_loop + 1));
+            emit({0x31, 0xC0, 0xC3});                                     // xor eax, eax; ret
+            std::vector<RelocEntry> rels;
+            ctx.append_function("grass_str_eq", code, rels);
+        }
+
+        // 14. grass_str_concat(a, b) -> char* (heap allocated via grass_alloc)
+        if (ctx.needed_symbols.count("grass_str_concat") > 0 && ctx.defined_symbols.count("grass_str_concat") == 0) {
+            std::vector<uint8_t> code;
+            auto emit = [&](std::initializer_list<uint8_t> b) { code.insert(code.end(), b); };
+            emit({0x53, 0x56, 0x57, 0x41, 0x54});                         // push rbx; push rsi; push rdi; push r12
+            emit({0x48, 0x83, 0xEC, 0x28});                               // sub rsp, 40
+            emit({0x48, 0x89, 0xCB});                                     // mov rbx, rcx (a)
+            emit({0x48, 0x89, 0xD6});                                     // mov rsi, rdx (b)
+            emit({0x31, 0xFF});                                           // xor edi, edi (len_a)
+            emit({0x48, 0x85, 0xDB});                                     // test rbx, rbx
+            emit({0x74, 0x00}); size_t jz_la = code.size() - 1;           // jz .la_done
+            size_t la_loop = code.size();
+            emit({0x80, 0x3C, 0x3B, 0x00});                               // cmp byte ptr [rbx + rdi], 0
+            emit({0x74, 0x00}); size_t je_la = code.size() - 1;           // je .la_done
+            emit({0x48, 0xFF, 0xC7});                                     // inc rdi
+            int8_t back_la = static_cast<int8_t>(static_cast<int>(la_loop) - static_cast<int>(code.size() + 2));
+            emit({0xEB, static_cast<uint8_t>(back_la)});                  // jmp .la_loop
+            size_t la_done = code.size();
+            code[jz_la] = static_cast<uint8_t>(la_done - (jz_la + 1));
+            code[je_la] = static_cast<uint8_t>(la_done - (je_la + 1));
+
+            emit({0x45, 0x31, 0xE4});                                     // xor r12d, r12d (len_b)
+            emit({0x48, 0x85, 0xF6});                                     // test rsi, rsi
+            emit({0x74, 0x00}); size_t jz_lb = code.size() - 1;           // jz .lb_done
+            size_t lb_loop = code.size();
+            emit({0x42, 0x80, 0x3C, 0x26, 0x00});                         // cmp byte ptr [rsi + r12], 0
+            emit({0x74, 0x00}); size_t je_lb = code.size() - 1;           // je .lb_done
+            emit({0x49, 0xFF, 0xC4});                                     // inc r12
+            int8_t back_lb = static_cast<int8_t>(static_cast<int>(lb_loop) - static_cast<int>(code.size() + 2));
+            emit({0xEB, static_cast<uint8_t>(back_lb)});                  // jmp .lb_loop
+            size_t lb_done = code.size();
+            code[jz_lb] = static_cast<uint8_t>(lb_done - (jz_lb + 1));
+            code[je_lb] = static_cast<uint8_t>(lb_done - (je_lb + 1));
+
+            emit({0x4A, 0x8D, 0x4C, 0x27, 0x01});                         // lea rcx, [rdi + r12 + 1]
+            size_t rel_alloc = code.size() + 1;
+            emit({0xE8, 0x00, 0x00, 0x00, 0x00});                         // call grass_alloc
+            emit({0x48, 0x85, 0xC0});                                     // test rax, rax
+            emit({0x74, 0x00}); size_t jz_oom = code.size() - 1;          // jz .done
+
+            emit({0x31, 0xC9});                                           // xor ecx, ecx
+            emit({0x48, 0x85, 0xFF});                                     // test rdi, rdi
+            emit({0x74, 0x00}); size_t jz_ca = code.size() - 1;           // jz .ca_done
+            size_t ca_loop = code.size();
+            emit({0x8A, 0x14, 0x0B});                                     // mov dl, [rbx + rcx]
+            emit({0x88, 0x14, 0x08});                                     // mov [rax + rcx], dl
+            emit({0x48, 0xFF, 0xC1});                                     // inc rcx
+            emit({0x48, 0x39, 0xF9});                                     // cmp rcx, rdi
+            int8_t back_ca = static_cast<int8_t>(static_cast<int>(ca_loop) - static_cast<int>(code.size() + 2));
+            emit({0x72, static_cast<uint8_t>(back_ca)});                  // jb .ca_loop
+            size_t ca_done = code.size();
+            code[jz_ca] = static_cast<uint8_t>(ca_done - (jz_ca + 1));
+
+            emit({0x4C, 0x8D, 0x04, 0x38});                               // lea r8, [rax + rdi]
+            emit({0x31, 0xC9});                                           // xor ecx, ecx
+            emit({0x4D, 0x85, 0xE4});                                     // test r12, r12
+            emit({0x74, 0x00}); size_t jz_cb = code.size() - 1;           // jz .cb_done
+            size_t cb_loop = code.size();
+            emit({0x8A, 0x14, 0x0E});                                     // mov dl, [rsi + rcx]
+            emit({0x41, 0x88, 0x14, 0x08});                               // mov [r8 + rcx], dl
+            emit({0x48, 0xFF, 0xC1});                                     // inc rcx
+            emit({0x4C, 0x39, 0xE1});                                     // cmp rcx, r12
+            int8_t back_cb = static_cast<int8_t>(static_cast<int>(cb_loop) - static_cast<int>(code.size() + 2));
+            emit({0x72, static_cast<uint8_t>(back_cb)});                  // jb .cb_loop
+            size_t cb_done = code.size();
+            code[jz_cb] = static_cast<uint8_t>(cb_done - (jz_cb + 1));
+            emit({0x43, 0xC6, 0x04, 0x20, 0x00});                         // mov byte ptr [r8 + r12], 0
+
+            size_t done = code.size();
+            code[jz_oom] = static_cast<uint8_t>(done - (jz_oom + 1));
+            emit({0x48, 0x83, 0xC4, 0x28});                               // add rsp, 40
+            emit({0x41, 0x5C, 0x5F, 0x5E, 0x5B, 0xC3});                   // pop r12; pop rdi; pop rsi; pop rbx; ret
+
+            std::vector<RelocEntry> rels = {
+                { SectionKind::Text, static_cast<uint32_t>(rel_alloc), "grass_alloc", RelocType::Rel32, -4 }
+            };
+            ctx.append_function("grass_str_concat", code, rels);
+        }
+
 
     }
 

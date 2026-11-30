@@ -14,6 +14,7 @@ enum class SemaTypeKind {
     Void,
     Int,
     Float,
+    Char,
     Bool,
     String,
     Pointer,
@@ -37,6 +38,7 @@ struct SemaType {
     static const SemaType& Void() { static const SemaType t(SemaTypeKind::Void); return t; }
     static const SemaType& Int() { static const SemaType t(SemaTypeKind::Int); return t; }
     static const SemaType& Float() { static const SemaType t(SemaTypeKind::Float); return t; }
+    static const SemaType& Char() { static const SemaType t(SemaTypeKind::Char); return t; }
     static const SemaType& Bool() { static const SemaType t(SemaTypeKind::Bool); return t; }
     static const SemaType& String() { static const SemaType t(SemaTypeKind::String); return t; }
     static const SemaType& Any() { static const SemaType t(SemaTypeKind::Any); return t; }
@@ -66,8 +68,9 @@ struct SemaType {
     }
 
     bool is_pointer() const { return kind == SemaTypeKind::Pointer || pointer_depth > 0; }
-    bool is_numeric() const { return (kind == SemaTypeKind::Int || kind == SemaTypeKind::Float) && !is_pointer(); }
-    bool is_integral() const { return kind == SemaTypeKind::Int && !is_pointer(); }
+    bool is_numeric() const { return (kind == SemaTypeKind::Int || kind == SemaTypeKind::Float || kind == SemaTypeKind::Char) && !is_pointer(); }
+    bool is_integral() const { return (kind == SemaTypeKind::Int || kind == SemaTypeKind::Char) && !is_pointer(); }
+    bool is_char() const { return kind == SemaTypeKind::Char && !is_pointer(); }
     bool is_bool() const { return kind == SemaTypeKind::Bool && !is_pointer(); }
     bool is_void() const { return kind == SemaTypeKind::Void && !is_pointer(); }
     bool is_string() const { return kind == SemaTypeKind::String && !is_pointer(); }
@@ -90,6 +93,14 @@ struct SemaType {
     }
 
     bool is_assignable_to(const SemaType& target, bool strict = false) const {
+        auto is_char_ptr = [](const SemaType& t) {
+            return t.kind == SemaTypeKind::Pointer && t.pointer_depth == 1 &&
+                   t.element_type && t.element_type->kind == SemaTypeKind::Char;
+        };
+        if ((kind == SemaTypeKind::String && is_char_ptr(target)) ||
+            (target.kind == SemaTypeKind::String && is_char_ptr(*this))) {
+            return true;
+        }
         if (strict) {
             if (target.is_pointer() && !is_pointer()) {
                 if (kind == SemaTypeKind::Pointer && (name == "void" || name == "nullptr")) return true;
@@ -104,12 +115,15 @@ struct SemaType {
                 if (target.name == "void" || name == "void" || name == "nullptr" || equals(target)) return true;
                 return false;
             }
-            if (target.kind == SemaTypeKind::Float && kind == SemaTypeKind::Int) return true;
+            if (target.kind == SemaTypeKind::Float && (kind == SemaTypeKind::Int || kind == SemaTypeKind::Char)) return true;
+            if ((target.kind == SemaTypeKind::Char && kind == SemaTypeKind::Int) ||
+                (target.kind == SemaTypeKind::Int && kind == SemaTypeKind::Char)) return true;
             if (kind == target.kind && pointer_depth == target.pointer_depth) return true;
             return equals(target);
         }
         if (kind == target.kind && pointer_depth == target.pointer_depth) {
-            if (kind == SemaTypeKind::Int || kind == SemaTypeKind::Float || kind == SemaTypeKind::Bool || kind == SemaTypeKind::Void || kind == SemaTypeKind::String) return true;
+            if (kind == SemaTypeKind::Int || kind == SemaTypeKind::Float || kind == SemaTypeKind::Char ||
+                kind == SemaTypeKind::Bool || kind == SemaTypeKind::Void || kind == SemaTypeKind::String) return true;
         }
         if (target.is_any() || is_any()) return true;
         if (target.is_unknown() || is_unknown()) return true;
@@ -135,6 +149,7 @@ struct SemaType {
             case SemaTypeKind::Void: s = "void"; break;
             case SemaTypeKind::Int: s = "int"; break;
             case SemaTypeKind::Float: s = "float"; break;
+            case SemaTypeKind::Char: s = "char"; break;
             case SemaTypeKind::Bool: s = "bool"; break;
             case SemaTypeKind::String: s = "string"; break;
             case SemaTypeKind::Pointer:
@@ -157,6 +172,7 @@ struct VariableSymbol {
     SemaType type;
     SourceLocation loc;
     bool is_const = false;
+    bool is_final = false;
     bool is_initialized = false;
 };
 
@@ -170,6 +186,8 @@ struct FunctionSymbol {
     bool is_method = false;
     bool is_variadic = false;
     bool is_destructor = false;
+    bool is_constructor = false;
+    bool is_static = false;
     std::string struct_name;
 };
 
@@ -183,8 +201,12 @@ struct StructSymbol {
     std::vector<FunctionSymbol> constructors;
     SourceLocation loc;
     std::string base_class;
+    bool is_final = false;
     bool has_destructor = false;
     bool has_explicit_destructor = false;
+    std::unordered_set<std::string> final_fields;
+    std::unordered_set<std::string> initialized_final_fields;
+    std::unordered_set<std::string> static_fields;
 };
 
 struct EnumSymbol {
@@ -267,6 +289,7 @@ private:
     Scope* current_scope_ = nullptr;
     const FunctionSymbol* current_function_ = nullptr;
     const StructSymbol* current_struct_ = nullptr;
+    std::unordered_set<std::string> ctor_assigned_final_fields_;
     std::vector<SemaDiagnostic> diagnostics_;
 
     bool strict_mode_ = false;
@@ -284,6 +307,7 @@ private:
     void registerBuiltinsMedia();
     void registerBuiltinsSys();
     SemaType resolveType(const std::string& type_name, int ptr_depth = 0, const SourceLocation& loc = {});
+    bool isAssignableTo(const SemaType& src, const SemaType& target) const;
 
     std::string currentNamespace() const;
     std::string qualifyName(const std::string& name) const;
@@ -301,6 +325,7 @@ private:
     void checkUsingDecl(const UsingDeclAST* u);
 
     void checkStmt(const StmtAST* stmt);
+    bool checkMutableTarget(const ExprAST* target, const SourceLocation& loc, bool is_plain_assign = false);
     void checkBlockStmt(const BlockStmtAST* block);
     void checkVarDeclStmt(const VarDeclStmtAST* vdecl);
     void checkAssignStmt(const AssignStmtAST* assign);

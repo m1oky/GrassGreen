@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="utf-8"?>
+<CommandTable xmlns="http://schemas.microsoft.com/VisualStudio/2005-10-18/CommandTable" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <Extern href="stdidcmd.h"/>
+  <Extern href="vsshlids.h"/>
+  <Include href="KnownImageIds.vsct"/>
+
+  <Commands package="guidGrassGreenPkg">
+    <Menus>
+      <Menu guid="guidGrassGreenCmdSet" id="GrassGreenToolbar" priority="0x0100" type="Toolbar">
+        <Strings>
+          <ButtonText>GrassGreen</ButtonText>
+        </Strings>
+      </Menu>
+    </Menus>
+
+    <Groups>
+      <Group guid="guidGrassGreenCmdSet" id="GrassGreenBuildMenuGroup" priority="0x0600">
+        <Parent guid="guidSHLMainMenu" id="IDM_VS_MENU_BUILD"/>
+      </Group>
+      <Group guid="guidGrassGreenCmdSet" id="GrassGreenToolsMenuGroup" priority="0x0600">
+        <Parent guid="guidSHLMainMenu" id="IDM_VS_MENU_TOOLS"/>
+      </Group>
+      <Group guid="guidGrassGreenCmdSet" id="GrassGreenToolbarGroup" priority="0x0100">
+        <Parent guid="guidGrassGreenCmdSet" id="GrassGreenToolbar"/>
+      </Group>
+      <Group guid="guidGrassGreenCmdSet" id="GrassGreenStdToolbarGroup" priority="0x0500">
+        <Parent guid="guidSHLMainMenu" id="IDM_VS_TOOL_STANDARD"/>
+      </Group>
+    </Groups>
+
+    <Buttons>
+      <Button guid="guidGrassGreenCmdSet" id="RunProjectCommandId" priority="0x0100" type="Button">
+        <Parent guid="guidGrassGreenCmdSet" id="GrassGreenBuildMenuGroup"/>
+        <Icon guid="ImageCatalogGuid" id="Execute"/>
+        <CommandFlag>IconIsMoniker</CommandFlag>
+        <CommandFlag>DynamicVisibility</CommandFlag>
+        <Strings>
+          <ButtonText>Запустить проект GrassGreen</ButtonText>
+          <MenuText>Запустить проект GrassGreen</MenuText>
+          <ToolTipText>Сохранить .grass файлы и выполнить grg build -r / grg --all -r (Ctrl+F5)</ToolTipText>
+        </Strings>
+      </Button>
+
+      <Button guid="guidGrassGreenCmdSet" id="BuildProjectCommandId" priority="0x0110" type="Button">
+        <Parent guid="guidGrassGreenCmdSet" id="GrassGreenBuildMenuGroup"/>
+        <Icon guid="ImageCatalogGuid" id="BuildSelection"/>
+        <CommandFlag>IconIsMoniker</CommandFlag>
+        <CommandFlag>DynamicVisibility</CommandFlag>
+        <Strings>
+          <ButtonText>Собрать проект GrassGreen</ButtonText>
+          <MenuText>Собрать проект GrassGreen</MenuText>
+          <ToolTipText>Сохранить .grass файлы и собрать проект (grg build / grg --all)</ToolTipText>
+        </Strings>
+      </Button>
+    </Buttons>
+  </Commands>
+
+  <CommandPlacements>
+    <CommandPlacement guid="guidGrassGreenCmdSet" id="RunProjectCommandId" priority="0x0100">
+      <Parent guid="guidGrassGreenCmdSet" id="GrassGreenToolsMenuGroup"/>
+    </CommandPlacement>
+    <CommandPlacement guid="guidGrassGreenCmdSet" id="RunProjectCommandId" priority="0x0100">
+      <Parent guid="guidGrassGreenCmdSet" id="GrassGreenToolbarGroup"/>
+    </CommandPlacement>
+    <CommandPlacement guid="guidGrassGreenCmdSet" id="BuildProjectCommandId" priority="0x0110">
+      <Parent guid="guidGrassGreenCmdSet" id="GrassGreenToolbarGroup"/>
+    </CommandPlacement>
+    <CommandPlacement guid="guidGrassGreenCmdSet" id="RunProjectCommandId" priority="0x0100">
+      <Parent guid="guidGrassGreenCmdSet" id="GrassGreenStdToolbarGroup"/>
+    </CommandPlacement>
+  </CommandPlacements>
+
+  <KeyBindings>
+    <KeyBinding guid="guidGrassGreenCmdSet" id="RunProjectCommandId" editor="guidVSStd97" key1="VK_F5" mod1="Control"/>
+  </KeyBindings>
+
+  <Symbols>
+    <GuidSymbol name="guidGrassGreenPkg" value="{e58f0c97-6c84-4c55-bbf0-8914b4fcf771}" />
+    <GuidSymbol name="guidGrassGreenCmdSet" value="{c8d64f92-2d1a-4b88-9a7e-6f8b3c2d1041}">
+      <IDSymbol name="GrassGreenToolbar" value="0x1000" />
+      <IDSymbol name="GrassGreenBuildMenuGroup" value="0x1020" />
+      <IDSymbol name="GrassGreenToolsMenuGroup" value="0x1021" />
+      <IDSymbol name="GrassGreenToolbarGroup" value="0x1022" />
+      <IDSymbol name="GrassGreenStdToolbarGroup" value="0x1023" />
+      <IDSymbol name="RunProjectCommandId" value="0x0100" />
+      <IDSymbol name="BuildProjectCommandId" value="0x0101" />
+    </GuidSymbol>
+  </Symbols>
+</CommandTable>

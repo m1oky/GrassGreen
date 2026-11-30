@@ -247,6 +247,12 @@ bool BytecodeCompiler::parseStatementControlAndVars() {
         }
     }
 
+    while (peek().kind == TOK_IDENT &&
+           (peek().text == "volatile" || peek().text == "final" || peek().text == "static") &&
+           peek(1).kind == TOK_IDENT) {
+        advance();
+    }
+
     // Объявление перечисления (enum) или экземпляра структуры/класса: TokenType t; Player player; Token tok(args...);
     if (peek().kind == TOK_IDENT && enum_types_.count(peek().text)) {
         size_t off = 1;
@@ -254,13 +260,18 @@ bool BytecodeCompiler::parseStatementControlAndVars() {
         if (peek(off).kind == TOK_IDENT) {
             advance(); // enum type name
             while (match(TOK_STAR)) {}
-            string v_name = advance().text;
-            if (match(TOK_ASSIGN)) {
-                parseExpression();
-            } else {
-                emitByte(OP_CONST_NUM); emitDouble(0.0);
+            while (true) {
+                while (match(TOK_STAR)) {}
+                if (peek().kind != TOK_IDENT) break;
+                string v_name = advance().text;
+                if (match(TOK_ASSIGN)) {
+                    parseExpression();
+                } else {
+                    emitByte(OP_CONST_NUM); emitDouble(0.0);
+                }
+                emitByte(OP_DEF_VAR); emitString(v_name);
+                if (!match(TOK_COMMA)) break;
             }
-            emitByte(OP_DEF_VAR); emitString(v_name);
             match(TOK_SEMI);
             return true;
         }
@@ -270,45 +281,57 @@ bool BytecodeCompiler::parseStatementControlAndVars() {
         while (peek(off).kind == TOK_STAR) off++;
         if (peek(off).kind == TOK_IDENT) {
             string s_name = advance().text;
-            bool is_explicit_ptr = false;
-            while (match(TOK_STAR)) is_explicit_ptr = true;
-            string v_name = advance().text;
-            registerVMVarType(v_name, s_name);
-            if (match(TOK_ASSIGN)) {
-                parseExpression();
-            } else if (!is_explicit_ptr && match(TOK_LPAREN)) {
-                emitByte(OP_NEW_STRUCT);
-                emitString(s_name);
-                size_t argc = 0;
-                if (peek().kind != TOK_RPAREN && peek().kind != TOK_EOF) {
-                    do {
-                        parseExpression();
-                        argc++;
-                    } while (match(TOK_COMMA));
+            bool base_is_ptr = false;
+            while (match(TOK_STAR)) base_is_ptr = true;
+            bool first_item = true;
+            while (true) {
+                bool is_explicit_ptr = base_is_ptr;
+                if (!first_item) {
+                    int item_ptr = 0;
+                    while (match(TOK_STAR)) item_ptr++;
+                    if (item_ptr > 0) is_explicit_ptr = true;
                 }
-                consume(TOK_RPAREN, "Ожидалась закрывающая скобка ')' в конструкторе '" + s_name + "'!");
-                string ctor_fn = s_name + "__ctor_" + to_string(argc);
-                if (user_functions.count(ctor_fn)) {
-                    emitByte(OP_CALL_USER);
-                    emitU32(user_functions[ctor_fn].entry_ip);
-                } else {
-                    for (size_t k = 0; k < argc; ++k) emitByte(OP_POP);
-                }
-            } else {
-                emitByte(OP_NEW_STRUCT);
-                emitString(s_name);
-                if (!is_explicit_ptr) {
-                    string ctor0 = s_name + "__ctor_0";
-                    if (user_functions.count(ctor0)) {
+                first_item = false;
+                if (peek().kind != TOK_IDENT) break;
+                string v_name = advance().text;
+                registerVMVarType(v_name, s_name);
+                if (match(TOK_ASSIGN)) {
+                    parseExpression();
+                } else if (!is_explicit_ptr && match(TOK_LPAREN)) {
+                    emitByte(OP_NEW_STRUCT);
+                    emitString(s_name);
+                    size_t argc = 0;
+                    if (peek().kind != TOK_RPAREN && peek().kind != TOK_EOF) {
+                        do {
+                            parseExpression();
+                            argc++;
+                        } while (match(TOK_COMMA));
+                    }
+                    consume(TOK_RPAREN, "Ожидалась закрывающая скобка ')' в конструкторе '" + s_name + "'!");
+                    string ctor_fn = s_name + "__ctor_" + to_string(argc);
+                    if (user_functions.count(ctor_fn)) {
                         emitByte(OP_CALL_USER);
-                        emitU32(user_functions[ctor0].entry_ip);
+                        emitU32(user_functions[ctor_fn].entry_ip);
+                    } else {
+                        for (size_t k = 0; k < argc; ++k) emitByte(OP_POP);
+                    }
+                } else {
+                    emitByte(OP_NEW_STRUCT);
+                    emitString(s_name);
+                    if (!is_explicit_ptr) {
+                        string ctor0 = s_name + "__ctor_0";
+                        if (user_functions.count(ctor0)) {
+                            emitByte(OP_CALL_USER);
+                            emitU32(user_functions[ctor0].entry_ip);
+                        }
                     }
                 }
-            }
-            emitByte(OP_DEF_VAR);
-            emitString(v_name);
-            if (!is_explicit_ptr) {
-                registerVMRAIIVar(v_name, s_name);
+                emitByte(OP_DEF_VAR);
+                emitString(v_name);
+                if (!is_explicit_ptr) {
+                    registerVMRAIIVar(v_name, s_name);
+                }
+                if (!match(TOK_COMMA)) break;
             }
             match(TOK_SEMI);
             return true;
@@ -319,9 +342,13 @@ bool BytecodeCompiler::parseStatementControlAndVars() {
     if (peek().kind == TOK_IDENT && peek().text == "volatile") {
         advance();
     }
-    if (peek().kind == TOK_IDENT && (isVarKeyword(peek().text) || peek().text == "take")) {
+    if (peek().kind == TOK_IDENT && (isVarKeyword(peek().text) || peek().text == "take" || peek().text == "const")) {
         string decl_kw = advance().text;
-        while (match(TOK_STAR)) {}
+        if (decl_kw == "const" && (isVarKeyword(peek().text) || peek().text == "take")) {
+            decl_kw = advance().text;
+        }
+        bool decl_is_ptr = false;
+        while (match(TOK_STAR)) decl_is_ptr = true;
         if (match(TOK_ASSIGN) && peek().kind == TOK_IDENT &&
             (peek(1).kind == TOK_SEMI || peek(1).kind == TOK_EOF)) {
             string var_name = advance().text;
@@ -333,11 +360,19 @@ bool BytecodeCompiler::parseStatementControlAndVars() {
             return true;
         }
 
+        bool first_var = true;
         while (peek().kind == TOK_IDENT || peek().kind == TOK_STAR) {
-            while (match(TOK_STAR)) {}
+            bool cur_is_ptr = decl_is_ptr;
+            if (!first_var) {
+                int item_ptr = 0;
+                while (match(TOK_STAR)) item_ptr++;
+                if (item_ptr > 0) cur_is_ptr = true;
+            }
+            first_var = false;
             if (peek().kind != TOK_IDENT) break;
             string var_name = advance().text;
             string inferred_struct;
+            string inferred_vec_elem;
             bool borrowed_ptr = false;
             if (match(TOK_ASSIGN)) {
                 int peek_off = 0;
@@ -358,6 +393,10 @@ bool BytecodeCompiler::parseStatementControlAndVars() {
                     inferred_struct = peek(peek_off + 1).text;
                     borrowed_ptr = true;
                 } else if (peek(peek_off).kind == TOK_AMP && peek(peek_off + 1).kind == TOK_IDENT &&
+                    var_vec_types_.count(peek(peek_off + 1).text)) {
+                    inferred_vec_elem = var_vec_types_[peek(peek_off + 1).text];
+                    borrowed_ptr = true;
+                } else if (peek(peek_off).kind == TOK_AMP && peek(peek_off + 1).kind == TOK_IDENT &&
                     var_struct_types.count(peek(peek_off + 1).text)) {
                     inferred_struct = var_struct_types[peek(peek_off + 1).text];
                     borrowed_ptr = true;
@@ -372,15 +411,30 @@ bool BytecodeCompiler::parseStatementControlAndVars() {
                     inferred_struct = var_struct_types[peek().text];
                 }
                 parseExpression();
+                if (decl_kw == "char" && !cur_is_ptr) {
+                    emitByte(OP_TO_CHAR);
+                }
             } else if (decl_kw == "array") {
                 emitByte(OP_NEW_ARRAY);
                 emitU32(0);
+            } else if (!cur_is_ptr && (decl_kw == "string" || decl_kw == "str")) {
+                emitByte(OP_CONST_STR);
+                emitString("");
+            } else if (!cur_is_ptr && decl_kw == "char") {
+                emitByte(OP_CONST_CHAR);
+                emitByte(0);
             } else {
                 emitByte(OP_CONST_NUM);
                 emitDouble(0.0);
             }
+            if (!cur_is_ptr && decl_kw == "char") {
+                char_vars_.insert(var_name);
+            }
             emitByte(OP_DEF_VAR);
             emitString(var_name);
+            if (!inferred_vec_elem.empty()) {
+                var_vec_types_[var_name] = inferred_vec_elem;
+            }
             if (!inferred_struct.empty()) {
                 registerVMVarType(var_name, inferred_struct);
                 if (!borrowed_ptr) {
@@ -406,7 +460,13 @@ bool BytecodeCompiler::parseStatementControlAndVars() {
         size_t false_jmp_patch = code.size();
         emitU32(0);
 
-        parseBlock();
+        if (peek().kind == TOK_LBRACE) {
+            parseBlock();
+        } else {
+            pushVMScope();
+            parseStatement();
+            popVMScope(true);
+        }
 
         if (matchIdent("else")) {
             emitByte(OP_JMP);
@@ -417,8 +477,12 @@ bool BytecodeCompiler::parseStatementControlAndVars() {
             if (peek().kind == TOK_IDENT &&
                 (peek().text == "if" || peek().text == "check" || peek().text == "chek")) {
                 parseStatement();
-            } else {
+            } else if (peek().kind == TOK_LBRACE) {
                 parseBlock();
+            } else {
+                pushVMScope();
+                parseStatement();
+                popVMScope(true);
             }
             patchU32(end_jmp_patch, (uint32_t)code.size());
         } else {
@@ -657,10 +721,29 @@ bool BytecodeCompiler::parseStatementControlAndVars() {
                 parseExpression(); // index
                 match(TOK_RBRACKET);
                 GrassTokenKind op = advance().kind;
+                auto is_implicit_arr_field = [&](const string& id) -> bool {
+                    if (current_struct_context.empty() || id == "this") return false;
+                    if (!g_struct_registry.count(current_struct_context)) return false;
+                    if (!g_struct_registry[current_struct_context].field_indices.count(id)) return false;
+                    for (const auto& sc : vm_scopes_) {
+                        for (const auto& dv : sc.declared_var_types) {
+                            if (dv == id) return false;
+                        }
+                    }
+                    return true;
+                };
+                auto load_arr_target = [&]() {
+                    if (is_implicit_arr_field(arr_name)) {
+                        emitByte(OP_LOAD_VAR); emitString("this");
+                        emitByte(OP_GET_FIELD); emitString(arr_name);
+                    } else {
+                        emitByte(OP_LOAD_VAR); emitString(arr_name);
+                    }
+                };
                 if (op == TOK_ASSIGN) {
                     parseExpression(); // value
                     match(TOK_SEMI);
-                    emitByte(OP_LOAD_VAR); emitString(arr_name);
+                    load_arr_target();
                     emitByte(OP_SET_INDEX);
                 } else {
                     std::string tmp_idx = "__vm_idx_" + to_string(vm_temp_counter_++);
@@ -668,7 +751,7 @@ bool BytecodeCompiler::parseStatementControlAndVars() {
                     emitByte(OP_DEF_VAR); emitString(tmp_idx);
                     emitByte(OP_LOAD_VAR); emitString(tmp_idx);
                     emitByte(OP_LOAD_VAR); emitString(tmp_idx);
-                    emitByte(OP_LOAD_VAR); emitString(arr_name);
+                    load_arr_target();
                     emitByte(OP_GET_INDEX);
                     parseExpression();
                     if (op == TOK_PLUS_ASSIGN) emitByte(OP_ADD);
@@ -676,7 +759,7 @@ bool BytecodeCompiler::parseStatementControlAndVars() {
                     else if (op == TOK_MUL_ASSIGN) emitByte(OP_MUL);
                     else emitByte(OP_DIV);
                     match(TOK_SEMI);
-                    emitByte(OP_LOAD_VAR); emitString(arr_name);
+                    load_arr_target();
                     emitByte(OP_SET_INDEX);
                 }
                 return true;
@@ -687,14 +770,30 @@ bool BytecodeCompiler::parseStatementControlAndVars() {
     if (peek().kind == TOK_STAR) {
         int stars = 0;
         while (peek(stars).kind == TOK_STAR) stars++;
-        if (peek(stars).kind == TOK_IDENT && peek(stars + 1).kind == TOK_ASSIGN) {
+        GrassTokenKind dp_op = peek(stars + 1).kind;
+        if (peek(stars).kind == TOK_IDENT &&
+            (dp_op == TOK_ASSIGN || dp_op == TOK_PLUS_ASSIGN || dp_op == TOK_MINUS_ASSIGN ||
+             dp_op == TOK_MUL_ASSIGN || dp_op == TOK_DIV_ASSIGN)) {
             for (int i = 0; i < stars; ++i) advance();
             string ptr_name = advance().text;
-            advance(); // '='
+            advance(); // op
             emitByte(OP_LOAD_VAR);
             emitString(ptr_name);
             for (int i = 1; i < stars; ++i) emitByte(OP_DEREF);
-            parseExpression(); // value
+            if (dp_op == TOK_ASSIGN) {
+                parseExpression(); // value
+            } else {
+                std::string tmp_addr = "__vm_dptr_" + to_string(vm_temp_counter_++);
+                emitByte(OP_DEF_VAR); emitString(tmp_addr);
+                emitByte(OP_LOAD_VAR); emitString(tmp_addr);
+                emitByte(OP_LOAD_VAR); emitString(tmp_addr);
+                emitByte(OP_DEREF);
+                parseExpression();
+                if (dp_op == TOK_PLUS_ASSIGN) emitByte(OP_ADD);
+                else if (dp_op == TOK_MINUS_ASSIGN) emitByte(OP_SUB);
+                else if (dp_op == TOK_MUL_ASSIGN) emitByte(OP_MUL);
+                else emitByte(OP_DIV);
+            }
             match(TOK_SEMI);
             emitByte(OP_STORE_DEREF);
             return true;
@@ -728,6 +827,21 @@ bool BytecodeCompiler::parseStatementControlAndVars() {
         }
     }
 
+    // Helper: lookup static class field mangled variable name across inheritance chain
+    auto find_static_field_var = [&](const string& cls_name, const string& fld_name) -> string {
+        string c = cls_name;
+        for (int d = 0; !c.empty() && d < 16; ++d) {
+            auto sit = static_fields_.find(c);
+            if (sit != static_fields_.end()) {
+                auto fit = sit->second.find(fld_name);
+                if (fit != sit->second.end()) return fit->second;
+            }
+            auto bit = class_bases_.find(c);
+            c = (bit != class_bases_.end()) ? bit->second : "";
+        }
+        return "";
+    };
+
     // Helper: check if identifier is an implicit field of 'this' in the current method
     auto is_implicit_this_field = [&](const string& id) -> bool {
         if (current_struct_context.empty() || id == "this") return false;
@@ -743,6 +857,45 @@ bool BytecodeCompiler::parseStatementControlAndVars() {
 
     // 11. ПРИСВАИВАНИЯ И ИНКРЕМЕНТЫ
     if (peek().kind == TOK_IDENT) {
+        if (peek(1).kind == TOK_COLON_COLON && peek(2).kind == TOK_IDENT && g_struct_registry.count(peek().text)) {
+            string sf_var = find_static_field_var(peek().text, peek(2).text);
+            if (!sf_var.empty()) {
+                GrassTokenKind after_op = peek(3).kind;
+                if (after_op == TOK_ASSIGN || after_op == TOK_PLUS_ASSIGN ||
+                    after_op == TOK_MINUS_ASSIGN || after_op == TOK_MUL_ASSIGN ||
+                    after_op == TOK_DIV_ASSIGN) {
+                    advance(); advance(); advance(); // ClassName :: field
+                    GrassTokenKind op = advance().kind;
+                    if (op == TOK_ASSIGN) {
+                        parseExpression();
+                        if (static_char_vars_.count(sf_var)) emitByte(OP_TO_CHAR);
+                        match(TOK_SEMI);
+                        emitByte(OP_STORE_VAR); emitString(sf_var);
+                    } else {
+                        emitByte(OP_LOAD_VAR); emitString(sf_var);
+                        parseExpression();
+                        if (op == TOK_PLUS_ASSIGN) emitByte(OP_ADD);
+                        else if (op == TOK_MINUS_ASSIGN) emitByte(OP_SUB);
+                        else if (op == TOK_MUL_ASSIGN) emitByte(OP_MUL);
+                        else emitByte(OP_DIV);
+                        if (static_char_vars_.count(sf_var)) emitByte(OP_TO_CHAR);
+                        match(TOK_SEMI);
+                        emitByte(OP_STORE_VAR); emitString(sf_var);
+                    }
+                    return true;
+                } else if (after_op == TOK_INC || after_op == TOK_DEC) {
+                    advance(); advance(); advance();
+                    GrassTokenKind op = advance().kind;
+                    match(TOK_SEMI);
+                    emitByte(OP_LOAD_VAR); emitString(sf_var);
+                    emitByte(OP_CONST_NUM); emitDouble(1.0);
+                    emitByte(op == TOK_INC ? OP_ADD : OP_SUB);
+                    if (static_char_vars_.count(sf_var)) emitByte(OP_TO_CHAR);
+                    emitByte(OP_STORE_VAR); emitString(sf_var);
+                    return true;
+                }
+            }
+        }
         string ident_text = peek().text;
         size_t dot = ident_text.find('.');
         if (dot != string::npos &&
@@ -751,8 +904,28 @@ bool BytecodeCompiler::parseStatementControlAndVars() {
              peek(1).kind == TOK_DIV_ASSIGN)) {
             string obj_name = ident_text.substr(0, dot);
             string field_name = ident_text.substr(dot + 1);
+            string sf_var = find_static_field_var(obj_name, field_name);
             advance(); // consume token with dot
             GrassTokenKind op = advance().kind;
+            if (!sf_var.empty()) {
+                if (op == TOK_ASSIGN) {
+                    parseExpression();
+                    if (static_char_vars_.count(sf_var)) emitByte(OP_TO_CHAR);
+                    match(TOK_SEMI);
+                    emitByte(OP_STORE_VAR); emitString(sf_var);
+                } else {
+                    emitByte(OP_LOAD_VAR); emitString(sf_var);
+                    parseExpression();
+                    if (op == TOK_PLUS_ASSIGN) emitByte(OP_ADD);
+                    else if (op == TOK_MINUS_ASSIGN) emitByte(OP_SUB);
+                    else if (op == TOK_MUL_ASSIGN) emitByte(OP_MUL);
+                    else emitByte(OP_DIV);
+                    if (static_char_vars_.count(sf_var)) emitByte(OP_TO_CHAR);
+                    match(TOK_SEMI);
+                    emitByte(OP_STORE_VAR); emitString(sf_var);
+                }
+                return true;
+            }
             if (op == TOK_ASSIGN) {
                 parseExpression(); // value
                 match(TOK_SEMI);
@@ -772,13 +945,142 @@ bool BytecodeCompiler::parseStatementControlAndVars() {
             }
             return true;
         }
+        if (peek(1).kind == TOK_DOT && peek(2).kind == TOK_IDENT && g_struct_registry.count(peek().text)) {
+            string sf_var = find_static_field_var(peek().text, peek(2).text);
+            if (!sf_var.empty()) {
+                GrassTokenKind after_op = peek(3).kind;
+                if (after_op == TOK_ASSIGN || after_op == TOK_PLUS_ASSIGN ||
+                    after_op == TOK_MINUS_ASSIGN || after_op == TOK_MUL_ASSIGN ||
+                    after_op == TOK_DIV_ASSIGN) {
+                    advance(); advance(); advance(); // ClassName . field
+                    GrassTokenKind op = advance().kind;
+                    if (op == TOK_ASSIGN) {
+                        parseExpression();
+                        if (static_char_vars_.count(sf_var)) emitByte(OP_TO_CHAR);
+                        match(TOK_SEMI);
+                        emitByte(OP_STORE_VAR); emitString(sf_var);
+                    } else {
+                        emitByte(OP_LOAD_VAR); emitString(sf_var);
+                        parseExpression();
+                        if (op == TOK_PLUS_ASSIGN) emitByte(OP_ADD);
+                        else if (op == TOK_MINUS_ASSIGN) emitByte(OP_SUB);
+                        else if (op == TOK_MUL_ASSIGN) emitByte(OP_MUL);
+                        else emitByte(OP_DIV);
+                        if (static_char_vars_.count(sf_var)) emitByte(OP_TO_CHAR);
+                        match(TOK_SEMI);
+                        emitByte(OP_STORE_VAR); emitString(sf_var);
+                    }
+                    return true;
+                } else if (after_op == TOK_INC || after_op == TOK_DEC) {
+                    advance(); advance(); advance();
+                    GrassTokenKind op = advance().kind;
+                    match(TOK_SEMI);
+                    emitByte(OP_LOAD_VAR); emitString(sf_var);
+                    emitByte(OP_CONST_NUM); emitDouble(1.0);
+                    emitByte(op == TOK_INC ? OP_ADD : OP_SUB);
+                    if (static_char_vars_.count(sf_var)) emitByte(OP_TO_CHAR);
+                    emitByte(OP_STORE_VAR); emitString(sf_var);
+                    return true;
+                }
+            }
+        }
         if (peek(1).kind == TOK_DOT || peek(1).kind == TOK_ARROW) {
             int off = 1;
             while ((peek(off).kind == TOK_DOT || peek(off).kind == TOK_ARROW) &&
                    peek(off + 1).kind == TOK_IDENT) {
                 off += 2;
             }
+            if (off > 1 && peek(off).kind == TOK_LBRACKET) {
+                int br_look = off + 1;
+                int br_depth = 1;
+                while (peek(br_look).kind != TOK_EOF && br_depth > 0) {
+                    if (peek(br_look).kind == TOK_LBRACKET) br_depth++;
+                    else if (peek(br_look).kind == TOK_RBRACKET) br_depth--;
+                    br_look++;
+                }
+                GrassTokenKind idx_op = peek(br_look).kind;
+                if (br_depth == 0 && (idx_op == TOK_ASSIGN || idx_op == TOK_PLUS_ASSIGN ||
+                    idx_op == TOK_MINUS_ASSIGN || idx_op == TOK_MUL_ASSIGN || idx_op == TOK_DIV_ASSIGN)) {
+                    string obj_name = advance().text;
+                    bool obj_is_this_fld = is_implicit_this_field(obj_name);
+                    vector<string> member_chain;
+                    while ((peek().kind == TOK_DOT || peek().kind == TOK_ARROW) && peek(1).kind == TOK_IDENT) {
+                        advance();
+                        member_chain.push_back(advance().text);
+                    }
+                    consume(TOK_LBRACKET, "Ожидалась '[' при индексации поля!");
+                    parseExpression(); // index on stack
+                    consume(TOK_RBRACKET, "Ожидалась ']' при индексации поля!");
+                    GrassTokenKind op = advance().kind;
+                    auto load_chain_vec = [&]() {
+                        if (obj_is_this_fld) {
+                            emitByte(OP_LOAD_VAR); emitString("this");
+                            emitByte(OP_GET_FIELD); emitString(obj_name);
+                        } else {
+                            emitByte(OP_LOAD_VAR); emitString(obj_name);
+                        }
+                        for (const auto& mc : member_chain) {
+                            emitByte(OP_GET_FIELD); emitString(mc);
+                        }
+                    };
+                    if (op == TOK_ASSIGN) {
+                        parseExpression(); // value
+                        match(TOK_SEMI);
+                        load_chain_vec();
+                        emitByte(OP_SET_INDEX);
+                    } else {
+                        std::string tmp_idx = "__vm_fidx_" + to_string(vm_temp_counter_++);
+                        emitByte(OP_DEF_VAR); emitString(tmp_idx);
+                        emitByte(OP_LOAD_VAR); emitString(tmp_idx);
+                        emitByte(OP_LOAD_VAR); emitString(tmp_idx);
+                        load_chain_vec();
+                        emitByte(OP_GET_INDEX);
+                        parseExpression();
+                        if (op == TOK_PLUS_ASSIGN) emitByte(OP_ADD);
+                        else if (op == TOK_MINUS_ASSIGN) emitByte(OP_SUB);
+                        else if (op == TOK_MUL_ASSIGN) emitByte(OP_MUL);
+                        else emitByte(OP_DIV);
+                        match(TOK_SEMI);
+                        load_chain_vec();
+                        emitByte(OP_SET_INDEX);
+                    }
+                    return true;
+                }
+            }
             GrassTokenKind op = peek(off).kind;
+            if (off > 1 && (op == TOK_INC || op == TOK_DEC)) {
+                string obj_name = advance().text;
+                bool obj_is_this_fld = is_implicit_this_field(obj_name);
+                vector<string> member_chain;
+                while ((peek().kind == TOK_DOT || peek().kind == TOK_ARROW) && peek(1).kind == TOK_IDENT) {
+                    advance();
+                    member_chain.push_back(advance().text);
+                }
+                advance(); // consume ++ or --
+                match(TOK_SEMI);
+                const string& last_field = member_chain.back();
+                auto load_root_obj = [&]() {
+                    if (obj_is_this_fld) {
+                        emitByte(OP_LOAD_VAR); emitString("this");
+                        emitByte(OP_GET_FIELD); emitString(obj_name);
+                    } else {
+                        emitByte(OP_LOAD_VAR); emitString(obj_name);
+                    }
+                };
+                load_root_obj();
+                for (size_t ci = 0; ci + 1 < member_chain.size(); ++ci) {
+                    emitByte(OP_GET_FIELD); emitString(member_chain[ci]);
+                }
+                emitByte(OP_GET_FIELD); emitString(last_field);
+                emitByte(OP_CONST_NUM); emitDouble(1.0);
+                emitByte(op == TOK_INC ? OP_ADD : OP_SUB);
+                load_root_obj();
+                for (size_t ci = 0; ci + 1 < member_chain.size(); ++ci) {
+                    emitByte(OP_GET_FIELD); emitString(member_chain[ci]);
+                }
+                emitByte(OP_SET_FIELD); emitString(last_field);
+                return true;
+            }
             if (off > 1 &&
                 (op == TOK_ASSIGN || op == TOK_PLUS_ASSIGN ||
                  op == TOK_MINUS_ASSIGN || op == TOK_MUL_ASSIGN ||
@@ -832,6 +1134,23 @@ bool BytecodeCompiler::parseStatementControlAndVars() {
         if (peek(1).kind == TOK_ASSIGN) {
             string var_name = advance().text;
             advance();
+            if (!current_struct_context.empty()) {
+                string sf_var = find_static_field_var(current_struct_context, var_name);
+                bool shadowed = false;
+                for (const auto& sc : vm_scopes_) {
+                    for (const auto& dv : sc.declared_var_types) {
+                        if (dv == var_name) { shadowed = true; break; }
+                    }
+                    if (shadowed) break;
+                }
+                if (!shadowed && !sf_var.empty()) {
+                    parseExpression();
+                    if (static_char_vars_.count(sf_var)) emitByte(OP_TO_CHAR);
+                    match(TOK_SEMI);
+                    emitByte(OP_STORE_VAR); emitString(sf_var);
+                    return true;
+                }
+            }
             if (is_implicit_this_field(var_name)) {
                 parseExpression();
                 match(TOK_SEMI);
@@ -861,6 +1180,7 @@ bool BytecodeCompiler::parseStatementControlAndVars() {
                 var_struct_types[var_name] = new_struct;
             }
             parseExpression();
+            if (char_vars_.count(var_name)) emitByte(OP_TO_CHAR);
             match(TOK_SEMI);
             if (!old_raii_struct.empty()) {
                 string tmp = "__vm_assign_" + to_string(vm_temp_counter_++);
@@ -876,6 +1196,28 @@ bool BytecodeCompiler::parseStatementControlAndVars() {
             peek(1).kind == TOK_MUL_ASSIGN  || peek(1).kind == TOK_DIV_ASSIGN) {
             string var_name = advance().text;
             GrassTokenKind op = advance().kind;
+            if (!current_struct_context.empty()) {
+                string sf_var = find_static_field_var(current_struct_context, var_name);
+                bool shadowed = false;
+                for (const auto& sc : vm_scopes_) {
+                    for (const auto& dv : sc.declared_var_types) {
+                        if (dv == var_name) { shadowed = true; break; }
+                    }
+                    if (shadowed) break;
+                }
+                if (!shadowed && !sf_var.empty()) {
+                    emitByte(OP_LOAD_VAR); emitString(sf_var);
+                    parseExpression();
+                    if (op == TOK_PLUS_ASSIGN) emitByte(OP_ADD);
+                    else if (op == TOK_MINUS_ASSIGN) emitByte(OP_SUB);
+                    else if (op == TOK_MUL_ASSIGN) emitByte(OP_MUL);
+                    else emitByte(OP_DIV);
+                    if (static_char_vars_.count(sf_var)) emitByte(OP_TO_CHAR);
+                    match(TOK_SEMI);
+                    emitByte(OP_STORE_VAR); emitString(sf_var);
+                    return true;
+                }
+            }
             if (is_implicit_this_field(var_name)) {
                 emitByte(OP_LOAD_VAR); emitString("this");
                 emitByte(OP_GET_FIELD); emitString(var_name);
@@ -896,6 +1238,7 @@ bool BytecodeCompiler::parseStatementControlAndVars() {
             else if (op == TOK_MINUS_ASSIGN) emitByte(OP_SUB);
             else if (op == TOK_MUL_ASSIGN) emitByte(OP_MUL);
             else emitByte(OP_DIV);
+            if (char_vars_.count(var_name)) emitByte(OP_TO_CHAR);
             match(TOK_SEMI);
             emitByte(OP_STORE_VAR);
             emitString(var_name);
@@ -905,6 +1248,24 @@ bool BytecodeCompiler::parseStatementControlAndVars() {
             string var_name = advance().text;
             GrassTokenKind op = advance().kind;
             match(TOK_SEMI);
+            if (!current_struct_context.empty()) {
+                string sf_var = find_static_field_var(current_struct_context, var_name);
+                bool shadowed = false;
+                for (const auto& sc : vm_scopes_) {
+                    for (const auto& dv : sc.declared_var_types) {
+                        if (dv == var_name) { shadowed = true; break; }
+                    }
+                    if (shadowed) break;
+                }
+                if (!shadowed && !sf_var.empty()) {
+                    emitByte(OP_LOAD_VAR); emitString(sf_var);
+                    emitByte(OP_CONST_NUM); emitDouble(1.0);
+                    emitByte(op == TOK_INC ? OP_ADD : OP_SUB);
+                    if (static_char_vars_.count(sf_var)) emitByte(OP_TO_CHAR);
+                    emitByte(OP_STORE_VAR); emitString(sf_var);
+                    return true;
+                }
+            }
             if (is_implicit_this_field(var_name)) {
                 emitByte(OP_LOAD_VAR); emitString("this");
                 emitByte(OP_GET_FIELD); emitString(var_name);
@@ -917,6 +1278,7 @@ bool BytecodeCompiler::parseStatementControlAndVars() {
             emitByte(OP_LOAD_VAR); emitString(var_name);
             emitByte(OP_CONST_NUM); emitDouble(1.0);
             emitByte(op == TOK_INC ? OP_ADD : OP_SUB);
+            if (char_vars_.count(var_name)) emitByte(OP_TO_CHAR);
             emitByte(OP_STORE_VAR); emitString(var_name);
             return true;
         }

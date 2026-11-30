@@ -62,7 +62,8 @@ namespace grass::codegen {
     GrassToken ASTLowerer::advance() {
         if (pos_ < tokens_.size()) {
             const auto& tok = tokens_[pos_++];
-            builder_.set_current_loc(ir::SourceLocation(source_path_, tok.line, tok.col));
+            const std::string& fname = tok.file.empty() ? source_path_ : tok.file;
+            builder_.set_current_loc(ir::SourceLocation(fname, tok.line, tok.col));
             return tok;
         }
         return tokens_.back();
@@ -84,14 +85,48 @@ namespace grass::codegen {
         return false;
     }
 
+    void ASTLowerer::record_error_loc(const GrassToken& tok) const {
+        last_error_file_ = tok.file.empty() ? source_path_ : tok.file;
+        last_error_line_ = tok.line;
+    }
+
     bool ASTLowerer::consume(GrassTokenKind kind, const std::string& err_msg, std::string& error) {
         if (match(kind)) return true;
-        error = "Line " + std::to_string(peek().line) + ": " + err_msg;
+        record_error_loc(peek());
+        error = err_msg;
         return false;
     }
 
     void ASTLowerer::push_scope() {
         scopes_.emplace_back();
+    }
+
+    const ASTLowerer::VarBinding* ASTLowerer::lookup_static_field(const std::string& cls_name, const std::string& field_name) const {
+        std::string c = cls_name;
+        for (int depth = 0; !c.empty() && depth < 16; ++depth) {
+            auto sit = static_fields_.find(c);
+            if (sit != static_fields_.end()) {
+                auto fit = sit->second.find(field_name);
+                if (fit != sit->second.end()) return &fit->second;
+            }
+            auto bit = class_base_names_.find(c);
+            c = (bit != class_base_names_.end()) ? bit->second : "";
+        }
+        return nullptr;
+    }
+
+    ASTLowerer::VarBinding* ASTLowerer::lookup_static_field_mut(const std::string& cls_name, const std::string& field_name) {
+        std::string c = cls_name;
+        for (int depth = 0; !c.empty() && depth < 16; ++depth) {
+            auto sit = static_fields_.find(c);
+            if (sit != static_fields_.end()) {
+                auto fit = sit->second.find(field_name);
+                if (fit != sit->second.end()) return &fit->second;
+            }
+            auto bit = class_base_names_.find(c);
+            c = (bit != class_base_names_.end()) ? bit->second : "";
+        }
+        return nullptr;
     }
 
     void ASTLowerer::emit_var_dtor(const VarBinding& b) {
@@ -675,6 +710,39 @@ namespace grass::codegen {
                 lhs = coerce_type(lhs, t2);
             }
         }
+    }
+
+    ir::ValueId ASTLowerer::emit_inc_dec_addr(ir::ValueId addr, ir::IRType* val_type,
+                                              bool is_inc, bool is_prefix,
+                                              const std::string& name, ir::ValueId preloaded) {
+        if (!addr) return 0;
+        ir::ValueId cur = preloaded ? preloaded : builder_.create_load(addr, name);
+        ir::IRType* t = val_type;
+        if (!t && builder_.get_function() && builder_.get_function()->has_value(cur)) {
+            t = builder_.get_function()->get_value(cur).type;
+        }
+        ir::ValueId next = 0;
+        if (t && t->is_floating_point()) {
+            ir::ValueId one = builder_.create_const_f64(1.0);
+            next = is_inc ? builder_.create_fadd(cur, one) : builder_.create_fsub(cur, one);
+        } else if (t && t->is_pointer()) {
+            uint64_t elem_sz = 8;
+            if (t->element_type) {
+                elem_sz = t->element_type->size();
+                if (elem_sz == 0) elem_sz = 1;
+            }
+            ir::IRType* i64_t = ctx_.get_i64_type();
+            ir::ValueId cur_i64 = coerce_type(cur, i64_t);
+            ir::ValueId step = builder_.create_const_int(i64_t, elem_sz);
+            ir::ValueId next_i64 = is_inc ? builder_.create_add(cur_i64, step) : builder_.create_sub(cur_i64, step);
+            next = builder_.create_inttoptr(next_i64, t);
+        } else {
+            ir::IRType* int_t = t ? t : ctx_.get_i64_type();
+            ir::ValueId one = builder_.create_const_int(int_t, 1);
+            next = is_inc ? builder_.create_add(cur, one) : builder_.create_sub(cur, one);
+        }
+        builder_.create_store(next, addr);
+        return is_prefix ? next : cur;
     }
 
     ASTLowerer::ASTLowerer(const std::vector<GrassToken>& tokens,

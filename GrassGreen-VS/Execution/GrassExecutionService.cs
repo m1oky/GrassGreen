@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Text;
 using System.Threading.Tasks;
 using Microsoft.VisualStudio.Shell;
 using Microsoft.VisualStudio.Shell.Interop;
@@ -11,58 +12,180 @@ namespace GrassGreen.VisualStudio.Execution
     public static class GrassExecutionService
     {
         private static readonly Guid OutputPaneGuid = new Guid("4A7E0041-0678-4D05-8D8C-7C4550186BC2");
+        private static readonly object OutputLock = new object();
+
+        public static string GetActiveDocumentFilePath()
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            try
+            {
+                var dte = Package.GetGlobalService(typeof(EnvDTE.DTE)) as EnvDTE.DTE;
+                return dte?.ActiveDocument?.FullName;
+            }
+            catch
+            {
+                return null;
+            }
+        }
 
         public static string GetActiveGrassFilePath()
         {
             ThreadHelper.ThrowIfNotOnUIThread();
             try
             {
-                var dte = Package.GetGlobalService(typeof(EnvDTE.DTE)) as EnvDTE.DTE;
-                if (dte == null || dte.ActiveDocument == null) return null;
-
-                string fullName = dte.ActiveDocument.FullName;
-                if (!string.IsNullOrEmpty(fullName) && fullName.EndsWith(".grass", StringComparison.OrdinalIgnoreCase))
+                string fullName = GetActiveDocumentFilePath();
+                if (!string.IsNullOrEmpty(fullName) &&
+                    (fullName.EndsWith(".grass", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(Path.GetFileName(fullName), "grass.toml", StringComparison.OrdinalIgnoreCase)))
                 {
                     return fullName;
                 }
             }
             catch
             {
-                // Игнорируем исключения при обращении к DTE в специфических контекстах
             }
             return null;
         }
 
-        public static bool SaveActiveDocument()
+        public static string GetSolutionDirectory()
         {
             ThreadHelper.ThrowIfNotOnUIThread();
             try
             {
                 var dte = Package.GetGlobalService(typeof(EnvDTE.DTE)) as EnvDTE.DTE;
-                if (dte?.ActiveDocument != null)
-                {
-                    if (!dte.ActiveDocument.Saved)
-                    {
-                        dte.ActiveDocument.Save();
-                    }
-                    return true;
-                }
+                string slnPath = dte?.Solution?.FullName;
+                if (!string.IsNullOrEmpty(slnPath))
+                    return Path.GetDirectoryName(slnPath);
             }
-            catch (Exception ex)
+            catch
             {
-                Log("Предупреждение при сохранении документа: " + ex.Message);
+            }
+            return null;
+        }
+
+        public static bool IsGrassProjectContextAvailable()
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            if (!string.IsNullOrEmpty(GetActiveGrassFilePath()))
+                return true;
+
+            string activeDoc = GetActiveDocumentFilePath();
+            string slnDir = GetSolutionDirectory();
+            if (TryFindProjectRoot(activeDoc, slnDir, out string rootDir, out bool hasToml))
+            {
+                if (hasToml) return true;
+                try
+                {
+                    if (!string.IsNullOrEmpty(rootDir) && Directory.GetFiles(rootDir, "*.grass", SearchOption.TopDirectoryOnly).Length > 0)
+                        return true;
+                }
+                catch
+                {
+                }
             }
             return false;
         }
 
-        public static void Log(string message)
+        public static int SaveAllOpenGrassDocuments()
         {
-            ThreadHelper.JoinableTaskFactory.Run(async () =>
+            ThreadHelper.ThrowIfNotOnUIThread();
+            int savedCount = 0;
+            try
+            {
+                var dte = Package.GetGlobalService(typeof(EnvDTE.DTE)) as EnvDTE.DTE;
+                if (dte?.Documents == null) return 0;
+
+                foreach (EnvDTE.Document doc in dte.Documents)
+                {
+                    try
+                    {
+                        string path = doc?.FullName;
+                        if (string.IsNullOrEmpty(path)) continue;
+
+                        bool isRelevant = path.EndsWith(".grass", StringComparison.OrdinalIgnoreCase) ||
+                                          string.Equals(Path.GetFileName(path), "grass.toml", StringComparison.OrdinalIgnoreCase);
+
+                        if (isRelevant && !doc.Saved)
+                        {
+                            doc.Save();
+                            savedCount++;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Log($"Предупреждение при сохранении '{doc?.Name}': {ex.Message}");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log("Предупреждение при сохранении открытых документов: " + ex.Message);
+            }
+            return savedCount;
+        }
+
+        public static bool TryFindProjectRoot(string activeFilePath, string solutionDir, out string workingDir, out bool hasGrassToml)
+        {
+            workingDir = null;
+            hasGrassToml = false;
+
+            // 1. Walk upwards from active file directory looking for grass.toml
+            if (!string.IsNullOrEmpty(activeFilePath))
+            {
+                try
+                {
+                    string dir = Path.GetDirectoryName(activeFilePath);
+                    string startDir = dir;
+                    while (!string.IsNullOrEmpty(dir))
+                    {
+                        if (File.Exists(Path.Combine(dir, "grass.toml")))
+                        {
+                            workingDir = dir;
+                            hasGrassToml = true;
+                            return true;
+                        }
+                        dir = Directory.GetParent(dir)?.FullName;
+                    }
+
+                    // Check solution directory for grass.toml
+                    if (!string.IsNullOrEmpty(solutionDir) && File.Exists(Path.Combine(solutionDir, "grass.toml")))
+                    {
+                        workingDir = solutionDir;
+                        hasGrassToml = true;
+                        return true;
+                    }
+
+                    workingDir = startDir;
+                    hasGrassToml = false;
+                    return !string.IsNullOrEmpty(workingDir);
+                }
+                catch
+                {
+                }
+            }
+
+            // 2. Fallback to solution directory
+            if (!string.IsNullOrEmpty(solutionDir) && Directory.Exists(solutionDir))
+            {
+                workingDir = solutionDir;
+                hasGrassToml = File.Exists(Path.Combine(solutionDir, "grass.toml"));
+                return true;
+            }
+
+            return false;
+        }
+
+        public static void Log(string message, bool timestamp = true)
+        {
+            if (message == null) return;
+            ThreadHelper.JoinableTaskFactory.RunAsync(async () =>
             {
                 await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
                 try
                 {
-                    var outWindow = await AsyncServiceProvider.GlobalProvider.GetServiceAsync(typeof(SVsOutputWindow)) as IVsOutputWindow;
+                    var outWindow = Package.GetGlobalService(typeof(SVsOutputWindow)) as IVsOutputWindow;
+                    if (outWindow == null)
+                        outWindow = await AsyncServiceProvider.GlobalProvider.GetServiceAsync(typeof(SVsOutputWindow)) as IVsOutputWindow;
                     if (outWindow == null) return;
 
                     Guid paneGuid = OutputPaneGuid;
@@ -76,97 +199,113 @@ namespace GrassGreen.VisualStudio.Execution
                     if (pane != null)
                     {
                         pane.Activate();
-                        pane.OutputStringThreadSafe($"[{DateTime.Now:HH:mm:ss}] {message}\n");
+                        string line = timestamp ? $"[{DateTime.Now:HH:mm:ss}] {message}\n" : $"{message}\n";
+                        pane.OutputStringThreadSafe(line);
                     }
                 }
                 catch
                 {
-                    // Игнорируем ошибки вывода в панель
                 }
             });
         }
 
-        public static string FindGrassCompiler(string sourceFilePath)
+        public static string FindGrgExecutable(string sourcePath = null)
         {
-            // 1. Поиск bin\grassc.exe или bin\grg.exe в родительских каталогах исходного файла
-            if (!string.IsNullOrEmpty(sourceFilePath))
-            {
-                string currentDir = Path.GetDirectoryName(sourceFilePath);
-                while (!string.IsNullOrEmpty(currentDir))
-                {
-                    string candidateGrassc = Path.Combine(currentDir, "bin", "grassc.exe");
-                    if (File.Exists(candidateGrassc)) return candidateGrassc;
-
-                    string candidateGrg = Path.Combine(currentDir, "bin", "grg.exe");
-                    if (File.Exists(candidateGrg)) return candidateGrg;
-
-                    string rootCandidate = Path.Combine(currentDir, "grassc.exe");
-                    if (File.Exists(rootCandidate)) return rootCandidate;
-
-                    var parentDir = Directory.GetParent(currentDir);
-                    currentDir = parentDir?.FullName;
-                }
-            }
-
-            // 2. Стандартный путь установки C:\GrassGreen\bin
-            string defaultPath = @"C:\GrassGreen\bin\grassc.exe";
-            if (File.Exists(defaultPath)) return defaultPath;
-
+            // 1. Standard installation C:\GrassGreen\bin\grg.exe
             string defaultGrg = @"C:\GrassGreen\bin\grg.exe";
             if (File.Exists(defaultGrg)) return defaultGrg;
 
-            // 3. Поиск в системной переменной PATH
-            string pathEnv = Environment.GetEnvironmentVariable("PATH");
-            if (!string.IsNullOrEmpty(pathEnv))
+            // 2. Search parent directories for bin\grg.exe or grg.exe
+            if (!string.IsNullOrEmpty(sourcePath))
             {
-                var paths = pathEnv.Split(';');
-                foreach (var p in paths)
+                try
                 {
-                    string clean = p.Trim();
-                    if (string.IsNullOrEmpty(clean)) continue;
+                    string currentDir = Directory.Exists(sourcePath) ? sourcePath : Path.GetDirectoryName(sourcePath);
+                    while (!string.IsNullOrEmpty(currentDir))
+                    {
+                        string candidateBin = Path.Combine(currentDir, "bin", "grg.exe");
+                        if (File.Exists(candidateBin)) return candidateBin;
 
-                    string checkGrassc = Path.Combine(clean, "grassc.exe");
-                    if (File.Exists(checkGrassc)) return checkGrassc;
+                        string candidateRoot = Path.Combine(currentDir, "grg.exe");
+                        if (File.Exists(candidateRoot)) return candidateRoot;
 
-                    string checkGrg = Path.Combine(clean, "grg.exe");
-                    if (File.Exists(checkGrg)) return checkGrg;
+                        currentDir = Directory.GetParent(currentDir)?.FullName;
+                    }
+                }
+                catch
+                {
                 }
             }
 
-            // 4. Fallback на имя исполняемого файла в надежде на системный PATH
-            return "grassc.exe";
+            // 3. Search PATH for grg.exe
+            string pathEnv = Environment.GetEnvironmentVariable("PATH");
+            if (!string.IsNullOrEmpty(pathEnv))
+            {
+                foreach (string p in pathEnv.Split(';'))
+                {
+                    string clean = p.Trim();
+                    if (string.IsNullOrEmpty(clean)) continue;
+                    try
+                    {
+                        string checkGrg = Path.Combine(clean, "grg.exe");
+                        if (File.Exists(checkGrg)) return checkGrg;
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+
+            return null;
         }
 
-        public static async Task<bool> BuildActiveFileAsync()
+        public static string FindGrassCompiler(string sourceFilePath)
+        {
+            return FindGrgExecutable(sourceFilePath) ?? "grg.exe";
+        }
+
+        public static Task<bool> BuildActiveFileAsync()
+        {
+            return ExecuteProjectCommandAsync(runAfterBuild: false);
+        }
+
+        public static Task RunActiveFileAsync()
+        {
+            return ExecuteProjectCommandAsync(runAfterBuild: true);
+        }
+
+        public static async Task<bool> ExecuteProjectCommandAsync(bool runAfterBuild)
         {
             await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
 
-            string filePath = GetActiveGrassFilePath();
-            if (string.IsNullOrEmpty(filePath))
+            SaveAllOpenGrassDocuments();
+
+            string activeDocPath = GetActiveGrassFilePath() ?? GetActiveDocumentFilePath();
+            string solutionDir = GetSolutionDirectory();
+
+            if (!TryFindProjectRoot(activeDocPath, solutionDir, out string workingDir, out bool hasGrassToml))
             {
-                Log("Ошибка: активный файл не является документом GrassGreen (.grass).");
+                Log("Ошибка: не найдена папка проекта GrassGreen (.grass или grass.toml).");
                 return false;
             }
 
-            SaveActiveDocument();
+            string grgExe = FindGrgExecutable(activeDocPath ?? workingDir) ?? "grg.exe";
+            string args = hasGrassToml
+                ? (runAfterBuild ? "build -r" : "build")
+                : (runAfterBuild ? "--all -r" : "--all");
 
-            string dir = Path.GetDirectoryName(filePath);
-            string fileName = Path.GetFileName(filePath);
-            string compiler = FindGrassCompiler(filePath);
-            string expectedExe = Path.ChangeExtension(filePath, ".exe");
-
-            Log($"--- Сборка GrassGreen начата: {fileName} ---");
-            Log($"Путь к компилятору: {compiler}");
-            Log($"Аргументы: -O3 -emit-exe \"{filePath}\"");
+            Log($"=== GrassGreen: {grgExe} {args} (cwd: {workingDir}) ===");
 
             var psi = new ProcessStartInfo
             {
-                FileName = compiler,
-                Arguments = $"-O3 -emit-exe \"{filePath}\"",
-                WorkingDirectory = dir,
+                FileName = grgExe,
+                Arguments = args,
+                WorkingDirectory = workingDir,
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
                 CreateNoWindow = true
             };
 
@@ -178,16 +317,22 @@ namespace GrassGreen.VisualStudio.Execution
                     {
                         proc.OutputDataReceived += (s, e) =>
                         {
-                            if (!string.IsNullOrEmpty(e.Data))
+                            if (e.Data != null)
                             {
-                                Log(e.Data);
+                                lock (OutputLock)
+                                {
+                                    Log(e.Data, timestamp: false);
+                                }
                             }
                         };
                         proc.ErrorDataReceived += (s, e) =>
                         {
-                            if (!string.IsNullOrEmpty(e.Data))
+                            if (e.Data != null)
                             {
-                                Log(e.Data);
+                                lock (OutputLock)
+                                {
+                                    Log(e.Data, timestamp: false);
+                                }
                             }
                         };
 
@@ -196,67 +341,16 @@ namespace GrassGreen.VisualStudio.Execution
                         proc.BeginErrorReadLine();
                         proc.WaitForExit();
 
-                        if (proc.ExitCode == 0)
-                        {
-                            Log($"Сборка успешно завершена: {expectedExe}");
-                            return true;
-                        }
-                        else
-                        {
-                            Log($"Ошибка компиляции. Код завершения: {proc.ExitCode}");
-                            return false;
-                        }
+                        Log($"=== Завершено с кодом {proc.ExitCode} ===");
+                        return proc.ExitCode == 0;
                     }
                 }
                 catch (Exception ex)
                 {
-                    Log($"Исключение при вызове компилятора: {ex.Message}");
+                    Log($"Ошибка запуска '{grgExe}': {ex.Message}");
                     return false;
                 }
             });
-        }
-
-        public static async Task RunActiveFileAsync()
-        {
-            await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
-
-            string filePath = GetActiveGrassFilePath();
-            if (string.IsNullOrEmpty(filePath))
-            {
-                Log("Ошибка: активный файл не является документом GrassGreen (.grass).");
-                return;
-            }
-
-            SaveActiveDocument();
-
-            string dir = Path.GetDirectoryName(filePath);
-            string fileName = Path.GetFileName(filePath);
-            string compiler = FindGrassCompiler(filePath);
-
-            Log($"--- Запуск GrassGreen: {fileName} ---");
-            Log($"Исполняемый файл: {compiler} \"{filePath}\"");
-
-            // Запуск в отдельном окне командной строки для полноценного консольного I/O
-            string cmdArgs = $"/c title GrassGreen: {fileName} && \"{compiler}\" -r \"{filePath}\" & echo. & echo [GrassGreen] Exit code: %ERRORLEVEL% & pause";
-
-            var psi = new ProcessStartInfo
-            {
-                FileName = "cmd.exe",
-                Arguments = cmdArgs,
-                WorkingDirectory = dir,
-                UseShellExecute = true,
-                CreateNoWindow = false
-            };
-
-            try
-            {
-                Process.Start(psi);
-                Log($"Процесс запущен в отдельном терминальном окне: {fileName}");
-            }
-            catch (Exception ex)
-            {
-                Log($"Ошибка при запуске процесса: {ex.Message}");
-            }
         }
     }
 }

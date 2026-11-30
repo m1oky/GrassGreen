@@ -24,6 +24,8 @@ namespace grass::codegen {
         uint32_t string_counter_ = 0;
         std::string source_path_;
         bool freestanding_ = false;
+        mutable std::string last_error_file_;
+        mutable int last_error_line_ = 0;
 
         INativeOOPDelegate* oop_delegate_ = nullptr;
         INativeMemoryDelegate* memory_delegate_ = nullptr;
@@ -55,6 +57,7 @@ namespace grass::codegen {
 
         struct GlobalDeclSpec {
             std::string global_sym;
+            std::string class_name;
             std::string var_name;
             std::string type_name;
             bool is_explicit_ptr = false;
@@ -66,6 +69,8 @@ namespace grass::codegen {
         };
         std::vector<GlobalDeclSpec> global_decls_;
         std::unordered_map<std::string, VarBinding> global_vars_;
+        std::unordered_map<std::string, std::unordered_map<std::string, VarBinding>> static_fields_;
+        std::unordered_map<std::string, std::unordered_set<std::string>> static_class_methods_;
         bool globals_initialized_ = false;
 
         struct LoopContext {
@@ -121,6 +126,8 @@ namespace grass::codegen {
                          bool is_array = false, ir::IRType* arr_elem_t = nullptr, const std::string& arr_elem_struct = "");
         const VarBinding* lookup_var(const std::string& name) const;
         VarBinding* lookup_var_mut(const std::string& name);
+        const VarBinding* lookup_static_field(const std::string& cls_name, const std::string& field_name) const;
+        VarBinding* lookup_static_field_mut(const std::string& cls_name, const std::string& field_name);
         ir::ValueId var_addr(const VarBinding* var);
         ir::IRType* predict_array_elem_from_tokens(const std::vector<GrassToken>& toks, size_t start, size_t end);
         ir::ValueId encode_array_slot(ir::ValueId val, ir::IRType* target_elem_t);
@@ -145,6 +152,8 @@ namespace grass::codegen {
         std::string add_rodata_string(const std::string& str);
         ir::ValueId coerce_type(ir::ValueId val, ir::IRType* target_type);
         void match_types(ir::ValueId& lhs, ir::ValueId& rhs);
+        void record_error_loc(const GrassToken& tok) const;
+        ir::ValueId emit_inc_dec_addr(ir::ValueId addr, ir::IRType* val_type, bool is_inc, bool is_prefix, const std::string& name = "incdec", ir::ValueId preloaded = 0);
     public:
         ASTLowerer(const std::vector<GrassToken>& tokens,
                    ir::IRModule& module,
@@ -159,6 +168,8 @@ namespace grass::codegen {
                    native::GrassNativeMemory* mem_mgr = nullptr);
         bool lower_declaration(std::string& error);
         bool lower(std::string& error);
+        const std::string& last_error_file() const { return last_error_file_; }
+        int last_error_line() const { return last_error_line_; }
     private:
         static bool is_type_or_func_keyword(const std::string& s);
         static bool is_var_keyword(const std::string& s);

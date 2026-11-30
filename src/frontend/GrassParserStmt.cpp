@@ -278,6 +278,13 @@ std::unique_ptr<StmtAST> GrassParser::parseStatement() {
         }
     }
 
+    bool is_final_decl = false;
+    while (peek().kind == TOK_IDENT && (peek().text == "final" || peek().text == "static") &&
+           (isTypeStart(1) || isVarKeyword(peek(1).text) || peek(1).text == "final" || peek(1).text == "static")) {
+        if (peek().text == "final") is_final_decl = true;
+        advance();
+    }
+
     bool is_type = isTypeStart();
 
     if (is_type) {
@@ -285,7 +292,7 @@ std::unique_ptr<StmtAST> GrassParser::parseStatement() {
         int ptr_depth = 0;
         parseTypeSpec(tname, ptr_depth);
         if (peek().kind == TOK_IDENT) {
-            return parseVarDecl(tname, ptr_depth, false);
+            return parseVarDecl(tname, ptr_depth, false, is_final_decl);
         }
         reportError(peek().loc(filename), "Expected identifier after type '" + tname + "'", "Provide variable name");
         synchronize();
@@ -300,7 +307,7 @@ std::unique_ptr<StmtAST> GrassParser::parseStatement() {
         if (isTypeName(peek().text)) {
             parseTypeSpec(tname, ptr_depth);
         }
-        return parseVarDecl(tname, ptr_depth, is_const);
+        return parseVarDecl(tname, ptr_depth, is_const, is_final_decl);
     }
 
     // Assignment or expression statement
@@ -351,39 +358,56 @@ std::unique_ptr<BlockStmtAST> GrassParser::parseBlock() {
     return std::make_unique<BlockStmtAST>(loc, std::move(stmts));
 }
 
-std::unique_ptr<StmtAST> GrassParser::parseVarDecl(const std::string& type_name, int ptr_depth, bool is_const) {
-    if (peek().kind != TOK_IDENT) {
-        reportError(peek().loc(filename), "Expected variable name in declaration", "Provide variable identifier");
+std::unique_ptr<StmtAST> GrassParser::parseVarDecl(const std::string& type_name, int ptr_depth, bool is_const, bool is_final) {
+    auto parseOneDecl = [&](int cur_ptr) -> std::unique_ptr<VarDeclStmtAST> {
+        if (peek().kind != TOK_IDENT) {
+            reportError(peek().loc(filename), "Expected variable name in declaration", "Provide variable identifier");
+            return nullptr;
+        }
+        auto tok = advance();
+        std::string vname = tok.text;
+        std::unique_ptr<ExprAST> init = nullptr;
+        bool is_direct_ctor = false;
+        std::vector<std::unique_ptr<ExprAST>> ctor_args;
+
+        if (match(TOK_ASSIGN)) {
+            init = parseExpression();
+        } else if (cur_ptr == 0 && check(TOK_LPAREN)) {
+            advance(); // '('
+            if (!check(TOK_RPAREN) && !isAtEnd()) {
+                do {
+                    ctor_args.push_back(parseExpression());
+                } while (match(TOK_COMMA));
+            }
+            if (!match(TOK_RPAREN)) {
+                reportError(peek().loc(filename), "Expected ')' after constructor arguments for '" + vname + "'", "Close constructor arguments with ')'");
+            }
+            is_direct_ctor = true;
+        }
+        return std::make_unique<VarDeclStmtAST>(tok.loc(filename), type_name, vname, cur_ptr, is_const, std::move(init), is_direct_ctor, std::move(ctor_args), is_final);
+    };
+
+    auto first = parseOneDecl(ptr_depth);
+    if (!first) {
         synchronize();
         return nullptr;
     }
-    auto tok = advance();
-    std::string vname = tok.text;
-    std::unique_ptr<ExprAST> init = nullptr;
-    bool is_direct_ctor = false;
-    std::vector<std::unique_ptr<ExprAST>> ctor_args;
 
-    if (match(TOK_ASSIGN)) {
-        init = parseExpression();
-    } else if (ptr_depth == 0 && check(TOK_LPAREN)) {
-        advance(); // '('
-        if (!check(TOK_RPAREN) && !isAtEnd()) {
-            do {
-                ctor_args.push_back(parseExpression());
-            } while (match(TOK_COMMA));
-        }
-        if (!match(TOK_RPAREN)) {
-            reportError(peek().loc(filename), "Expected ')' after constructor arguments for '" + vname + "'", "Close constructor arguments with ')'");
-        }
-        is_direct_ctor = true;
+    while (match(TOK_COMMA)) {
+        int item_ptr = 0;
+        while (match(TOK_STAR)) item_ptr++;
+        int effective_ptr = (item_ptr > 0) ? item_ptr : ptr_depth;
+        auto extra = parseOneDecl(effective_ptr);
+        if (!extra) break;
+        first->extra_decls.push_back(std::move(extra));
     }
 
     if (!match(TOK_SEMI)) {
-        reportError(peek().loc(filename), "Expected ';' after variable declaration of '" + vname + "', found '" + peek().text + "'", "Insert ';' to end declaration");
+        reportError(peek().loc(filename), "Expected ';' after variable declaration of '" + first->var_name + "', found '" + peek().text + "'", "Insert ';' to end declaration");
         synchronize();
     }
 
-    return std::make_unique<VarDeclStmtAST>(tok.loc(filename), type_name, vname, ptr_depth, is_const, std::move(init), is_direct_ctor, std::move(ctor_args));
+    return first;
 }
 
 std::unique_ptr<StmtAST> GrassParser::parseIf() {

@@ -1,5 +1,5 @@
 #define GRASSVM_EXPORTS
-#include "grassvm.h"
+#include "../../include/grassvm.h"
 #include "frontend/GrassSyntax.h"
 #include "frontend/GrassLangGen.h"
 #include "media/Grass2DGraphics.h"
@@ -852,6 +852,306 @@ GRG_API int64_t grass_native_thread_id(void) {
     return (int64_t)GetCurrentThreadId();
 #else
     return 0;
+#endif
+}
+
+// =========================================================================
+// Core Native Runtime Exports (Memory, Strings, Vectors, Console I/O, Time, FS, Sync, Math)
+// =========================================================================
+GRG_API void* grass_alloc(size_t size) {
+    return std::calloc(size ? size : 1, 1);
+}
+GRG_API void grass_free(void* ptr) {
+    std::free(ptr);
+}
+GRG_API void* grass_realloc(void* ptr, size_t new_size) {
+    return std::realloc(ptr, new_size ? new_size : 1);
+}
+GRG_API void* mem_alloc(size_t size) { return grass_alloc(size); }
+GRG_API void mem_free(void* ptr) { grass_free(ptr); }
+GRG_API void* memory_alloc(size_t size) { return grass_alloc(size); }
+GRG_API void memory_free_block(void* ptr) { grass_free(ptr); }
+
+GRG_API char* grass_str_concat(const char* a, const char* b) {
+    size_t la = a ? std::strlen(a) : 0;
+    size_t lb = b ? std::strlen(b) : 0;
+    char* out = (char*)grass_alloc(la + lb + 1);
+    if (!out) return nullptr;
+    if (la > 0) std::memcpy(out, a, la);
+    if (lb > 0) std::memcpy(out + la, b, lb);
+    out[la + lb] = '\0';
+    return out;
+}
+GRG_API int64_t grass_str_eq(const char* a, const char* b) {
+    if (a == b) return 1;
+    if (!a || !b) return 0;
+    return std::strcmp(a, b) == 0 ? 1 : 0;
+}
+GRG_API int64_t grass_strlen(const char* s) { return s ? (int64_t)std::strlen(s) : 0; }
+GRG_API int64_t grass_strcmp(const char* a, const char* b) {
+    if (a == b) return 0;
+    if (!a) return -1;
+    if (!b) return 1;
+    return (int64_t)std::strcmp(a, b);
+}
+GRG_API int64_t grass_str_contains(const char* s, const char* sub) {
+    if (!s) return 0;
+    if (!sub || sub[0] == '\0') return 1;
+    return std::strstr(s, sub) != nullptr ? 1 : 0;
+}
+GRG_API int64_t contains(const char* s, const char* sub) {
+    return grass_str_contains(s, sub);
+}
+GRG_API char* grass_substr(const char* s, int64_t start, int64_t length) {
+    if (!s) {
+        char* empty = (char*)grass_alloc(1);
+        if (empty) empty[0] = '\0';
+        return empty;
+    }
+    size_t slen = std::strlen(s);
+    if (start < 0) start = 0;
+    if ((size_t)start >= slen || length == 0) {
+        char* empty = (char*)grass_alloc(1);
+        if (empty) empty[0] = '\0';
+        return empty;
+    }
+    size_t avail = slen - (size_t)start;
+    size_t copy_len = (length < 0) ? avail : std::min((size_t)length, avail);
+    char* out = (char*)grass_alloc(copy_len + 1);
+    if (!out) return nullptr;
+    if (copy_len > 0) std::memcpy(out, s + start, copy_len);
+    out[copy_len] = '\0';
+    return out;
+}
+GRG_API char* substr(const char* s, int64_t start, int64_t length) {
+    return grass_substr(s, start, length);
+}
+GRG_API char* grass_str_replace(const char* s, const char* from, const char* to) {
+    std::string res = s ? s : "";
+    std::string f = from ? from : "";
+    std::string t = to ? to : "";
+    if (!f.empty()) {
+        size_t pos = 0;
+        while ((pos = res.find(f, pos)) != std::string::npos) {
+            res.replace(pos, f.length(), t);
+            pos += t.length();
+        }
+    }
+    char* out = (char*)grass_alloc(res.size() + 1);
+    if (!out) return nullptr;
+    if (!res.empty()) std::memcpy(out, res.data(), res.size());
+    out[res.size()] = '\0';
+    return out;
+}
+GRG_API char* replace(const char* s, const char* from, const char* to) {
+    return grass_str_replace(s, from, to);
+}
+GRG_API char* grass_str_dup(const char* s) {
+    size_t len = s ? std::strlen(s) : 0;
+    char* out = (char*)grass_alloc(len + 1);
+    if (out) {
+        if (len > 0) std::memcpy(out, s, len);
+        out[len] = '\0';
+    }
+    return out;
+}
+GRG_API double grass_str_to_double(const char* s) {
+    return s ? std::strtod(s, nullptr) : 0.0;
+}
+GRG_API int64_t str_len(const char* s) { return grass_strlen(s); }
+GRG_API int64_t str_eq(const char* a, const char* b) { return grass_str_eq(a, b); }
+GRG_API int64_t streq(const char* a, const char* b) { return grass_str_eq(a, b); }
+GRG_API int64_t str_cmp(const char* a, const char* b) { return grass_strcmp(a, b); }
+GRG_API int64_t str_contains(const char* s, const char* sub) { return grass_str_contains(s, sub); }
+GRG_API int64_t str_find(const char* s, const char* sub) { return grass_str_contains(s, sub); }
+GRG_API char* str_substr(const char* s, int64_t start, int64_t length) { return grass_substr(s, start, length); }
+GRG_API char* str_replace(const char* s, const char* from, const char* to) { return grass_str_replace(s, from, to); }
+GRG_API char* str_cat(const char* a, const char* b) { return grass_str_concat(a, b); }
+GRG_API char* str_dup(const char* s) { return grass_str_dup(s); }
+GRG_API char* str_trim(const char* s) { return (char*)grass_trim(s); }
+GRG_API int64_t str_to_int(const char* s) { return s ? std::strtoll(s, nullptr, 10) : 0; }
+GRG_API int64_t stoi(const char* s) { return str_to_int(s); }
+GRG_API double stod(const char* s) { return grass_str_to_double(s); }
+GRG_API char* int_to_str(int64_t v) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%lld", (long long)v);
+    size_t len = std::strlen(buf);
+    char* out = (char*)grass_alloc(len + 1);
+    if (out) std::memcpy(out, buf, len + 1);
+    return out;
+}
+
+struct GrassVecHeader {
+    int64_t len;
+    int64_t cap;
+    int64_t* data;
+};
+
+GRG_API void* grass_array_create(int64_t initial_len) {
+    GrassVecHeader* v = (GrassVecHeader*)grass_alloc(sizeof(GrassVecHeader));
+    if (!v) return nullptr;
+    int64_t cap = initial_len > 8 ? initial_len : 8;
+    v->len = initial_len > 0 ? initial_len : 0;
+    v->cap = cap;
+    v->data = (int64_t*)grass_alloc((size_t)cap * sizeof(int64_t));
+    return v;
+}
+GRG_API int64_t grass_array_len(void* vp) {
+    GrassVecHeader* v = (GrassVecHeader*)vp;
+    return v ? v->len : 0;
+}
+GRG_API int64_t grass_array_get(void* vp, int64_t idx) {
+    GrassVecHeader* v = (GrassVecHeader*)vp;
+    if (!v || !v->data || idx < 0 || idx >= v->len) return 0;
+    return v->data[idx];
+}
+GRG_API void grass_array_set(void* vp, int64_t idx, int64_t val) {
+    GrassVecHeader* v = (GrassVecHeader*)vp;
+    if (!v || !v->data || idx < 0 || idx >= v->len) return;
+    v->data[idx] = val;
+}
+GRG_API void grass_array_push(void* vp, int64_t val) {
+    GrassVecHeader* v = (GrassVecHeader*)vp;
+    if (!v) return;
+    if (v->len >= v->cap) {
+        int64_t new_cap = v->cap > 0 ? v->cap * 2 : 8;
+        int64_t* nd = (int64_t*)grass_realloc(v->data, (size_t)new_cap * sizeof(int64_t));
+        if (!nd) return;
+        v->data = nd;
+        v->cap = new_cap;
+    }
+    v->data[v->len++] = val;
+}
+GRG_API void vec_push(void* vp, int64_t val) { grass_array_push(vp, val); }
+GRG_API int64_t vec_pop(void* vp) {
+    GrassVecHeader* v = (GrassVecHeader*)vp;
+    if (!v || !v->data || v->len <= 0) return 0;
+    return v->data[--v->len];
+}
+GRG_API int64_t vec_size(void* vp) { return grass_array_len(vp); }
+GRG_API int64_t vec_empty(void* vp) { return grass_array_len(vp) == 0 ? 1 : 0; }
+GRG_API void vec_clear(void* vp) {
+    GrassVecHeader* v = (GrassVecHeader*)vp;
+    if (v) v->len = 0;
+}
+GRG_API void* vec_data(void* vp) {
+    GrassVecHeader* v = (GrassVecHeader*)vp;
+    return v ? (void*)v->data : nullptr;
+}
+
+GRG_API void grass_print_int(int64_t v) { std::printf("%lld", (long long)v); }
+GRG_API void grass_print_double(double v) { std::printf("%.6g", v); }
+GRG_API void grass_print_str(const char* s) { std::fputs(s ? s : "", stdout); }
+GRG_API void grass_print_bool(int64_t b) { std::fputs(b ? "true" : "false", stdout); }
+GRG_API void grass_print_char(int64_t c) { std::putchar((int)c); }
+GRG_API void grass_print_ptr(const void* p) { std::printf("%p", p); }
+GRG_API void grass_print_newline(void) { std::putchar('\n'); std::fflush(stdout); }
+GRG_API void gout_flush(void) { std::fflush(stdout); }
+GRG_API int64_t grass_read_int(void) {
+    long long v = 0;
+    if (std::scanf("%lld", &v) != 1) return 0;
+    return (int64_t)v;
+}
+GRG_API const char* grass_read_str(void) {
+    char buf[4096];
+    if (!std::fgets(buf, sizeof(buf), stdin)) return capi_intern_str("");
+    size_t len = std::strlen(buf);
+    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) buf[--len] = '\0';
+    return capi_intern_str(buf);
+}
+
+GRG_API int64_t clock_ms(void) { return (int64_t)GrassTime::now_ms(); }
+GRG_API int64_t now_ms(void) { return (int64_t)GrassTime::now_ms(); }
+GRG_API int64_t time_now_ms(void) { return (int64_t)GrassTime::now_ms(); }
+GRG_API int64_t time_now_us(void) { return (int64_t)(GrassTime::now_ms() * 1000); }
+GRG_API int64_t timestamp(void) { return (int64_t)(GrassTime::now_ms() / 1000); }
+GRG_API void sleep_ms(int64_t ms) { if (ms > 0) GrassTime::sleep_ms((int)ms); }
+GRG_API void time_sleep(int64_t ms) { sleep_ms(ms); }
+GRG_API void grass_sleep(int64_t ms) { sleep_ms(ms); }
+
+static uint64_t g_capi_timer_start = 0;
+static uint64_t g_capi_timer_end = 0;
+GRG_API void start_time(void) { g_capi_timer_start = (uint64_t)GrassTime::now_ms(); }
+GRG_API double stop_time(void) {
+    g_capi_timer_end = (uint64_t)GrassTime::now_ms();
+    return (double)(g_capi_timer_end - g_capi_timer_start);
+}
+GRG_API const char* conclus_time(void) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.2f ms", (double)(g_capi_timer_end - g_capi_timer_start));
+    return capi_intern_str(buf);
+}
+
+GRG_API double lerp(double a, double b, double t) { return a + (b - a) * t; }
+GRG_API double discor(double a, double b, double c) { return b * b - 4.0 * a * c; }
+
+GRG_API const char* fs_read_all(const char* path) { return fs_read(path); }
+GRG_API int64_t fs_write_all(const char* path, const char* txt) { return fs_write(path, txt); }
+GRG_API int64_t fs_delete(const char* path) { return fs_remove(path); }
+GRG_API int64_t fs_get_size(const char* path) { return fs_size(path); }
+GRG_API int64_t exists(const char* path) { return fs_exists(path); }
+
+GRG_API int64_t mutex_create(void) {
+#if defined(_WIN32)
+    CRITICAL_SECTION* cs = new CRITICAL_SECTION();
+    InitializeCriticalSection(cs);
+    return (int64_t)(uintptr_t)cs;
+#else
+    return 0;
+#endif
+}
+GRG_API void mutex_lock(int64_t handle) {
+#if defined(_WIN32)
+    if (handle) EnterCriticalSection((CRITICAL_SECTION*)(uintptr_t)handle);
+#endif
+}
+GRG_API void mutex_unlock(int64_t handle) {
+#if defined(_WIN32)
+    if (handle) LeaveCriticalSection((CRITICAL_SECTION*)(uintptr_t)handle);
+#endif
+}
+GRG_API void mutex_destroy(int64_t handle) {
+#if defined(_WIN32)
+    if (handle) {
+        CRITICAL_SECTION* cs = (CRITICAL_SECTION*)(uintptr_t)handle;
+        DeleteCriticalSection(cs);
+        delete cs;
+    }
+#endif
+}
+GRG_API void thread_join(int64_t handle) {
+#if defined(_WIN32)
+    if (handle) {
+        WaitForSingleObject((HANDLE)(uintptr_t)handle, INFINITE);
+        CloseHandle((HANDLE)(uintptr_t)handle);
+    }
+#endif
+}
+GRG_API void thread_detach(int64_t handle) {
+#if defined(_WIN32)
+    if (handle) CloseHandle((HANDLE)(uintptr_t)handle);
+#endif
+}
+GRG_API int64_t thread_id(void) { return grass_native_thread_id(); }
+GRG_API void thread_sleep(int64_t ms) { sleep_ms(ms); }
+
+GRG_API int64_t ffi_open(const char* lib_name) {
+#if defined(_WIN32)
+    return lib_name ? (int64_t)(uintptr_t)LoadLibraryA(lib_name) : 0;
+#else
+    return 0;
+#endif
+}
+GRG_API int64_t ffi_sym(int64_t lib_handle, const char* func_name) {
+#if defined(_WIN32)
+    return (lib_handle && func_name) ? (int64_t)(uintptr_t)GetProcAddress((HMODULE)(uintptr_t)lib_handle, func_name) : 0;
+#else
+    return 0;
+#endif
+}
+GRG_API void ffi_close(int64_t lib_handle) {
+#if defined(_WIN32)
+    if (lib_handle) FreeLibrary((HMODULE)(uintptr_t)lib_handle);
 #endif
 }
 

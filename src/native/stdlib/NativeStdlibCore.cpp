@@ -8,17 +8,31 @@ namespace grass::native {
         ir::IRType* i64_t = ctx.get_i64_type();
         ir::IRType* f64_t = ctx.get_f64_type();
         ir::IRType* ptr_t = ctx.get_ptr_type();
+        ir::IRType* str_t = ctx.get_ptr_type(ctx.get_i8_type());
 
         register_function({ "grass_print_int", "io", v_t, { i64_t }, { "v" }, false, true, false, "", backend::TargetABI::Win64 });
         register_function({ "grass_print_double", "io", v_t, { f64_t }, { "v" }, false, true, false, "", backend::TargetABI::Win64 });
-        register_function({ "grass_print_str", "io", v_t, { ptr_t }, { "s" }, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_print_str", "io", v_t, { str_t }, { "s" }, false, true, false, "", backend::TargetABI::Win64 });
         register_function({ "grass_print_newline", "io", v_t, {}, {}, false, true, false, "", backend::TargetABI::Win64 });
         register_function({ "grass_print_bool", "io", v_t, { i64_t }, { "b" }, false, true, false, "", backend::TargetABI::Win64 });
         register_function({ "grass_print_ptr", "io", v_t, { i64_t }, { "p" }, false, true, false, "", backend::TargetABI::Win64 });
         register_function({ "grass_print_char", "io", v_t, { i64_t }, { "ch" }, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_str_concat", "io", str_t, { str_t, str_t }, { "a", "b" }, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_str_eq", "io", i64_t, { str_t, str_t }, { "a", "b" }, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_strlen", "io", i64_t, { str_t }, { "s" }, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_str_contains", "io", i64_t, { str_t, str_t }, { "s", "sub" }, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_substr", "io", str_t, { str_t, i64_t, i64_t }, { "s", "start", "len" }, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_str_replace", "io", str_t, { str_t, str_t, str_t }, { "s", "from", "to" }, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_str_to_double", "io", f64_t, { str_t }, { "s" }, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_to_upper", "io", str_t, { str_t }, { "s" }, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_to_lower", "io", str_t, { str_t }, { "s" }, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_trim", "io", str_t, { str_t }, { "s" }, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_float_to_str", "io", str_t, { f64_t }, { "v" }, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "int_to_str", "io", str_t, { i64_t }, { "v" }, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "str_to_int", "io", i64_t, { str_t }, { "s" }, false, true, false, "", backend::TargetABI::Win64 });
         register_function({ "gout_flush", "io", v_t, {}, {}, false, true, false, "", backend::TargetABI::Win64 });
         register_function({ "grass_read_int", "io", i64_t, {}, {}, false, true, false, "", backend::TargetABI::Win64 });
-        register_function({ "grass_read_str", "io", ptr_t, {}, {}, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_read_str", "io", str_t, {}, {}, false, true, false, "", backend::TargetABI::Win64 });
     }
 
     void GrassNativeStdlib::populate_math(ir::IRContext& ctx) {

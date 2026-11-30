@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 
 namespace GrassGreen.VisualStudio.Constants
 {
@@ -53,7 +54,7 @@ namespace GrassGreen.VisualStudio.Constants
         public static readonly HashSet<string> Keywords = new HashSet<string>(StringComparer.Ordinal)
         {
             "take", "set", "volatile", "static", "const", "struct", "enum", "array",
-            "thread", "async", "return", "if", "else", "while", "for", "break",
+            "thread", "async", "return", "if", "else", "while", "class", "namespace", "public", "private", "protected", "final", "virtual", "override", "new", "delete", "self", "super", "as", "extends", "implements", "nullptr", "for", "break",
             "continue", "match", "switch", "case", "default", "tab", "use", "utf", "not_clear", "clear", "cls",
             "clearable", "virtual_struct", "physical_struct", "reboot", "poweroff",
             "folder", "dir", "file", "import", "include", "using",
@@ -62,7 +63,7 @@ namespace GrassGreen.VisualStudio.Constants
 
         public static readonly HashSet<string> Types = new HashSet<string>(StringComparer.Ordinal)
         {
-            "int", "void", "string", "float", "double", "u8", "u16", "u32", "u64",
+            "int", "vec", "vector", "String", "void", "string", "float", "double", "u8", "u16", "u32", "u64",
             "i8", "i16", "i32", "i64", "f32", "f64", "byte", "ptr", "const",
             "bool", "char", "array", "num", "str", "auto", "Vec3", "Mat4"
         };
@@ -89,8 +90,85 @@ namespace GrassGreen.VisualStudio.Constants
 
         public static readonly HashSet<string> Streams = new HashSet<string>(StringComparer.Ordinal)
         {
-            "gout", "gin", "endl", "cout", "cin", "text"
+            "gout", "gin", "endl", "cout", "cin"
         };
+
+        public const string DefaultStdlibDir = @"C:\GrassGreen\stdlib";
+
+        public static readonly List<BuiltinFunctionInfo> VecMethods = new List<BuiltinFunctionInfo>
+        {
+            new BuiltinFunctionInfo("push", "void push(T val)", "Добавляет элемент в конец вектора vec<T>.", "push(val)", "core"),
+            new BuiltinFunctionInfo("pop", "T pop()", "Удаляет и возвращает последний элемент вектора.", "pop()", "core"),
+            new BuiltinFunctionInfo("size", "int size()", "Возвращает количество элементов в векторе.", "size()", "core"),
+            new BuiltinFunctionInfo("empty", "bool empty()", "Возвращает true, если вектор пуст.", "empty()", "core"),
+            new BuiltinFunctionInfo("clear", "void clear()", "Удаляет все элементы из вектора.", "clear()", "core"),
+            new BuiltinFunctionInfo("data", "ptr data()", "Возвращает сырой указатель на буфер элементов вектора.", "data()", "core")
+        };
+
+        public static string ExtractDirectiveModuleName(string directiveText)
+        {
+            if (string.IsNullOrEmpty(directiveText) || directiveText.Length < 3)
+                return null;
+            if (directiveText[0] != '!' || directiveText[directiveText.Length - 1] != '!')
+                return null;
+            return directiveText.Substring(1, directiveText.Length - 2).Trim();
+        }
+
+        public static string ResolveDirectiveModulePath(string directiveText, string currentFilePath)
+        {
+            string modName = ExtractDirectiveModuleName(directiveText);
+            if (string.IsNullOrEmpty(modName))
+                return null;
+
+            string relFile = modName.EndsWith(".grass", StringComparison.OrdinalIgnoreCase)
+                ? modName
+                : modName + ".grass";
+
+            if (!string.IsNullOrEmpty(currentFilePath))
+            {
+                try
+                {
+                    string dir = Path.GetDirectoryName(currentFilePath);
+                    if (!string.IsNullOrEmpty(dir))
+                    {
+                        string localCandidate = Path.Combine(dir, relFile);
+                        if (File.Exists(localCandidate))
+                            return localCandidate;
+
+                        string srcCandidate = Path.Combine(dir, "src", relFile);
+                        if (File.Exists(srcCandidate))
+                            return srcCandidate;
+                    }
+                }
+                catch
+                {
+                    // Игнорируем некорректные пути
+                }
+            }
+
+            try
+            {
+                string stdlibCandidate = Path.Combine(DefaultStdlibDir, relFile);
+                if (File.Exists(stdlibCandidate))
+                    return stdlibCandidate;
+            }
+            catch
+            {
+            }
+
+            return null;
+        }
+
+        public static bool IsDirectiveValid(string directiveText, string currentFilePath)
+        {
+            if (string.IsNullOrEmpty(directiveText))
+                return false;
+
+            if (Directives.Contains(directiveText))
+                return true;
+
+            return ResolveDirectiveModulePath(directiveText, currentFilePath) != null;
+        }
 
         public static readonly HashSet<string> Constants = new HashSet<string>(StringComparer.Ordinal)
         {
@@ -191,6 +269,7 @@ namespace GrassGreen.VisualStudio.Constants
             new BuiltinFunctionInfo("contains", "bool contains(string str, string substr)", "Проверка наличия подстроки (возвращает 1 или 0).", "contains(str, substr)", "core"),
             new BuiltinFunctionInfo("trim", "string trim(string str)", "Удаление начальных и завершающих пробелов и переводов строк.", "trim(str)", "core"),
             new BuiltinFunctionInfo("to_str", "string to_str(take val)", "Преобразование числа в строковый тип.", "to_str(val)", "core"),
+            new BuiltinFunctionInfo("to_string", "string to_string(take val)", "Преобразование значения в строковый тип.", "to_string(val)", "core"),
             new BuiltinFunctionInfo("to_num", "float to_num(string str)", "Парсинг строки в числовое значение.", "to_num(str)", "core"),
             new BuiltinFunctionInfo("typeof", "string typeof(take val)", "Определение типа переменной (string, number, struct, array).", "typeof(val)", "core"),
             new BuiltinFunctionInfo("clear", "void clear()", "Аппаратная очистка экрана терминала.", "clear()", "core"),

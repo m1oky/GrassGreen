@@ -39,6 +39,15 @@ namespace GrassGreen.VisualStudio.Commands
                         return VSConstants.S_OK;
                 }
             }
+            else if (pguidCmdGroup == new Guid(GrassConstants.CommandSetGuidString))
+            {
+                if (prgCmds[0].cmdID == GrassConstants.RunProjectCommandId ||
+                    prgCmds[0].cmdID == GrassConstants.BuildProjectCommandId)
+                {
+                    prgCmds[0].cmdf = (uint)(OLECMDF.OLECMDF_SUPPORTED | OLECMDF.OLECMDF_ENABLED);
+                    return VSConstants.S_OK;
+                }
+            }
 
             return _nextTarget != null ? _nextTarget.QueryStatus(ref pguidCmdGroup, cCmds, prgCmds, pCmdText) : (int)OleConstants.OLECMDERR_E_NOTSUPPORTED;
         }
@@ -66,6 +75,25 @@ namespace GrassGreen.VisualStudio.Commands
                             await GrassExecutionService.BuildActiveFileAsync();
                         });
                         return VSConstants.S_OK;
+                }
+            }
+            else if (pguidCmdGroup == new Guid(GrassConstants.CommandSetGuidString))
+            {
+                if (nCmdID == GrassConstants.RunProjectCommandId)
+                {
+                    ThreadHelper.JoinableTaskFactory.RunAsync(async () =>
+                    {
+                        await GrassExecutionService.RunActiveFileAsync();
+                    });
+                    return VSConstants.S_OK;
+                }
+                if (nCmdID == GrassConstants.BuildProjectCommandId)
+                {
+                    ThreadHelper.JoinableTaskFactory.RunAsync(async () =>
+                    {
+                        await GrassExecutionService.BuildActiveFileAsync();
+                    });
+                    return VSConstants.S_OK;
                 }
             }
 

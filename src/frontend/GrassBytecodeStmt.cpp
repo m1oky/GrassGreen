@@ -519,16 +519,16 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
         return true;
     }
 
-    // Top-level modifiers (public, private, protected, final, abstract, export)
+    // Top-level modifiers (public, private, protected, final, static, abstract, export)
     while (!inside_function && peek().kind == TOK_IDENT &&
            (peek().text == "public" || peek().text == "private" || peek().text == "protected" ||
-            peek().text == "final" || peek().text == "abstract" || peek().text == "export")) {
+            peek().text == "final" || peek().text == "static" || peek().text == "abstract" || peek().text == "export")) {
         advance();
     }
 
     // Enum declarations: enum [class] Name { A, B = 1, ... };
     if (matchIdent("enum")) {
-        if (matchIdent("class") || matchIdent("struct")) {}
+        bool is_scoped = (matchIdent("class") || matchIdent("struct"));
         if (peek().kind == TOK_IDENT) {
             std::string ename = advance().text;
             if (match(TOK_COLON) && peek().kind == TOK_IDENT) advance();
@@ -546,7 +546,9 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
                             next_val = neg ? -v : v;
                         }
                     }
-                    emap[mname] = next_val++;
+                    emap[mname] = next_val;
+                    if (!is_scoped) unscoped_enum_vals_[mname] = next_val;
+                    next_val++;
                     match(TOK_COMMA);
                 }
                 consume(TOK_RBRACE, "Ожидалась закрывающая фигурная скобка '}' у enum!");
@@ -556,9 +558,30 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
         return true;
     }
 
-    // 1. ОБЪЯВЛЕНИЕ ФУНКЦИЙ (int main() {}, take my_func() {}, void my_func() {}, Token* make() {})
+    // 1. ОБЪЯВЛЕНИЕ ФУНКЦИЙ (int main() {}, take my_func() {}, void my_func() {}, Token* make() {}, vec<int>* get() {})
     bool is_func_decl = false;
-    if (!inside_function && peek().kind == TOK_IDENT &&
+    if (!inside_function && isVMVecTypeStart()) {
+        int off = 2;
+        int depth = 1;
+        while (peek(off).kind != TOK_EOF && depth > 0) {
+            if (peek(off).kind == TOK_LT) depth++;
+            else if (peek(off).kind == TOK_GT) depth--;
+            off++;
+        }
+        while (peek(off).kind == TOK_STAR) off++;
+        if (peek(off).kind == TOK_IDENT && peek(off + 1).kind == TOK_LPAREN) {
+            int scan = off + 2;
+            int pdepth = 1;
+            while (peek(scan).kind != TOK_EOF && pdepth > 0) {
+                if (peek(scan).kind == TOK_LPAREN) pdepth++;
+                else if (peek(scan).kind == TOK_RPAREN) pdepth--;
+                scan++;
+            }
+            if (pdepth == 0 && peek(scan).kind == TOK_LBRACE) {
+                is_func_decl = true;
+            }
+        }
+    } else if (!inside_function && peek().kind == TOK_IDENT &&
         (isTypeOrFuncKeyword(peek().text) || g_struct_registry.count(peek().text) || enum_types_.count(peek().text))) {
         size_t off = 1;
         while (peek(off).kind == TOK_STAR) off++;
@@ -579,8 +602,13 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
         int fn_line = peek().line;
         requireLib("core", "!GrassGreen!", "объявление функции", fn_line);
 
-        string ret_type_tok = advance().text;
+        string ret_type_tok;
         bool ret_is_ptr = false;
+        if (isVMVecTypeStart()) {
+            ret_type_tok = "vec<" + parseVMVecInnerType() + ">";
+        } else {
+            ret_type_tok = advance().text;
+        }
         while (match(TOK_STAR)) ret_is_ptr = true;
         string fn_name = advance().text;
         while (match(TOK_COLON_COLON)) {
@@ -595,18 +623,20 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
         }
         vector<string> params;
         vector<pair<string, string>> param_structs;
+        vector<string> param_chars;
 
         match(TOK_LPAREN);
         if (peek().kind != TOK_RPAREN && peek().kind != TOK_EOF) {
             while (true) {
                 string ptype;
                 string pvec_elem;
+                bool pis_ptr = false;
                 if (isVMVecTypeStart()) {
                     pvec_elem = parseVMVecInnerType();
-                    while (match(TOK_STAR)) {}
+                    while (match(TOK_STAR)) pis_ptr = true;
                 } else if (isTypeOrFuncKeyword(peek().text) || g_struct_registry.count(peek().text) || enum_types_.count(peek().text)) {
                     ptype = advance().text;
-                    while (match(TOK_STAR)) {}
+                    while (match(TOK_STAR)) pis_ptr = true;
                 }
                 string pname = advance().text;
                 params.push_back(pname);
@@ -614,11 +644,19 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
                     var_vec_types_[pname] = pvec_elem;
                 } else if (!ptype.empty() && g_struct_registry.count(ptype)) {
                     param_structs.push_back({pname, ptype});
+                } else if (ptype == "char" && !pis_ptr) {
+                    param_chars.push_back(pname);
                 }
                 if (!match(TOK_COMMA)) break;
             }
         }
         consume(TOK_RPAREN, "Ожидалась закрывающая круглая скобка ')'!");
+
+        bool prev_ret_char = current_fn_returns_char_;
+        current_fn_returns_char_ = (ret_type_tok == "char" && !ret_is_ptr);
+        if (current_fn_returns_char_) {
+            char_ret_funcs_.insert(fn_name);
+        }
 
         emitByte(OP_JUMP);
         size_t skip_patch = code.size();
@@ -633,6 +671,9 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
         }
         user_functions[mangled_fn] = { entry_ip, params };
         func_table[mangled_fn] = entry_ip;
+        if (current_fn_returns_char_) {
+            char_ret_funcs_.insert(mangled_fn);
+        }
 
         if (!params.empty()) {
             emitByte(OP_PARAM_PROLOGUE);
@@ -650,6 +691,7 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
             auto saved_scopes = std::move(vm_scopes_);
             auto saved_loop_depths = std::move(loop_scope_depths_);
             auto saved_cont_depths = std::move(continue_scope_depths_);
+            auto saved_char_vars = char_vars_;
             vm_scopes_.clear();
             loop_scope_depths_.clear();
             continue_scope_depths_.clear();
@@ -657,12 +699,17 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
             for (const auto& ps : param_structs) {
                 registerVMVarType(ps.first, ps.second);
             }
+            for (const auto& pc : param_chars) {
+                char_vars_.insert(pc);
+            }
             parseBlock();
             popVMScope(false);
+            char_vars_ = std::move(saved_char_vars);
             vm_scopes_ = std::move(saved_scopes);
             loop_scope_depths_ = std::move(saved_loop_depths);
             continue_scope_depths_ = std::move(saved_cont_depths);
         }
+        current_fn_returns_char_ = prev_ret_char;
 
         emitByte(OP_CONST_NUM);
         emitDouble(0.0);
@@ -756,6 +803,7 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
     if (matchIdent("return")) {
         if (peek().kind != TOK_SEMI && peek().kind != TOK_RBRACE && peek().kind != TOK_EOF) {
             parseExpression();
+            if (current_fn_returns_char_) emitByte(OP_TO_CHAR);
         } else {
             emitByte(OP_CONST_NUM);
             emitDouble(0.0);

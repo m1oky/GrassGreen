@@ -199,8 +199,9 @@ namespace grass::backend {
             "memset", "memcpy", "memmove", "memcmp",
             "strlen", "strcmp", "strncmp", "strcpy", "strncpy", "strcat",
             "sprintf", "snprintf", "fprintf", "fputs",
-            "sin", "cos", "tan", "sqrt", "pow", "floor", "ceil", "fabs",
-            "atoi", "atof", "atol", "strtoll", "strtoull"
+            "sin", "cos", "tan", "sqrt", "pow", "floor", "ceil", "fabs", "abs", "round",
+            "atoi", "atof", "atol", "strtoll", "strtoull",
+            "rand", "srand", "time", "system", "remove", "_strdup"
         };
         if (crt_syms.find(s) != crt_syms.end()) return "msvcrt.dll";
 
@@ -227,9 +228,17 @@ namespace grass::backend {
             "surface", "auto_size_display", "set_text", "get_text", "set_val", "get_val",
             "set_color", "set_bg", "set_visible", "is_checked", "add_item", "clear_list",
             "get_selected", "switch_tab", "fullscreen", "web_start", "web_compile",
-            "grass_native_thread_spawn", "grass_native_thread_id"
+            "grass_native_thread_spawn", "grass_native_thread_id",
+            "clock_ms", "now_ms", "sleep_ms", "timestamp", "start_time", "stop_time", "conclus_time",
+            "discor", "lerp", "int_to_str", "gout_flush", "exists",
+            "contains", "substr", "replace", "streq", "strdup", "stoi", "stod", "to_upper", "to_lower"
         };
-        if (s.rfind("g2d_", 0) == 0 || s.rfind("gfx_", 0) == 0 ||
+        if (s.rfind("grass_", 0) == 0 || s.rfind("vec_", 0) == 0 ||
+            s.rfind("str_", 0) == 0 || s.rfind("fs_", 0) == 0 ||
+            s.rfind("time_", 0) == 0 || s.rfind("mutex_", 0) == 0 ||
+            s.rfind("thread_", 0) == 0 || s.rfind("ffi_", 0) == 0 ||
+            s.rfind("memory_", 0) == 0 || s.rfind("mem_", 0) == 0 ||
+            s.rfind("g2d_", 0) == 0 || s.rfind("gfx_", 0) == 0 ||
             s.rfind("g3d_", 0) == 0 || s.rfind("phys_", 0) == 0 ||
             s.rfind("v3_", 0) == 0 || s.rfind("m4_", 0) == 0 ||
             s.rfind("hw_", 0) == 0 || s.rfind("json_", 0) == 0 ||

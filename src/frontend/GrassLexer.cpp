@@ -128,7 +128,7 @@ vector<GrassToken> Lexer::tokenize() {
 
         at_line_start = false;
 
-        // Строковые литералы "..." или '...'
+        // Строковые литералы "..." и символьные литералы '...'
         if (c == '"' || c == '\'') {
             char quote = c;
             pos++;
@@ -139,8 +139,12 @@ vector<GrassToken> Lexer::tokenize() {
                     if (src[pos] == 'n') s += '\n';
                     else if (src[pos] == 't') s += '\t';
                     else if (src[pos] == 'r') s += '\r';
+                    else if (src[pos] == '0') s += '\0';
+                    else if (src[pos] == '\\') s += '\\';
+                    else if (src[pos] == '\'') s += '\'';
+                    else if (src[pos] == '"') s += '"';
                     else s += src[pos];
-                } else if (src[pos] == '/' && pos + 1 < src.size() && src[pos + 1] == 'n' && (pos + 2 >= src.size() || !isalpha((unsigned char)src[pos + 2]))) {
+                } else if (quote == '"' && src[pos] == '/' && pos + 1 < src.size() && src[pos + 1] == 'n' && (pos + 2 >= src.size() || !isalpha((unsigned char)src[pos + 2]))) {
                     s += '\n';
                     pos++;
                 } else {
@@ -150,7 +154,11 @@ vector<GrassToken> Lexer::tokenize() {
                 pos++;
             }
             if (pos < src.size()) pos++;
-            tokens.push_back(GrassToken(TOK_STRING, s, 0.0, tok_line, tok_col));
+            if (quote == '\'' && s.size() == 1) {
+                tokens.push_back(GrassToken(TOK_CHAR, s, (double)(unsigned char)s[0], tok_line, tok_col));
+            } else {
+                tokens.push_back(GrassToken(TOK_STRING, s, 0.0, tok_line, tok_col));
+            }
             continue;
         }
 

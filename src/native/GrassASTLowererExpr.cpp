@@ -96,6 +96,49 @@ namespace grass::codegen {
             }
         }
 
+        // Static field assignment: ClassName::field = expr or ClassName.field = expr
+        if (peek().kind == TOK_IDENT &&
+            ((peek(1).kind == TOK_COLON_COLON && peek(2).kind == TOK_IDENT &&
+              (peek(3).kind == TOK_ASSIGN || peek(3).kind == TOK_PLUS_ASSIGN || peek(3).kind == TOK_MINUS_ASSIGN ||
+               peek(3).kind == TOK_MUL_ASSIGN || peek(3).kind == TOK_DIV_ASSIGN)) ||
+             (peek(1).kind == TOK_DOT && peek(2).kind == TOK_IDENT && !lookup_var(peek().text) &&
+              oop_mgr_ && oop_mgr_->has_class(peek().text) &&
+              (peek(3).kind == TOK_ASSIGN || peek(3).kind == TOK_PLUS_ASSIGN || peek(3).kind == TOK_MINUS_ASSIGN ||
+               peek(3).kind == TOK_MUL_ASSIGN || peek(3).kind == TOK_DIV_ASSIGN)))) {
+            if (VarBinding* sf = lookup_static_field_mut(peek().text, peek(2).text)) {
+                std::string field_name = peek(2).text;
+                advance(); advance(); advance(); // ClassName ::/. field
+                GrassTokenKind op = advance().kind;
+                ir::ValueId rhs = parse_assignment(error);
+                if (!rhs) return 0;
+                ir::ValueId vaddr = var_addr(sf);
+                if (op == TOK_ASSIGN) {
+                    rhs = coerce_type(rhs, sf->type);
+                    builder_.create_store(rhs, vaddr);
+                    return rhs;
+                } else {
+                    ir::ValueId cur = builder_.create_load(vaddr, field_name);
+                    match_types(cur, rhs);
+                    ir::IRType* lt = builder_.get_function()->get_value(cur).type;
+                    ir::ValueId computed = 0;
+                    if (lt && lt->is_floating_point()) {
+                        if (op == TOK_PLUS_ASSIGN) computed = builder_.create_fadd(cur, rhs);
+                        else if (op == TOK_MINUS_ASSIGN) computed = builder_.create_fsub(cur, rhs);
+                        else if (op == TOK_MUL_ASSIGN) computed = builder_.create_fmul(cur, rhs);
+                        else computed = builder_.create_fdiv(cur, rhs);
+                    } else {
+                        if (op == TOK_PLUS_ASSIGN) computed = builder_.create_add(cur, rhs);
+                        else if (op == TOK_MINUS_ASSIGN) computed = builder_.create_sub(cur, rhs);
+                        else if (op == TOK_MUL_ASSIGN) computed = builder_.create_mul(cur, rhs);
+                        else computed = builder_.create_sdiv(cur, rhs);
+                    }
+                    computed = coerce_type(computed, sf->type);
+                    builder_.create_store(computed, vaddr);
+                    return computed;
+                }
+            }
+        }
+
         // Check for member assignment: obj.field = expr or obj.a.b = expr (supports '.' and '->')
         if (peek().kind == TOK_IDENT && (peek(1).kind == TOK_DOT || peek(1).kind == TOK_ARROW)) {
             size_t look = pos_ + 1;
@@ -240,6 +283,32 @@ namespace grass::codegen {
                 if (!rhs) return 0;
 
                 const VarBinding* var = lookup_var(arr_name);
+                VarBinding field_vb;
+                if (!var && !current_class_context_.empty() && oop_mgr_) {
+                    const VarBinding* this_var = lookup_var("this");
+                    const auto* cd = oop_mgr_->get_class(current_class_context_);
+                    if (this_var && cd) {
+                        auto fit = cd->field_indices.find(arr_name);
+                        if (fit != cd->field_indices.end()) {
+                            const auto& fld = cd->fields[fit->second];
+                            ir::ValueId this_ptr = builder_.create_load(this_var->alloca_id, "this_arr_ptr");
+                            ir::ValueId fgep = oop_mgr_->emit_field_gep(builder_, this_ptr, current_class_context_, arr_name);
+                            field_vb.alloca_id = fgep;
+                            field_vb.type = fld.type;
+                            std::string vsn = (fld.type && fld.type->is_struct()) ? fld.type->struct_name
+                                : ((fld.type && fld.type->is_pointer() && fld.type->element_type && fld.type->element_type->is_struct())
+                                   ? fld.type->element_type->struct_name : "");
+                            auto vmit = vec_struct_meta_.find(vsn);
+                            if (vmit != vec_struct_meta_.end()) {
+                                field_vb.is_vec = true;
+                                field_vb.vec_elem_type = vmit->second.elem_type;
+                                field_vb.vec_elem_struct = vmit->second.elem_struct;
+                                field_vb.struct_type_name = vsn;
+                            }
+                            var = &field_vb;
+                        }
+                    }
+                }
                 if (!var) {
                     error = "Undeclared array: " + arr_name;
                     return 0;
@@ -353,6 +422,9 @@ namespace grass::codegen {
             GrassTokenKind op = advance().kind;
 
             VarBinding* var = lookup_var_mut(var_name);
+            if (!var && !current_class_context_.empty()) {
+                var = lookup_static_field_mut(current_class_context_, var_name);
+            }
             if (!var) {
                 if (!current_class_context_.empty() && oop_mgr_) {
                     const auto* cd = oop_mgr_->get_class(current_class_context_);
@@ -428,7 +500,13 @@ namespace grass::codegen {
                 match_types(cur, rhs);
                 ir::IRType* lt = builder_.get_function()->get_value(cur).type;
                 ir::ValueId computed = 0;
-                if (lt && lt->is_floating_point()) {
+                if (op == TOK_PLUS_ASSIGN && lt && lt->is_pointer() && lt->element_type && lt->element_type->is_i8() &&
+                    var->type && var->type->is_pointer() && var->type->element_type && var->type->element_type->is_i8()) {
+                    computed = builder_.create_call("grass_str_concat", ctx_.get_ptr_type(ctx_.get_i8_type()), {
+                        coerce_type(cur, ctx_.get_ptr_type()),
+                        coerce_type(rhs, ctx_.get_ptr_type())
+                    });
+                } else if (lt && lt->is_floating_point()) {
                     if (op == TOK_PLUS_ASSIGN) computed = builder_.create_fadd(cur, rhs);
                     else if (op == TOK_MINUS_ASSIGN) computed = builder_.create_fsub(cur, rhs);
                     else if (op == TOK_MUL_ASSIGN) computed = builder_.create_fmul(cur, rhs);

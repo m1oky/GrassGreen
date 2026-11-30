@@ -232,13 +232,19 @@ namespace grass::codegen {
         return "Unknown";
     }
 
-    bool NativeCompiler::lower_ast_to_ir(const std::vector<GrassToken>& tokens,
+    static bool run_lower_ast_with_loc(const std::vector<GrassToken>& tokens,
                                          ir::IRModule& module,
                                          std::vector<uint8_t>& rodata,
                                          std::unordered_map<std::string, uint64_t>& rodata_symbols,
                                          std::string& error,
-                                         const std::string& source_path) {
-        auto profile = options_.freestanding ? grass::native::RuntimeProfile::Freestanding : grass::native::RuntimeProfile::FullOS;
+                                         const std::string& source_path,
+                                         bool freestanding,
+                                         INativeOOPDelegate* oop_del,
+                                         INativeMemoryDelegate* mem_del,
+                                         INativeStdlibDelegate* stdlib_del,
+                                         std::string& out_err_file,
+                                         int& out_err_line) {
+        auto profile = freestanding ? grass::native::RuntimeProfile::Freestanding : grass::native::RuntimeProfile::FullOS;
         auto& stdlib = grass::native::GrassNativeStdlib::instance();
         stdlib.initialize(module.context);
         ir::IRType* i64_t = module.context.get_i64_type();
@@ -252,14 +258,39 @@ namespace grass::codegen {
         stdlib.register_all_into_module(module, profile);
 
         native::MemoryRuntimeConfig mem_cfg;
-        mem_cfg.baremetal_mode = options_.freestanding;
+        mem_cfg.baremetal_mode = freestanding;
         native::GrassNativeMemory mem_mgr(mem_cfg);
         native::GrassNativeOOP oop_mgr(module, &mem_mgr);
 
-        ASTLowerer lowerer(tokens, module, rodata, rodata_symbols, source_path, options_.freestanding,
-                           oop_delegate_.get(), memory_delegate_.get(), stdlib_delegate_.get(),
-                           &oop_mgr, &mem_mgr);
-        return lowerer.lower(error);
+        ASTLowerer lowerer(tokens, module, rodata, rodata_symbols, source_path, freestanding,
+                           oop_del, mem_del, stdlib_del, &oop_mgr, &mem_mgr);
+        if (!lowerer.lower(error)) {
+            out_err_file = lowerer.last_error_file();
+            out_err_line = lowerer.last_error_line();
+            return false;
+        }
+        return true;
+    }
+
+    bool NativeCompiler::lower_ast_to_ir(const std::vector<GrassToken>& tokens,
+                                         ir::IRModule& module,
+                                         std::vector<uint8_t>& rodata,
+                                         std::unordered_map<std::string, uint64_t>& rodata_symbols,
+                                         std::string& error,
+                                         const std::string& source_path) {
+        std::string err_file;
+        int err_line = 0;
+        if (!run_lower_ast_with_loc(tokens, module, rodata, rodata_symbols, error, source_path,
+                                    options_.freestanding, oop_delegate_.get(), memory_delegate_.get(), stdlib_delegate_.get(),
+                                    err_file, err_line)) {
+            if (!err_file.empty() && err_line > 0) {
+                error = err_file + ":" + std::to_string(err_line) + ": " + error;
+            } else if (err_line > 0) {
+                error = "Line " + std::to_string(err_line) + ": " + error;
+            }
+            return false;
+        }
+        return true;
     }
 
     bool NativeCompiler::optimize_ir(ir::IRModule& module, int opt_level, std::string& error) {
@@ -429,9 +460,19 @@ __attribute__((constructor)) static void grass_auto_init_sig(void) {
         std::vector<uint8_t> rodata;
         std::unordered_map<std::string, uint64_t> rodata_symbols;
 
-        if (!lower_ast_to_ir(tokens, module, rodata, rodata_symbols, error, source_path)) {
+        std::string err_file;
+        int err_line = 0;
+        if (!run_lower_ast_with_loc(tokens, module, rodata, rodata_symbols, error, source_path,
+                                    options_.freestanding, oop_delegate_.get(), memory_delegate_.get(), stdlib_delegate_.get(),
+                                    err_file, err_line)) {
             res.success = false;
-            res.error_message = "Lowering Error: " + error;
+            if (!err_file.empty() && err_line > 0) {
+                res.error_message = err_file + ":" + std::to_string(err_line) + ": Lowering Error: " + error;
+            } else if (err_line > 0) {
+                res.error_message = "Line " + std::to_string(err_line) + ": Lowering Error: " + error;
+            } else {
+                res.error_message = "Lowering Error: " + error;
+            }
             return res;
         }
 

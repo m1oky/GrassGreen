@@ -35,6 +35,7 @@ namespace grass::native {
         std::vector<std::string> param_names;
         bool is_virtual = false;
         bool is_override = false;
+        bool is_static = false;
         int32_t vtable_index = -1;
         bool is_constructor = false;
         bool is_destructor = false;
@@ -110,7 +111,8 @@ namespace grass::native {
                         const std::vector<ir::IRType*>& param_types = {},
                         const std::vector<std::string>& param_names = {},
                         bool is_virtual = false,
-                        bool is_override = false);
+                        bool is_override = false,
+                        bool is_static = false);
 
         // Add constructor / destructor
         void add_constructor(const std::vector<ir::IRType*>& param_types = {},

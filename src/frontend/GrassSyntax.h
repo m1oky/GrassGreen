@@ -26,6 +26,8 @@ enum OpCode : uint8_t {
     OP_STORE_VAR     = 0x04,
     OP_POP           = 0x05,
     OP_DEF_VAR       = 0x06,
+    OP_CONST_CHAR    = 0x07,
+    OP_TO_CHAR       = 0x08,
     OP_NOP           = 0x0E,
 
     OP_ADD           = 0x10,
@@ -123,6 +125,7 @@ struct GrassValue {
     uint64_t bits;
 
     // ── Константы NaN-boxing ──
+    static constexpr uint64_t TAG_CHAR   = 0x7FF9000000000000ULL;
     static constexpr uint64_t TAG_PTR    = 0x7FFA000000000000ULL;
     static constexpr uint64_t QNAN       = 0x7FFC000000000000ULL;
     static constexpr uint64_t TAG_STRUCT = 0x7FFB000000000000ULL;
@@ -178,8 +181,15 @@ struct GrassValue {
         return g;
     }
 
+    static GrassValue Char(char c) {
+        GrassValue g;
+        g.bits = TAG_CHAR | (uint64_t)(unsigned char)c;
+        return g;
+    }
+
     // ── Инспекция типа ──
     bool is_nil()    const { return bits == TAG_NIL; }
+    bool is_char()   const { return (bits & 0xFFFF000000000000ULL) == TAG_CHAR; }
     bool is_ptr()    const { return (bits & 0xFFFF000000000000ULL) == TAG_PTR; }
     bool is_str()    const { return (bits & 0xFFFF000000000000ULL) == TAG_STR; }
     bool is_string() const { return is_str(); }
@@ -188,7 +198,7 @@ struct GrassValue {
     bool is_struct() const { return (bits & 0xFFFF000000000000ULL) == TAG_STRUCT; }
     bool is_num()    const {
         uint64_t t = bits & 0xFFFF000000000000ULL;
-        return t != TAG_PTR && t != TAG_NIL && t != TAG_BOOL && t != TAG_STR && t != TAG_ARRAY && t != TAG_STRUCT;
+        return t != TAG_PTR && t != TAG_NIL && t != TAG_BOOL && t != TAG_STR && t != TAG_ARRAY && t != TAG_STRUCT && t != TAG_CHAR;
     }
     bool isNumeric() const {
         if (is_num()) return true;
@@ -225,6 +235,7 @@ struct GrassValue {
     }
 
     double toNumber() const {
+        if (is_char()) return (double)(unsigned char)(bits & 0xFF);
         if (is_str()) {
             const char* s = asCStr();
             if (!s || !*s) return 0.0;
@@ -240,6 +251,15 @@ struct GrassValue {
         double d;
         std::memcpy(&d, &bits, 8);
         return d;
+    }
+
+    char asChar() const {
+        if (is_char()) return (char)(uint8_t)(bits & 0xFF);
+        if (is_str()) {
+            const char* s = asCStr();
+            return s ? s[0] : '\0';
+        }
+        return (char)(uint8_t)(int64_t)toNumber();
     }
 
     std::string toString() const;
@@ -268,6 +288,7 @@ struct GrassArray {
 
 enum class GrassFieldType {
     U8,
+    CHAR,
     U16,
     U32,
     U64,
@@ -286,6 +307,7 @@ struct GrassFieldDef {
     size_t size;
     size_t alignment;
     std::string struct_name;
+    bool is_ptr = false;
 };
 
 struct GrassStructDef {
@@ -304,6 +326,10 @@ struct GrassStructInstance {
 };
 
 inline std::string GrassValue::toString() const {
+    if (is_char()) {
+        char ch = (char)(uint8_t)(bits & 0xFF);
+        return std::string(1, ch);
+    }
     if (is_str()) {
         const char* s = asCStr();
         return s ? std::string(s) : std::string();
@@ -345,6 +371,7 @@ inline std::string GrassValue::toString() const {
 
 inline bool GrassValue::isTruthy() const {
     if (is_nil())  return false;
+    if (is_char()) return (bits & 0xFF) != 0;
     if (is_ptr())  return asPtr() != nullptr;
     if (is_bool()) return (bits & 1) != 0;
     if (is_array()) {
@@ -371,6 +398,7 @@ enum GrassTokenKind {
     TOK_IDENT,
     TOK_NUMBER,
     TOK_STRING,
+    TOK_CHAR,
     TOK_LIB,
     TOK_LBRACE,
     TOK_RBRACE,
@@ -550,8 +578,25 @@ class BytecodeCompiler {
     std::unordered_map<std::string, bool> dtor_structs_;
     std::unordered_map<std::string, std::string> var_vec_types_;
     std::unordered_map<std::string, std::unordered_map<std::string, int64_t>> enum_types_;
+    std::unordered_map<std::string, int64_t> unscoped_enum_vals_;
     std::unordered_map<std::string, std::unordered_map<std::string, std::string>> struct_field_vecs_;
+    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> struct_field_ptr_vecs_;
+    std::unordered_set<size_t> temp_dummy_;
     std::unordered_map<std::string, std::unordered_set<size_t>> ctor_arities_;
+    std::unordered_map<std::string, std::string> class_bases_;
+    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> static_fields_;
+    std::unordered_map<std::string, std::unordered_set<std::string>> static_methods_;
+    std::unordered_set<std::string> char_vars_;
+    std::unordered_map<std::string, std::unordered_set<std::string>> char_fields_;
+    std::unordered_set<std::string> static_char_vars_;
+    std::unordered_set<std::string> char_ret_funcs_;
+    bool current_fn_returns_char_ = false;
+    struct FieldDefaultInit {
+        std::string field_name;
+        std::vector<GrassToken> expr_tokens;
+        bool is_char = false;
+    };
+    std::unordered_map<std::string, std::vector<FieldDefaultInit>> struct_field_defaults_;
 
     void pushVMScope();
     void popVMScope(bool emit_cleanups = true);
@@ -682,6 +727,7 @@ struct ExprAST : public ASTNode {
 enum class LiteralKind {
     Int,
     Float,
+    Char,
     String,
     Bool,
     Nil,
@@ -698,6 +744,8 @@ struct LiteralExprAST : public ExprAST {
         : ExprAST(NodeKind::LiteralExpr, l), lit_kind(LiteralKind::Int), str_val(std::to_string(val)), num_val((double)val) {}
     LiteralExprAST(const SourceLocation& l, double val)
         : ExprAST(NodeKind::LiteralExpr, l), lit_kind(LiteralKind::Float), str_val(std::to_string(val)), num_val(val) {}
+    LiteralExprAST(const SourceLocation& l, char ch)
+        : ExprAST(NodeKind::LiteralExpr, l), lit_kind(LiteralKind::Char), str_val(1, ch), num_val((double)(unsigned char)ch) {}
     LiteralExprAST(const SourceLocation& l, const std::string& val)
         : ExprAST(NodeKind::LiteralExpr, l), lit_kind(LiteralKind::String), str_val(val) {}
     LiteralExprAST(const SourceLocation& l, bool val)
@@ -834,16 +882,19 @@ struct VarDeclStmtAST : public StmtAST {
     std::string var_name;
     int pointer_depth = 0;
     bool is_const = false;
+    bool is_final = false;
     std::unique_ptr<ExprAST> init_expr;
     bool is_direct_ctor = false;
     std::vector<std::unique_ptr<ExprAST>> ctor_args;
+    std::vector<std::unique_ptr<VarDeclStmtAST>> extra_decls;
     mutable std::string inferred_type;
 
     VarDeclStmtAST(const SourceLocation& l, const std::string& tname, const std::string& vname,
                    int ptr_depth = 0, bool c = false, std::unique_ptr<ExprAST> init = nullptr,
-                   bool direct_ctor = false, std::vector<std::unique_ptr<ExprAST>> cargs = {})
+                   bool direct_ctor = false, std::vector<std::unique_ptr<ExprAST>> cargs = {},
+                   bool fin = false)
         : StmtAST(NodeKind::VarDeclStmt, l), type_name(tname), var_name(vname), pointer_depth(ptr_depth),
-          is_const(c), init_expr(std::move(init)), is_direct_ctor(direct_ctor), ctor_args(std::move(cargs)) {}
+          is_const(c), is_final(fin), init_expr(std::move(init)), is_direct_ctor(direct_ctor), ctor_args(std::move(cargs)) {}
 };
 
 struct AssignStmtAST : public StmtAST {
@@ -941,10 +992,11 @@ struct FieldDecl {
     AccessLevel access = AccessLevel::Default;
     bool is_final = false;
     bool is_static = false;
+    bool has_init = false;
 
     FieldDecl(const std::string& t, const std::string& n, int ptr, const SourceLocation& l,
-              AccessLevel acc = AccessLevel::Default, bool fin = false, bool st = false)
-        : type_name(t), name(n), pointer_depth(ptr), loc(l), access(acc), is_final(fin), is_static(st) {}
+              AccessLevel acc = AccessLevel::Default, bool fin = false, bool st = false, bool init = false)
+        : type_name(t), name(n), pointer_depth(ptr), loc(l), access(acc), is_final(fin), is_static(st), has_init(init) {}
 };
 
 struct DeclAST : public ASTNode {
@@ -1010,12 +1062,15 @@ struct StructDeclAST : public DeclAST {
 struct ClassDeclAST : public DeclAST {
     std::string name;
     std::string base_class;
+    bool is_final = false;
     std::vector<FieldDecl> fields;
     std::vector<std::unique_ptr<FunctionDeclAST>> methods;
 
     ClassDeclAST(const SourceLocation& l, const std::string& n, const std::string& base,
-                 std::vector<FieldDecl> f, std::vector<std::unique_ptr<FunctionDeclAST>> m)
-        : DeclAST(NodeKind::ClassDecl, l), name(n), base_class(base), fields(std::move(f)), methods(std::move(m)) {}
+                 std::vector<FieldDecl> f, std::vector<std::unique_ptr<FunctionDeclAST>> m,
+                 bool fin = false)
+        : DeclAST(NodeKind::ClassDecl, l), name(n), base_class(base), is_final(fin),
+          fields(std::move(f)), methods(std::move(m)) {}
 };
 
 struct ModuleDeclAST : public DeclAST {
@@ -1108,7 +1163,7 @@ private:
     std::unique_ptr<BlockStmtAST> parseBlock();
     bool isUIDSLBlockStart() const;
     std::unique_ptr<StmtAST> parseUIDSLBlock(bool is_window);
-    std::unique_ptr<StmtAST> parseVarDecl(const std::string& type_name, int ptr_depth, bool is_const);
+    std::unique_ptr<StmtAST> parseVarDecl(const std::string& type_name, int ptr_depth, bool is_const, bool is_final = false);
     std::unique_ptr<StmtAST> parseIf();
     std::unique_ptr<StmtAST> parseWhile();
     std::unique_ptr<StmtAST> parseFor();
@@ -1119,7 +1174,7 @@ private:
     std::unique_ptr<FunctionDeclAST> parseFunction(const std::string& ret_type, int ret_ptr, const std::string& name);
     std::unique_ptr<FunctionDeclAST> parseConstructor(const std::string& class_name, AccessLevel access);
     std::unique_ptr<StructDeclAST> parseStruct();
-    std::unique_ptr<ClassDeclAST> parseClass();
+    std::unique_ptr<ClassDeclAST> parseClass(bool is_final_prefix = false);
     std::unique_ptr<EnumDeclAST> parseEnum();
     std::unique_ptr<ModuleDeclAST> parseModule();
     std::unique_ptr<NamespaceDeclAST> parseNamespace();

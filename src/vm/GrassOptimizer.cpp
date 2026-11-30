@@ -97,8 +97,13 @@ namespace GrassOptimizer {
                 case OP_ARRAY_POP:
                 case OP_DEREF:
                 case OP_STORE_DEREF:
+                case OP_TO_CHAR:
                 case OP_PARAM_PROLOGUE:
                 case OP_PARAM_EPILOGUE:
+                    break;
+
+                case OP_CONST_CHAR:
+                    if (ip < code.size()) inst.u8_val = code[ip++];
                     break;
 
                 case OP_CONST_NUM:
@@ -374,6 +379,9 @@ namespace GrassOptimizer {
                 case OP_ASYNC_SPAWN:
                     current_offset += 4 + 1;
                     break;
+                case OP_CONST_CHAR:
+                    current_offset += 1;
+                    break;
                 case OP_CONST_STR:
                 case OP_LOAD_VAR:
                 case OP_STORE_VAR:
@@ -467,6 +475,10 @@ namespace GrassOptimizer {
 
                 case OP_NEW_ARRAY:
                     emitU32(inst.u32_val);
+                    break;
+
+                case OP_CONST_CHAR:
+                    result.push_back(inst.u8_val);
                     break;
 
                 case OP_CONST_STR:

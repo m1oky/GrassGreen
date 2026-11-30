@@ -84,8 +84,10 @@ namespace GrassGreen.VisualStudio.Classification
                     continue;
                 }
 
-                bool isFollowedByParen = (i + 1 < tokens.Count && tokens[i + 1].Text == "(");
-                IClassificationType classificationType = GetClassificationForToken(tok, isFollowedByParen);
+                GrassToken? prevTok = i > 0 ? (GrassToken?)tokens[i - 1] : null;
+                GrassToken? nextTok = i + 1 < tokens.Count ? (GrassToken?)tokens[i + 1] : null;
+                bool isFollowedByParen = nextTok.HasValue && nextTok.Value.Text == "(";
+                IClassificationType classificationType = GetClassificationForToken(tok, prevTok, nextTok, isFollowedByParen);
                 if (classificationType != null)
                 {
                     var tokSpan = new SnapshotSpan(span.Snapshot, new Span(tokStart, tok.Length));
@@ -130,7 +132,7 @@ namespace GrassGreen.VisualStudio.Classification
             }
         }
 
-        private IClassificationType GetClassificationForToken(GrassToken tok, bool isFollowedByParen)
+        private IClassificationType GetClassificationForToken(GrassToken tok, GrassToken? prevTok, GrassToken? nextTok, bool isFollowedByParen)
         {
             string text = tok.Text ?? string.Empty;
             switch (tok.Kind)
@@ -144,6 +146,8 @@ namespace GrassGreen.VisualStudio.Classification
                 case GrassTokenKind.Type:
                     return _typeType;
                 case GrassTokenKind.BuiltinFunction:
+                    if (isFollowedByParen)
+                        return _builtinType;
                     if (GrassLanguageData.UiProperties.Contains(text))
                         return _uiPropertyType;
                     return _builtinType;
@@ -153,10 +157,19 @@ namespace GrassGreen.VisualStudio.Classification
                         return _hexColorType;
                     return _constantType;
                 case GrassTokenKind.Identifier:
-                    if (GrassLanguageData.UiProperties.Contains(text) || text.Contains("-"))
-                        return _uiPropertyType;
+                    if (prevTok.HasValue &&
+                        (prevTok.Value.Text == "class" || prevTok.Value.Text == "struct" ||
+                         prevTok.Value.Text == "enum" || prevTok.Value.Text == "new" ||
+                         prevTok.Value.Text == "extends" || prevTok.Value.Text == "implements"))
+                        return _typeType;
+                    if (nextTok.HasValue && nextTok.Value.Text == "::")
+                        return _typeType;
+                    if (nextTok.HasValue && nextTok.Value.Text == "." && text.Length > 0 && char.IsUpper(text[0]))
+                        return _typeType;
                     if (isFollowedByParen)
                         return _functionType;
+                    if (GrassLanguageData.UiProperties.Contains(text) || text.Contains("-"))
+                        return _uiPropertyType;
                     return null;
                 case GrassTokenKind.String:
                     return _stringType;

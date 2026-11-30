@@ -7,18 +7,23 @@ namespace GrassGreen.VisualStudio.Parser
         Variable,
         Function,
         Struct,
-        Parameter
+        Parameter,
+        Enum
     }
 
     public class GrassStructField
     {
         public string Name { get; set; }
         public string TypeName { get; set; }
+        public bool IsPublic { get; set; }
+        public bool IsStatic { get; set; }
 
-        public GrassStructField(string name, string typeName)
+        public GrassStructField(string name, string typeName, bool isPublic = true, bool isStatic = false)
         {
             Name = name;
             TypeName = typeName ?? "take";
+            IsPublic = isPublic;
+            IsStatic = isStatic;
         }
     }
 
@@ -30,8 +35,10 @@ namespace GrassGreen.VisualStudio.Parser
         public int Line { get; set; }
         public int BodyStart { get; set; }
         public int BodyEnd { get; set; }
+        public bool IsPublic { get; set; }
+        public bool IsStatic { get; set; }
 
-        public GrassStructMethod(string name, string returnType = "take", int line = 0)
+        public GrassStructMethod(string name, string returnType = "take", int line = 0, bool isPublic = true, bool isStatic = false)
         {
             Name = name;
             ReturnType = returnType ?? "take";
@@ -39,6 +46,8 @@ namespace GrassGreen.VisualStudio.Parser
             Line = line;
             BodyStart = 0;
             BodyEnd = 0;
+            IsPublic = isPublic;
+            IsStatic = isStatic;
         }
 
         public string GetSignature()
@@ -61,6 +70,7 @@ namespace GrassGreen.VisualStudio.Parser
         public List<string> Parameters { get; set; }
         public List<GrassStructField> Fields { get; set; }
         public List<GrassStructMethod> Methods { get; set; }
+        public List<string> EnumValues { get; set; }
         public int BodyStart { get; set; }
         public int BodyEnd { get; set; }
 
@@ -77,6 +87,7 @@ namespace GrassGreen.VisualStudio.Parser
             Parameters = new List<string>();
             Fields = new List<GrassStructField>();
             Methods = new List<GrassStructMethod>();
+            EnumValues = new List<string>();
             BodyStart = 0;
             BodyEnd = 0;
         }
@@ -86,17 +97,23 @@ namespace GrassGreen.VisualStudio.Parser
             if (Kind == GrassSymbolKind.Function)
             {
                 string paramList = string.Join(", ", Parameters);
-                return $"Пользовательская функция: {TypeName} {Name}({paramList})\nОбъявлена на строке {Line}";
+                return $"Функция: {TypeName} {Name}({paramList})\nОбъявлена на строке {Line}";
+            }
+            if (Kind == GrassSymbolKind.Enum)
+            {
+                string vals = EnumValues.Count > 0 ? "\nЗначения: " + string.Join(", ", EnumValues) : "";
+                return $"Перечисление: enum {Name}{vals}\nОбъявлено на строке {Line}";
             }
             if (Kind == GrassSymbolKind.Struct)
             {
+                string kindKw = TypeName == "class" ? "class" : "struct";
                 string fieldsDesc = Fields.Count > 0
-                    ? "\nПоля: " + string.Join(", ", Fields.ConvertAll(f => $"{f.Name}: {f.TypeName}"))
+                    ? "\nПоля: " + string.Join(", ", Fields.ConvertAll(f => $"{f.TypeName} {f.Name}"))
                     : "";
                 string methodsDesc = Methods.Count > 0
                     ? "\nМетоды: " + string.Join(", ", Methods.ConvertAll(m => m.GetSignature()))
                     : "";
-                return $"Структура: struct {Name}{fieldsDesc}{methodsDesc}\nОбъявлена на строке {Line}";
+                return $"Тип: {kindKw} {Name}{fieldsDesc}{methodsDesc}\nОбъявлен на строке {Line}";
             }
             if (Kind == GrassSymbolKind.Parameter)
             {
@@ -113,19 +130,21 @@ namespace GrassGreen.VisualStudio.Parser
         public int Length { get; set; }
         public int Line { get; set; }
         public int Column { get; set; }
+        public string Severity { get; set; }
 
-        public GrassSyntaxError(string message, int start, int length, int line, int column)
+        public GrassSyntaxError(string message, int start, int length, int line, int column, string severity = "error")
         {
             Message = message;
             Length = length > 0 ? length : 1;
             Start = start;
             Line = line;
             Column = column;
+            Severity = severity ?? "error";
         }
 
         public override string ToString()
         {
-            return $"({Line}:{Column}) Ошибка синтаксиса: {Message}";
+            return $"({Line}:{Column}) {Severity}: {Message}";
         }
     }
 
@@ -136,6 +155,7 @@ namespace GrassGreen.VisualStudio.Parser
         public List<GrassSyntaxError> Errors { get; }
         public HashSet<string> IncludedModules { get; }
         public Dictionary<string, GrassSymbol> Structs { get; }
+        public Dictionary<string, GrassSymbol> Enums { get; }
 
         public GrassParseResult(List<GrassToken> tokens, List<GrassSymbol> symbols, List<GrassSyntaxError> errors, HashSet<string> modules)
         {
@@ -144,12 +164,17 @@ namespace GrassGreen.VisualStudio.Parser
             Errors = errors ?? new List<GrassSyntaxError>();
             IncludedModules = modules ?? new HashSet<string>();
             Structs = new Dictionary<string, GrassSymbol>(System.StringComparer.Ordinal);
+            Enums = new Dictionary<string, GrassSymbol>(System.StringComparer.Ordinal);
 
             foreach (var sym in Symbols)
             {
                 if (sym.Kind == GrassSymbolKind.Struct && !Structs.ContainsKey(sym.Name))
                 {
                     Structs[sym.Name] = sym;
+                }
+                else if (sym.Kind == GrassSymbolKind.Enum && !Enums.ContainsKey(sym.Name))
+                {
+                    Enums[sym.Name] = sym;
                 }
             }
         }
