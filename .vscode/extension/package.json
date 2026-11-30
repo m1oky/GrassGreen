@@ -1,67 +1,31 @@
 {
   "name": "grassgreen",
-  "displayName": "GrassGreen (G&G) Language Support",
-  "description": "Официальная поддержка системного языка программирования GrassGreen 4.3.0 — Evolution of the Bare-Metal: библиотека !baremetal!, 16 цветов VGA и HEX, плавный курсор 60+ FPS, read_key(), TUI-виджеты, перезапуск и выключение питания, RamFS VFS (virtual_struct / physical_struct), команды терминала, не удаляемый текст not_clear, подсветка синтаксиса и сборка ОС.",
+  "displayName": "GrassGreen Language Support",
+  "description": "OOP syntax highlighting and live autocomplete for GrassGreen (.grass)",
   "version": "4.4.0",
   "publisher": "m1oky",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/m1oky/GrassGreen"
-  },
-  "homepage": "https://grassgreen.info",
   "engines": {
     "vscode": "^1.75.0"
   },
-  "main": "./extension.js",
-  "activationEvents": [
-    "onLanguage:grassgreen",
-    "onLanguage:grassdb"
-  ],
   "categories": [
-    "Programming Languages",
-    "Snippets",
-    "Themes"
+    "Programming Languages"
   ],
-  "keywords": [
-    "grassgreen",
-    "grass",
-    "grg",
-    "gout",
-    "gin",
-    "freestanding"
+  "activationEvents": [
+    "onLanguage:grassgreen"
   ],
-  "icon": "icon.png",
+  "main": "./extension.js",
   "contributes": {
     "languages": [
       {
         "id": "grassgreen",
         "aliases": [
           "GrassGreen",
-          "grass",
-          "grg"
+          "grassgreen"
         ],
         "extensions": [
           ".grass"
         ],
-        "icon": {
-          "light": "./icons/logo.svg",
-          "dark": "./icons/logo.svg"
-        },
         "configuration": "./language-configuration.json"
-      },
-      {
-        "id": "grassdb",
-        "aliases": [
-          "GrassDB",
-          "gdb"
-        ],
-        "extensions": [
-          ".gdb"
-        ],
-        "icon": {
-          "light": "./icons/gdb_logo.svg",
-          "dark": "./icons/gdb_logo.svg"
-        }
       }
     ],
     "grammars": [
@@ -70,82 +34,6 @@
         "scopeName": "source.grassgreen",
         "path": "./syntaxes/grassgreen.tmLanguage.json"
       }
-    ],
-    "snippets": [
-      {
-        "language": "grassgreen",
-        "path": "./snippets/snippets.json"
-      }
-    ],
-    "iconThemes": [
-      {
-        "id": "grassgreen-icons",
-        "label": "GrassGreen Icons",
-        "path": "./icons/grassgreen-icon-theme.json"
-      }
-    ],
-    "commands": [
-      {
-        "command": "grassgreen.build",
-        "title": "GrassGreen: Собрать исполняемый файл (.exe) [Ctrl+Shift+B]",
-        "category": "GrassGreen",
-        "icon": "$(gear)"
-      },
-      {
-        "command": "grassgreen.runFile",
-        "title": "GrassGreen: Скомпилировать и запустить [F5]",
-        "category": "GrassGreen",
-        "icon": "$(play)"
-      },
-      {
-        "command": "grassgreen.buildKernel",
-        "title": "GrassGreen: Собрать Multiboot OS ядро (.bin) [--kernel --multiboot]",
-        "category": "GrassGreen",
-        "icon": "$(server)"
-      }
-    ],
-    "keybindings": [
-      {
-        "command": "grassgreen.build",
-        "key": "ctrl+shift+b",
-        "when": "editorLangId == grassgreen"
-      },
-      {
-        "command": "grassgreen.runFile",
-        "key": "f5",
-        "when": "editorLangId == grassgreen"
-      }
-    ],
-    "menus": {
-      "editor/title/run": [
-        {
-          "command": "grassgreen.build",
-          "when": "editorLangId == grassgreen",
-          "group": "navigation@1"
-        },
-        {
-          "command": "grassgreen.runFile",
-          "when": "editorLangId == grassgreen",
-          "group": "navigation@2"
-        },
-        {
-          "command": "grassgreen.buildKernel",
-          "when": "editorLangId == grassgreen",
-          "group": "navigation@3"
-        }
-      ],
-      "editor/context": [
-        {
-          "command": "grassgreen.build",
-          "when": "editorLangId == grassgreen",
-          "group": "1_modification"
-        },
-        {
-          "command": "grassgreen.runFile",
-          "when": "editorLangId == grassgreen",
-          "group": "1_modification"
-        }
-      ]
-    }
+    ]
   }
 }

@@ -5,6 +5,8 @@
 #include <vector>
 #include <chrono>
 #include <filesystem>
+#include <algorithm>
+#include <cctype>
 #if defined(_WIN32)
 #include <windows.h>
 #endif
@@ -63,9 +65,165 @@ struct CompilerOptions {
     uint64_t base_addr = 0x100000;   // --base-addr
     bool no_sema = false;            // --no-sema
     bool check_only = false;         // --check
+    string source_override = "";     // --source <original-file-for-temp-check>
+    bool all_mode = false;           // --all
+    std::vector<std::string> extra_module_files;
     bool use_gcc = false;            // --use-gcc
     string target = "";              // --target <windows|linux>
 };
+
+struct ProjectConfig {
+    string name = "grass_app";
+    string entry = "main.grass";
+    string output = "app.exe";
+    bool native = true;
+};
+
+static string TrimStr(const string& s) {
+    size_t b = s.find_first_not_of(" \t\r\n");
+    if (b == string::npos) return "";
+    size_t e = s.find_last_not_of(" \t\r\n");
+    return s.substr(b, e - b + 1);
+}
+
+static string StripTomlComment(const string& line) {
+    bool in_dq = false, in_sq = false;
+    for (size_t i = 0; i < line.size(); ++i) {
+        char c = line[i];
+        if (c == '"' && !in_sq && (i == 0 || line[i - 1] != '\\')) in_dq = !in_dq;
+        else if (c == '\'' && !in_dq) in_sq = !in_sq;
+        else if (c == '#' && !in_dq && !in_sq) return line.substr(0, i);
+    }
+    return line;
+}
+
+static string UnquoteTomlValue(const string& raw) {
+    string s = TrimStr(raw);
+    if (s.size() >= 2 && ((s.front() == '"' && s.back() == '"') || (s.front() == '\'' && s.back() == '\''))) {
+        return s.substr(1, s.size() - 2);
+    }
+    return s;
+}
+
+static bool LoadGrassToml(const string& path, ProjectConfig& cfg, string& err) {
+    ifstream in(path);
+    if (!in.is_open()) {
+        err = "Cannot open " + path;
+        return false;
+    }
+    string section;
+    string line;
+    bool first_line = true;
+    while (getline(in, line)) {
+        if (first_line) {
+            first_line = false;
+            if (line.size() >= 3 &&
+                (unsigned char)line[0] == 0xEF &&
+                (unsigned char)line[1] == 0xBB &&
+                (unsigned char)line[2] == 0xBF) {
+                line = line.substr(3);
+            }
+        }
+        string clean = TrimStr(StripTomlComment(line));
+        if (clean.empty()) continue;
+        if (clean.front() == '[' && clean.back() == ']') {
+            section = TrimStr(clean.substr(1, clean.size() - 2));
+            for (char& ch : section) ch = (char)tolower((unsigned char)ch);
+            continue;
+        }
+        size_t eq = clean.find('=');
+        if (eq == string::npos) continue;
+        string key = TrimStr(clean.substr(0, eq));
+        for (char& ch : key) ch = (char)tolower((unsigned char)ch);
+        string val = TrimStr(clean.substr(eq + 1));
+        if (section.empty() || section == "project" || section == "package" || section == "build") {
+            if (key == "name") cfg.name = UnquoteTomlValue(val);
+            else if (key == "entry") cfg.entry = UnquoteTomlValue(val);
+            else if (key == "output") {
+                string outv = UnquoteTomlValue(val);
+                if (!outv.empty()) cfg.output = outv;
+            }
+            else if (key == "native") {
+                string lv = UnquoteTomlValue(val);
+                for (char& ch : lv) ch = (char)tolower((unsigned char)ch);
+                cfg.native = (lv == "true" || lv == "1" || lv == "yes");
+            }
+        }
+    }
+    if (cfg.entry.empty()) {
+        err = "Missing 'entry' in [project] section of " + path;
+        return false;
+    }
+    if (cfg.output.empty()) {
+        cfg.output = "app.exe";
+    }
+    return true;
+}
+
+static vector<string> ScanGrassFilesInDir(const fs::path& dir = ".") {
+    vector<string> files;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        string fname = entry.path().filename().string();
+        if (fname.find("_grg_check_") != string::npos) continue;
+        string ext = entry.path().extension().string();
+        for (char& ch : ext) ch = (char)tolower((unsigned char)ch);
+        if (ext == ".grass") {
+            files.push_back(fname);
+        }
+    }
+    std::sort(files.begin(), files.end());
+    return files;
+}
+
+static bool FileContainsIntMain(const string& filepath) {
+    ifstream in(filepath, ios::binary);
+    if (!in.is_open()) return false;
+    string src((istreambuf_iterator<char>(in)), istreambuf_iterator<char>());
+    Lexer lex(src, filepath);
+    vector<GrassToken> toks = lex.tokenize();
+    for (size_t i = 0; i + 2 < toks.size(); ++i) {
+        if (toks[i].kind == TOK_IDENT &&
+            (toks[i].text == "int" || toks[i].text == "void" || toks[i].text == "take") &&
+            toks[i + 1].kind == TOK_IDENT && toks[i + 1].text == "main" &&
+            toks[i + 2].kind == TOK_LPAREN) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static string FindEntryGrassFile(const vector<string>& files) {
+    for (const auto& f : files) {
+        if (f == "main.grass" && FileContainsIntMain(f)) return f;
+    }
+    for (const auto& f : files) {
+        if (FileContainsIntMain(f)) return f;
+    }
+    return "";
+}
+
+static string FormatCheckAbsPath(const string& raw_path, const string& fallback_path) {
+    string p = raw_path.empty() ? fallback_path : raw_path;
+    if (p == "<builtin>") return p;
+    std::error_code ec;
+    fs::path fp(p);
+    fs::path abs_p = fs::absolute(fp, ec);
+    if (!ec) {
+        fs::path canon = fs::weakly_canonical(abs_p, ec);
+        if (!ec) return canon.make_preferred().string();
+        return abs_p.lexically_normal().make_preferred().string();
+    }
+    return p;
+}
+
+static void PrintCheckDiagnostic(const string& file, int line, int col, const string& severity, const string& message, const string& fallback_file) {
+    string abs_file = FormatCheckAbsPath(file, fallback_file);
+    int ln = line > 0 ? line : 1;
+    int cl = col > 0 ? col : 1;
+    cerr << abs_file << ":" << ln << ":" << cl << ": " << severity << ": " << message << "\n";
+}
 
 string FindDefaultGrassFile() {
     if (fs::exists("demo.grass")) return "demo.grass";
@@ -154,8 +312,10 @@ bool ProcessCompilation(CompilerOptions& opt) {
 
     if (opt.freestanding) {
         GrassHAL::set_freestanding(true);
-        if (opt.lang_ru) cout << "[Freestanding]: Автономный режим активирован (ядро независимо от libc)\n";
-        else cout << "[Freestanding]: Freestanding mode active (kernel independent from libc)\n";
+        if (!opt.check_only) {
+            if (opt.lang_ru) cout << "[Freestanding]: Автономный режим активирован (ядро независимо от libc)\n";
+            else cout << "[Freestanding]: Freestanding mode active (kernel independent from libc)\n";
+        }
     } else {
         GrassHAL::set_freestanding(false);
     }
@@ -167,13 +327,25 @@ bool ProcessCompilation(CompilerOptions& opt) {
 
     // 2.1. Разрешение директив импорта (Import Pass)
     GrassImport::ImportStats import_stats;
-    tokens = GrassImport::resolveImports(tokens, input_path, &import_stats);
+    import_stats.quiet = opt.check_only;
+    import_stats.replaced_source_filepath = opt.source_override;
+    if (opt.all_mode || !opt.extra_module_files.empty()) {
+        tokens = GrassImport::resolveProjectImports(tokens, input_path, opt.extra_module_files, &import_stats);
+    } else {
+        tokens = GrassImport::resolveImports(tokens, input_path, &import_stats);
+    }
     if (import_stats.has_error) {
-        if (opt.lang_ru) cerr << "[GrassCompiler]: Сборка прервана из-за ошибок импорта!\n";
-        else cerr << "[GrassCompiler]: Build stopped due to import errors!\n";
+        if (opt.check_only) {
+            for (const auto& ie : import_stats.errors) {
+                PrintCheckDiagnostic(ie.file, ie.line, ie.col, "error", ie.message, input_path);
+            }
+        } else {
+            if (opt.lang_ru) cerr << "[GrassCompiler]: Сборка прервана из-за ошибок импорта!\n";
+            else cerr << "[GrassCompiler]: Build stopped due to import errors!\n";
+        }
         return false;
     }
-    if (opt.print_timing && import_stats.total_modules_imported > 0) {
+    if (opt.print_timing && !opt.check_only && import_stats.total_modules_imported > 0) {
         if (opt.lang_ru) {
             cout << "[Импорт]: Подключено модулей: " << import_stats.total_modules_imported
                  << " (итого токенов: " << import_stats.total_tokens_after_import << ")\n";
@@ -187,14 +359,21 @@ bool ProcessCompilation(CompilerOptions& opt) {
     double lex_ms = chrono::duration<double, std::milli>(t_lex_end - t_lex_start).count();
 
     // 2.1.5. Семантический анализ (GrassSema)
-    if (!opt.no_sema) {
+    if (!opt.no_sema || opt.check_only) {
         GrassParser sema_parser(tokens, input_path);
         auto program_ast = sema_parser.parseProgram();
         if (sema_parser.hasErrors()) {
-            if (opt.lang_ru) cerr << "\n[GrassSema]: Ошибки синтаксического анализа:\n";
-            else cerr << "\n[GrassSema]: Syntax analysis errors:\n";
-            for (const auto& diag : sema_parser.getDiagnostics()) {
-                cerr << "  " << diag.format() << "\n";
+            if (opt.check_only) {
+                for (const auto& diag : sema_parser.getDiagnostics()) {
+                    string sev = (diag.severity == DiagnosticSeverity::Warning) ? "warning" : "error";
+                    PrintCheckDiagnostic(diag.loc.file, diag.loc.line, diag.loc.col, sev, diag.message, input_path);
+                }
+            } else {
+                if (opt.lang_ru) cerr << "\n[GrassSema]: Ошибки синтаксического анализа:\n";
+                else cerr << "\n[GrassSema]: Syntax analysis errors:\n";
+                for (const auto& diag : sema_parser.getDiagnostics()) {
+                    cerr << "  " << diag.format() << "\n";
+                }
             }
             return false;
         }
@@ -203,7 +382,15 @@ bool ProcessCompilation(CompilerOptions& opt) {
         if (program_ast->is_strict) {
             sema.set_strict(true);
         }
-        if (!sema.analyze(*program_ast)) {
+        bool sema_ok = sema.analyze(*program_ast);
+        if (opt.check_only) {
+            for (const auto& diag : sema.getDiagnostics()) {
+                string sev = (diag.severity == DiagnosticSeverity::Warning) ? "warning" : "error";
+                PrintCheckDiagnostic(diag.loc.file, diag.loc.line, diag.loc.col, sev, diag.message, input_path);
+            }
+            return sema_ok;
+        }
+        if (!sema_ok) {
             if (opt.lang_ru) cerr << "\n[GrassSema]: Ошибки семантического анализа:\n";
             else cerr << "\n[GrassSema]: Semantic analysis errors:\n";
             sema.printDiagnostics();
@@ -465,6 +652,7 @@ bool ProcessCompilation(CompilerOptions& opt) {
     if (opt.run_after_build) {
         if (opt.lang_ru) cout << "[GrassVM]: Исполнение двоичного кода...\n\n";
         else cout << "[GrassVM]: Executing bytecode...\n\n";
+        cout.flush();
         g_vm_arena.reset();
         GrassJIT::initialize();
         if (opt.enable_jit || opt.opt_level >= 3) {
@@ -520,10 +708,22 @@ int main(int argc, char* argv[]) {
 
     if (argc >= 2) {
         CompilerOptions opt;
+        bool cmd_init = false;
+        bool cmd_build = false;
+        bool force_init = false;
 
         for (int i = 1; i < argc; ++i) {
             string arg = argv[i];
-            if (arg == "-V" || arg == "--version" || arg == "-v") {
+            if (!cmd_init && !cmd_build && opt.input_file.empty() && (arg == "init" || arg == "--init")) {
+                cmd_init = true;
+            } else if (!cmd_init && !cmd_build && opt.input_file.empty() && arg == "build" &&
+                       (!fs::exists("build") || fs::is_directory("build"))) {
+                cmd_build = true;
+            } else if (arg == "--force") {
+                force_init = true;
+            } else if (arg == "--all") {
+                opt.all_mode = true;
+            } else if (arg == "-V" || arg == "--version" || arg == "-v") {
                 opt.show_version = true;
             } else if (arg == "-h" || arg == "--help" || arg == "/?") {
                 opt.show_help = true;
@@ -612,6 +812,10 @@ int main(int argc, char* argv[]) {
                 opt.check_only = true;
                 opt.run_after_build = false;
                 opt.emit_bytecode_only = false;
+            } else if (arg == "--source") {
+                if (i + 1 < argc) {
+                    opt.source_override = argv[++i];
+                }
             } else if (arg == "--emit-ir") {
                 opt.emit_ir = true;
             } else if (arg == "--emit-obj") {
@@ -642,7 +846,11 @@ int main(int argc, char* argv[]) {
                 cerr << (opt.lang_ru ? "[GrassError]: Неизвестный флаг: " : "[GrassError]: Unknown flag: ") << arg << "\n";
                 return 1;
             } else {
-                opt.input_file = arg;
+                if (opt.input_file.empty()) {
+                    opt.input_file = arg;
+                } else {
+                    opt.extra_module_files.push_back(arg);
+                }
             }
         }
 
@@ -661,17 +869,117 @@ int main(int argc, char* argv[]) {
             return 0;
         }
 
+        if (cmd_init) {
+            if (fs::exists("grass.toml") && !force_init) {
+                cerr << (opt.lang_ru ? "[GrassProject]: Файл grass.toml уже существует (укажите --force для перезаписи).\n"
+                                     : "[GrassProject]: grass.toml already exists (use --force to overwrite).\n");
+                return 1;
+            }
+            vector<string> files = ScanGrassFilesInDir(".");
+            string detected_entry = FindEntryGrassFile(files);
+            if (detected_entry.empty()) detected_entry = "main.grass";
+            string proj_name = fs::current_path().filename().string();
+            if (proj_name.empty()) proj_name = "project_name";
+
+            ofstream out("grass.toml");
+            if (!out.is_open()) {
+                cerr << (opt.lang_ru ? "[GrassError]: Не удалось создать grass.toml\n"
+                                     : "[GrassError]: Failed to create grass.toml\n");
+                return 1;
+            }
+            out << "[project]\n"
+                << "name = \"" << proj_name << "\"\n"
+                << "entry = \"" << detected_entry << "\"\n"
+                << "output = \"app.exe\"\n"
+                << "native = true\n";
+            out.close();
+            if (opt.lang_ru) {
+                cout << "[GrassProject]: Создан grass.toml (name=" << proj_name
+                     << ", entry=" << detected_entry << ", output=app.exe, native=true)\n";
+            } else {
+                cout << "[GrassProject]: Created grass.toml (name=" << proj_name
+                     << ", entry=" << detected_entry << ", output=app.exe, native=true)\n";
+            }
+            return 0;
+        }
+
+        if (cmd_build) {
+            if (!fs::exists("grass.toml")) {
+                cerr << (opt.lang_ru ? "[GrassError]: Файл grass.toml не найден в текущей директории. Выполните 'grg init'.\n"
+                                     : "[GrassError]: grass.toml not found in current directory. Run 'grg init' first.\n");
+                return 1;
+            }
+            ProjectConfig cfg;
+            string toml_err;
+            if (!LoadGrassToml("grass.toml", cfg, toml_err)) {
+                cerr << "[GrassError]: " << toml_err << "\n";
+                return 1;
+            }
+            opt.input_file = cfg.entry;
+            if (!cfg.output.empty() && opt.output_file.empty()) {
+                opt.output_file = cfg.output;
+            }
+            if (!opt.emit_bytecode_only && !opt.emit_exe) {
+                if (cfg.native) {
+                    opt.native_mode = true;
+                } else {
+                    opt.emit_exe = true;
+                }
+            }
+        } else if (opt.all_mode) {
+            vector<string> files = ScanGrassFilesInDir(".");
+            if (files.empty()) {
+                cerr << (opt.lang_ru ? "[GrassError]: В текущей директории нет *.grass файлов.\n"
+                                     : "[GrassError]: No *.grass files found in current directory.\n");
+                return 1;
+            }
+            string entry = FindEntryGrassFile(files);
+            if (entry.empty()) {
+                cerr << (opt.lang_ru ? "[GrassError]: Не найден файл с точкой входа 'int main()' в текущей директории.\n"
+                                     : "[GrassError]: No file containing 'int main()' entry point found in current directory.\n");
+                return 1;
+            }
+            opt.input_file = entry;
+            for (const auto& f : files) {
+                if (f != entry) opt.extra_module_files.push_back(f);
+            }
+            if (!opt.emit_bytecode_only && !opt.emit_exe) {
+                opt.native_mode = true;
+            }
+            if (opt.output_file.empty()) {
+                opt.output_file = fs::path(entry).stem().string() + ".exe";
+            }
+        }
+
         if (opt.input_file.empty()) {
             cerr << (opt.lang_ru ? "[GrassError]: Не указан входной файл .grass. Используйте 'grg -h' для справки.\n"
                                  : "[GrassError]: No .grass input file specified. Use 'grg -h' for help.\n");
             return 1;
         }
 
+        if (opt.check_only && opt.extra_module_files.empty() && opt.source_override.empty()) {
+            std::error_code ec;
+            fs::path inp_p(opt.input_file);
+            string inp_fname = inp_p.filename().string();
+            if (inp_fname.find("_grg_check_") != string::npos) {
+                fs::path check_dir = inp_p.parent_path();
+                if (check_dir.empty()) check_dir = fs::path(".");
+                fs::path inp_canon = fs::weakly_canonical(fs::absolute(inp_p, ec), ec);
+                for (const auto& sib : ScanGrassFilesInDir(check_dir)) {
+                    fs::path sib_p = check_dir / sib;
+                    fs::path sib_canon = fs::weakly_canonical(fs::absolute(sib_p, ec), ec);
+                    if (!sib_canon.empty() && sib_canon == inp_canon) continue;
+                    opt.extra_module_files.push_back(sib_p.string());
+                }
+            }
+        }
+
 #if defined(_WIN32)
         // Если .grass запущен напрямую из Проводника (отдельное новое окно консоли только с одним процессом),
         // переключаем рабочую папку на каталог файла, включаем запуск (-r) и не закрываем консоль сразу.
         DWORD consoleProcs[4] = { 0 };
-        bool launchedStandalone = (argc == 2 && GetConsoleProcessList(consoleProcs, 4) <= 1);
+        bool launchedStandalone = (argc == 2 && !cmd_init && !cmd_build && !opt.all_mode &&
+                                   !opt.check_only && GetConsoleProcessList(consoleProcs, 4) <= 1);
         if (launchedStandalone) {
             std::error_code ec;
             fs::path inp(opt.input_file);

@@ -228,31 +228,86 @@ def main():
     ]
     vm_dll = os.path.join(BIN_DIR, "grassvm.dll")
     vm_lib = os.path.join(BIN_DIR, "grassvm.lib")
-    vm_needs_build = not os.path.exists(vm_dll) or any(
+    vm_dll_a = os.path.join(BIN_DIR, "libgrassvm.dll.a")
+    header_mtime = 0.0
+    for root_dir in ("src", "include"):
+        if os.path.exists(root_dir):
+            for r, _, fnames in os.walk(root_dir):
+                for fn in fnames:
+                    if fn.endswith((".h", ".hpp")):
+                        mt = os.path.getmtime(os.path.join(r, fn))
+                        if mt > header_mtime:
+                            header_mtime = mt
+    vm_needs_build = not os.path.exists(vm_dll) or not os.path.exists(vm_lib) or (header_mtime > os.path.getmtime(vm_dll)) or any(
         os.path.exists(s) and os.path.getmtime(s) > os.path.getmtime(vm_dll) for s in vm_srcs
     )
     if os.path.exists(vm_srcs[0]) and vm_needs_build:
         print("[GrassCompiler] Building libgrassvm embedded library...")
-        subprocess.run(["g++", "-std=c++17", "-O3", "-shared"] + vm_srcs + ["-Isrc", "-Iinclude", "-o", vm_dll, f"-Wl,--out-implib,{vm_lib}"] + LIBS + ["-luser32", "-ladvapi32"], check=False)
+        vm_cmd = [
+            "g++", "-std=c++20", "-O3", "-shared",
+            "-static-libgcc", "-static-libstdc++",
+            "-Wl,-Bstatic", "-lwinpthread", "-Wl,-Bdynamic",
+        ] + vm_srcs + [
+            "-Isrc", "-Iinclude", "-o", vm_dll,
+            f"-Wl,--out-implib,{vm_lib}"
+        ] + LIBS + ["-luser32", "-ladvapi32"]
+        vm_res = subprocess.run(vm_cmd)
+        if vm_res.returncode != 0:
+            # Retry without forcing static winpthread if toolchain lacks static archive
+            vm_cmd_fallback = [
+                "g++", "-std=c++20", "-O3", "-shared",
+                "-static-libgcc", "-static-libstdc++",
+            ] + vm_srcs + [
+                "-Isrc", "-Iinclude", "-o", vm_dll,
+                f"-Wl,--out-implib,{vm_lib}"
+            ] + LIBS + ["-luser32", "-ladvapi32"]
+            vm_res = subprocess.run(vm_cmd_fallback)
+            if vm_res.returncode != 0:
+                print("[GrassCompiler] grassvm.dll build FAILED!")
+                return vm_res.returncode
+        if os.path.exists(vm_lib):
+            shutil.copy2(vm_lib, vm_dll_a)
+
+    # 3.5 Copy MinGW compiler runtime DLLs alongside bin/ if present
+    gxx_path = shutil.which("g++")
+    if gxx_path:
+        mingw_bin = os.path.dirname(os.path.abspath(gxx_path))
+        for rt_dll in ("libstdc++-6.dll", "libgcc_s_seh-1.dll", "libwinpthread-1.dll"):
+            rt_src = os.path.join(mingw_bin, rt_dll)
+            if os.path.exists(rt_src):
+                rt_dst = os.path.join(BIN_DIR, rt_dll)
+                try:
+                    shutil.copy2(rt_src, rt_dst)
+                except Exception:
+                    pass
 
     # 4. Synchronize and deploy to C:\GrassGreen if directory exists
     install_root = r"C:\GrassGreen"
     if os.path.exists(install_root):
         install_bin = os.path.join(install_root, "bin")
+        install_lib = os.path.join(install_root, "lib")
         install_stdlib = os.path.join(install_root, "stdlib")
         os.makedirs(install_bin, exist_ok=True)
+        os.makedirs(install_lib, exist_ok=True)
         os.makedirs(install_stdlib, exist_ok=True)
 
-        # Copy all binaries (*.exe, *.dll, *.lib) to C:\GrassGreen\bin\
+        # Copy binaries & import libs (*.exe, *.dll, *.lib, *.a, *.cmd) to C:\GrassGreen\bin\
         for fname in os.listdir(BIN_DIR):
-            if fname.lower().endswith((".exe", ".dll", ".lib")):
+            if fname.lower().endswith((".exe", ".dll", ".lib", ".a", ".cmd")):
                 src_path = os.path.join(BIN_DIR, fname)
                 dst_path = os.path.join(install_bin, fname)
                 try:
                     shutil.copy2(src_path, dst_path)
                 except Exception as ex:
                     print(f"[GrassCompiler Warning] Could not copy {fname} to {install_bin}: {ex}")
-        print(f"[GrassCompiler] Deployed binaries to {install_bin}")
+        for imp_name in ("grassvm.lib", "libgrassvm.dll.a"):
+            imp_src = os.path.join(BIN_DIR, imp_name)
+            if os.path.exists(imp_src):
+                try:
+                    shutil.copy2(imp_src, os.path.join(install_lib, imp_name))
+                except Exception as ex:
+                    print(f"[GrassCompiler Warning] Could not copy {imp_name} to {install_lib}: {ex}")
+        print(f"[GrassCompiler] Synchronized binaries (grg.exe, grassc.exe, grassvm.dll) and import libs to {install_bin} / {install_lib}")
 
         # Synchronize stdlib/ to C:\GrassGreen\stdlib\
         stdlib_src_dir = "stdlib"

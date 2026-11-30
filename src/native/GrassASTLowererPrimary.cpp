@@ -95,6 +95,14 @@ namespace grass::codegen {
             return builder_.create_call(sym, ctx_.get_ptr_type(ctx_.get_i8_type()), {});
         }
 
+        // Char literal
+        if (peek().kind == TOK_CHAR) {
+            last_struct_name_.clear();
+            auto tok = advance();
+            char ch = tok.text.empty() ? static_cast<char>(static_cast<uint8_t>(tok.num_val)) : tok.text[0];
+            return builder_.create_const_int(ctx_.get_i8_type(), static_cast<int64_t>(static_cast<uint8_t>(ch)));
+        }
+
         // Boolean literals: true / false
         if (peek().kind == TOK_IDENT && peek().text == "true") {
             last_struct_name_.clear();
@@ -217,6 +225,43 @@ namespace grass::codegen {
                         return builder_.create_const_i64(vit->second);
                     }
                 }
+                if (oop_mgr_ && oop_mgr_->has_class(ename)) {
+                    if (match(TOK_LPAREN)) {
+                        std::vector<ir::ValueId> args;
+                        if (peek().kind != TOK_RPAREN && peek().kind != TOK_EOF) {
+                            while (true) {
+                                ir::ValueId arg = parse_expression(error);
+                                if (!arg) return 0;
+                                args.push_back(arg);
+                                if (!match(TOK_COMMA)) break;
+                            }
+                        }
+                        consume(TOK_RPAREN, "Expected ')' closing static method arguments!", error);
+                        const auto* cd = oop_mgr_->get_class(ename);
+                        const auto* md = cd ? cd->find_method(entry) : nullptr;
+                        if (md) {
+                            for (size_t ai = 0; ai < args.size() && ai < md->param_types.size(); ++ai) {
+                                args[ai] = coerce_type(args[ai], md->param_types[ai]);
+                            }
+                        }
+                        ir::ValueId res = oop_mgr_->emit_call_method(builder_, 0, ename, entry, args);
+                        if (md && md->return_type && md->return_type->is_struct()) last_struct_name_ = md->return_type->struct_name;
+                        else if (md && md->return_type && md->return_type->is_pointer() && md->return_type->element_type && md->return_type->element_type->is_struct()) last_struct_name_ = md->return_type->element_type->struct_name;
+                        else last_struct_name_.clear();
+                        return res;
+                    }
+                    if (const VarBinding* sf = lookup_static_field(ename, entry)) {
+                        ir::ValueId vaddr = var_addr(sf);
+                        last_struct_name_ = sf->struct_type_name;
+                        if (match(TOK_INC)) {
+                            return emit_inc_dec_addr(vaddr, sf->type, true, false, entry);
+                        }
+                        if (match(TOK_DEC)) {
+                            return emit_inc_dec_addr(vaddr, sf->type, false, false, entry);
+                        }
+                        return builder_.create_load(vaddr, entry);
+                    }
+                }
             }
 
             if (peek().kind == TOK_DOT && peek(1).kind == TOK_IDENT && enum_defs_.count(ident)) {
@@ -226,6 +271,48 @@ namespace grass::codegen {
                     advance(); // entry
                     last_struct_name_.clear();
                     return builder_.create_const_i64(vit->second);
+                }
+            }
+
+            if (peek().kind == TOK_DOT && peek(1).kind == TOK_IDENT && !lookup_var(ident) &&
+                oop_mgr_ && oop_mgr_->has_class(ident)) {
+                std::string mname = peek(1).text;
+                if (peek(2).kind == TOK_LPAREN) {
+                    advance(); advance(); advance(); // . mname (
+                    std::vector<ir::ValueId> args;
+                    if (peek().kind != TOK_RPAREN && peek().kind != TOK_EOF) {
+                        while (true) {
+                            ir::ValueId arg = parse_expression(error);
+                            if (!arg) return 0;
+                            args.push_back(arg);
+                            if (!match(TOK_COMMA)) break;
+                        }
+                    }
+                    consume(TOK_RPAREN, "Expected ')' closing static method arguments!", error);
+                    const auto* cd = oop_mgr_->get_class(ident);
+                    const auto* md = cd ? cd->find_method(mname) : nullptr;
+                    if (md) {
+                        for (size_t ai = 0; ai < args.size() && ai < md->param_types.size(); ++ai) {
+                            args[ai] = coerce_type(args[ai], md->param_types[ai]);
+                        }
+                    }
+                    ir::ValueId res = oop_mgr_->emit_call_method(builder_, 0, ident, mname, args);
+                    if (md && md->return_type && md->return_type->is_struct()) last_struct_name_ = md->return_type->struct_name;
+                    else if (md && md->return_type && md->return_type->is_pointer() && md->return_type->element_type && md->return_type->element_type->is_struct()) last_struct_name_ = md->return_type->element_type->struct_name;
+                    else last_struct_name_.clear();
+                    return res;
+                }
+                if (const VarBinding* sf = lookup_static_field(ident, mname)) {
+                    advance(); advance(); // . mname
+                    ir::ValueId vaddr = var_addr(sf);
+                    last_struct_name_ = sf->struct_type_name;
+                    if (match(TOK_INC)) {
+                        return emit_inc_dec_addr(vaddr, sf->type, true, false, mname);
+                    }
+                    if (match(TOK_DEC)) {
+                        return emit_inc_dec_addr(vaddr, sf->type, false, false, mname);
+                    }
+                    return builder_.create_load(vaddr, mname);
                 }
             }
 
@@ -244,15 +331,13 @@ namespace grass::codegen {
                     const VarBinding* this_var = lookup_var("this");
                     const auto* cd = oop_mgr_->get_class(current_class_context_);
                     if (this_var && cd) {
-                        auto fit = cd->field_indices.find(ident);
-                        if (fit != cd->field_indices.end()) {
+                        if (const auto* fld = cd->find_field(ident)) {
                             ir::ValueId this_ptr = builder_.create_load(this_var->alloca_id, "this_ptr");
-                            const auto& fld = cd->fields[fit->second];
-                            if (fld.type && fld.type->is_struct()) {
-                                last_struct_name_ = fld.type->struct_name;
+                            if (fld->type && fld->type->is_struct()) {
+                                last_struct_name_ = fld->type->struct_name;
                                 return oop_mgr_->emit_field_gep(builder_, this_ptr, current_class_context_, ident);
-                            } else if (fld.type && fld.type->is_pointer() && fld.type->element_type && fld.type->element_type->is_struct()) {
-                                last_struct_name_ = fld.type->element_type->struct_name;
+                            } else if (fld->type && fld->type->is_pointer() && fld->type->element_type && fld->type->element_type->is_struct()) {
+                                last_struct_name_ = fld->type->element_type->struct_name;
                                 return oop_mgr_->emit_load_field(builder_, this_ptr, current_class_context_, ident);
                             }
                             last_struct_name_.clear();
@@ -260,6 +345,7 @@ namespace grass::codegen {
                         }
                     }
                 }
+                record_error_loc(peek(-1));
                 error = "Undeclared identifier: " + ident;
                 return 0;
             }
@@ -276,6 +362,26 @@ namespace grass::codegen {
                     }
                 }
                 consume(TOK_RPAREN, "Expected ')' closing function arguments!", error);
+
+                if (!current_class_context_.empty() && oop_mgr_) {
+                    const auto* cd = oop_mgr_->get_class(current_class_context_);
+                    const auto* md = cd ? cd->find_method(ident) : nullptr;
+                    if (md) {
+                        for (size_t ai = 0; ai < args.size() && ai < md->param_types.size(); ++ai) {
+                            args[ai] = coerce_type(args[ai], md->param_types[ai]);
+                        }
+                        ir::ValueId this_ptr = 0;
+                        if (!md->is_static) {
+                            const VarBinding* this_var = lookup_var("this");
+                            if (this_var) this_ptr = builder_.create_load(this_var->alloca_id, "this_ptr");
+                        }
+                        ir::ValueId res = oop_mgr_->emit_call_method(builder_, this_ptr, current_class_context_, ident, args);
+                        if (md->return_type && md->return_type->is_struct()) last_struct_name_ = md->return_type->struct_name;
+                        else if (md->return_type && md->return_type->is_pointer() && md->return_type->element_type && md->return_type->element_type->is_struct()) last_struct_name_ = md->return_type->element_type->struct_name;
+                        else last_struct_name_.clear();
+                        return res;
+                    }
+                }
 
                 std::string target_call_name = resolve_callee(ident);
                 ir::IRType* call_ret_type = ctx_.get_i64_type();
@@ -301,13 +407,55 @@ namespace grass::codegen {
                     ident = "grass_to_lower";
                     target_call_name = ident;
                     call_ret_type = ctx_.get_ptr_type(ctx_.get_i8_type());
-                } else if (ident == "trim" && !args.empty()) {
+                } else if ((ident == "trim" || ident == "str_trim") && !args.empty()) {
                     ident = "grass_trim";
                     target_call_name = ident;
                     call_ret_type = ctx_.get_ptr_type(ctx_.get_i8_type());
-                } else if (ident == "len" || ident == "size") {
-                    ident = "grass_array_len";
+                } else if ((ident == "substr" || ident == "str_substr") && args.size() >= 2) {
+                    if (args.size() == 2) {
+                        args.push_back(builder_.create_const_i64(-1));
+                    }
+                    ident = "grass_substr";
                     target_call_name = ident;
+                    call_ret_type = ctx_.get_ptr_type(ctx_.get_i8_type());
+                } else if ((ident == "contains" || ident == "str_contains" || ident == "str_find" || (ident == "find" && args.size() >= 2)) && args.size() >= 2) {
+                    ident = "grass_str_contains";
+                    target_call_name = ident;
+                    call_ret_type = ctx_.get_i64_type();
+                } else if ((ident == "replace" || ident == "str_replace") && args.size() >= 3) {
+                    ident = "grass_str_replace";
+                    target_call_name = ident;
+                    call_ret_type = ctx_.get_ptr_type(ctx_.get_i8_type());
+                } else if ((ident == "str_cat" || ident == "strcat") && args.size() >= 2) {
+                    ident = "grass_str_concat";
+                    target_call_name = ident;
+                    call_ret_type = ctx_.get_ptr_type(ctx_.get_i8_type());
+                } else if ((ident == "str_eq" || ident == "streq") && args.size() >= 2) {
+                    ident = "grass_str_eq";
+                    target_call_name = ident;
+                    call_ret_type = ctx_.get_i64_type();
+                } else if ((ident == "to_num" || ident == "stod") && !args.empty()) {
+                    ident = "grass_str_to_double";
+                    target_call_name = ident;
+                    call_ret_type = ctx_.get_f64_type();
+                } else if (ident == "stoi" && !args.empty()) {
+                    ident = "str_to_int";
+                    target_call_name = ident;
+                    call_ret_type = ctx_.get_i64_type();
+                } else if ((ident == "str_len" || ident == "strlen") && !args.empty()) {
+                    ident = "grass_strlen";
+                    target_call_name = ident;
+                    call_ret_type = ctx_.get_i64_type();
+                } else if (ident == "len" || ident == "size") {
+                    ir::IRType* at0 = (!args.empty() && builder_.get_function()->has_value(args[0]))
+                        ? builder_.get_function()->get_value(args[0]).type : nullptr;
+                    if (at0 && at0->is_pointer() && at0->element_type && at0->element_type->is_i8()) {
+                        ident = "grass_strlen";
+                    } else {
+                        ident = "grass_array_len";
+                    }
+                    target_call_name = ident;
+                    call_ret_type = ctx_.get_i64_type();
                 } else if (ident == "alloc") {
                     ident = "grass_alloc";
                     target_call_name = ident;
@@ -597,24 +745,32 @@ namespace grass::codegen {
                 return builder_.create_call("hw_ram_used", ctx_.get_i64_type(), {});
             }
             const VarBinding* var = lookup_var(ident);
+            if (!var && !current_class_context_.empty()) {
+                var = lookup_static_field(current_class_context_, ident);
+            }
             if (!var) {
                 if (!current_class_context_.empty() && oop_mgr_) {
                     const VarBinding* this_var = lookup_var("this");
                     const auto* cd = oop_mgr_->get_class(current_class_context_);
                     if (this_var && cd) {
-                        auto fit = cd->field_indices.find(ident);
-                        if (fit != cd->field_indices.end()) {
+                        if (const auto* fld = cd->find_field(ident)) {
                             ir::ValueId this_ptr = builder_.create_load(this_var->alloca_id, "this_ptr");
-                            const auto& fld = cd->fields[fit->second];
-                            if (fld.type && fld.type->is_struct()) {
-                                last_struct_name_ = fld.type->struct_name;
+                            if (fld->type && fld->type->is_struct()) {
+                                last_struct_name_ = fld->type->struct_name;
                                 return oop_mgr_->emit_field_gep(builder_, this_ptr, current_class_context_, ident);
-                            } else if (fld.type && fld.type->is_pointer() && fld.type->element_type && fld.type->element_type->is_struct()) {
-                                last_struct_name_ = fld.type->element_type->struct_name;
+                            } else if (fld->type && fld->type->is_pointer() && fld->type->element_type && fld->type->element_type->is_struct()) {
+                                last_struct_name_ = fld->type->element_type->struct_name;
                                 return oop_mgr_->emit_load_field(builder_, this_ptr, current_class_context_, ident);
                             }
                             last_struct_name_.clear();
-                            return oop_mgr_->emit_load_field(builder_, this_ptr, current_class_context_, ident);
+                            ir::ValueId fgep = oop_mgr_->emit_field_gep(builder_, this_ptr, current_class_context_, ident, ident + "_gep");
+                            if (match(TOK_INC)) {
+                                return emit_inc_dec_addr(fgep, fld->type, true, false, ident);
+                            }
+                            if (match(TOK_DEC)) {
+                                return emit_inc_dec_addr(fgep, fld->type, false, false, ident);
+                            }
+                            return builder_.create_load(fgep, ident);
                         }
                     }
                 }
@@ -657,18 +813,10 @@ namespace grass::codegen {
             }
             last_struct_name_.clear();
             if (match(TOK_INC)) {
-                ir::ValueId cur = builder_.create_load(vaddr, ident);
-                ir::ValueId one = builder_.create_const_int(var->type, 1);
-                ir::ValueId next = builder_.create_add(cur, one);
-                builder_.create_store(next, vaddr);
-                return cur; // Postfix returns old value
+                return emit_inc_dec_addr(vaddr, var->type, true, false, ident);
             }
             if (match(TOK_DEC)) {
-                ir::ValueId cur = builder_.create_load(vaddr, ident);
-                ir::ValueId one = builder_.create_const_int(var->type, 1);
-                ir::ValueId next = builder_.create_sub(cur, one);
-                builder_.create_store(next, vaddr);
-                return cur; // Postfix returns old value
+                return emit_inc_dec_addr(vaddr, var->type, false, false, ident);
             }
             ir::ValueId loaded = builder_.create_load(vaddr, ident);
             if (var->is_array && var->array_elem_type) {
@@ -680,7 +828,8 @@ namespace grass::codegen {
             return loaded;
         }
 
-        error = "Line " + std::to_string(peek().line) + ": Unexpected token in expression: " + peek().text;
+        record_error_loc(peek());
+        error = "Unexpected token in expression: " + peek().text;
         return 0;
     }
 

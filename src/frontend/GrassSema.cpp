@@ -218,8 +218,10 @@ SemaType GrassSema::resolveType(const std::string& type_name, int ptr_depth, con
         type_name == "int8_t" || type_name == "int16_t" ||
         type_name == "uint8" || type_name == "uint16" || type_name == "uint32" || type_name == "uint64" ||
         type_name == "int8" || type_name == "int16" ||
-        type_name == "char" || type_name == "byte" || type_name == "size_t") {
+        type_name == "byte" || type_name == "size_t") {
         base = SemaType::Int();
+    } else if (type_name == "char") {
+        base = SemaType::Char();
     } else if (type_name == "float" || type_name == "double" || type_name == "f32" || type_name == "f64") {
         base = SemaType::Float();
     } else if (type_name == "bool") {
@@ -257,6 +259,28 @@ SemaType GrassSema::resolveType(const std::string& type_name, int ptr_depth, con
     return base;
 }
 
+bool GrassSema::isAssignableTo(const SemaType& src, const SemaType& target) const {
+    if (src.is_assignable_to(target, strict_mode_)) return true;
+    if (src.pointer_depth == target.pointer_depth) {
+        const SemaType* sb = &src;
+        const SemaType* tb = &target;
+        while (sb->element_type && tb->element_type) {
+            sb = sb->element_type.get();
+            tb = tb->element_type.get();
+        }
+        if (sb->kind == SemaTypeKind::Struct && tb->kind == SemaTypeKind::Struct) {
+            std::unordered_set<std::string> visited;
+            const StructSymbol* cur = findStruct(sb->name);
+            while (cur && !visited.count(cur->name)) {
+                if (cur->name == tb->name) return true;
+                visited.insert(cur->name);
+                cur = cur->base_class.empty() ? nullptr : findStruct(cur->base_class);
+            }
+        }
+    }
+    return false;
+}
+
 bool GrassSema::analyze(const ProgramAST& program) {
     diagnostics_.clear();
     scope_pool_.clear();
@@ -281,7 +305,7 @@ bool GrassSema::analyze(const ProgramAST& program) {
 }
 
 void GrassSema::pass1_registerDeclarations(const ProgramAST& program) {
-    auto register_decl = [&](auto& self, const DeclAST* decl) -> void {
+    auto register_enums_only = [&](auto& self, const DeclAST* decl) -> void {
         if (!decl) return;
         if (decl->node_kind == NodeKind::EnumDecl) {
             auto en = static_cast<const EnumDeclAST*>(decl);
@@ -297,6 +321,24 @@ void GrassSema::pass1_registerDeclarations(const ProgramAST& program) {
             enums_[qname] = esym;
             if (qname != mname) enums_[mname] = esym;
             if (en->name != qname && !enums_.count(en->name)) enums_[en->name] = esym;
+        } else if (decl->node_kind == NodeKind::NamespaceDecl) {
+            auto ns = static_cast<const NamespaceDeclAST*>(decl);
+            namespace_stack_.push_back(ns->name);
+            for (const auto& d : ns->declarations) self(self, d.get());
+            namespace_stack_.pop_back();
+        } else if (decl->node_kind == NodeKind::ModuleDecl) {
+            auto mod = static_cast<const ModuleDeclAST*>(decl);
+            for (const auto& en : mod->enums) self(self, en.get());
+        }
+    };
+    for (const auto& decl : program.declarations) {
+        register_enums_only(register_enums_only, decl.get());
+    }
+
+    auto register_decl = [&](auto& self, const DeclAST* decl) -> void {
+        if (!decl) return;
+        if (decl->node_kind == NodeKind::EnumDecl) {
+            return; // Already registered in enum pre-pass
         } else if (decl->node_kind == NodeKind::StructDecl) {
             auto st = static_cast<const StructDeclAST*>(decl);
             std::string qname = qualifyName(st->name);
@@ -308,6 +350,9 @@ void GrassSema::pass1_registerDeclarations(const ProgramAST& program) {
                 sym.fields[f.name] = resolveType(f.type_name, f.pointer_depth, f.loc);
                 sym.field_access[f.name] = f.access;
                 sym.field_order.push_back(f.name);
+                if (f.is_final) sym.final_fields.insert(f.name);
+                if (f.has_init) sym.initialized_final_fields.insert(f.name);
+                if (f.is_static) sym.static_fields.insert(f.name);
             }
             for (const auto& m : st->methods) {
                 FunctionSymbol msym;
@@ -318,6 +363,8 @@ void GrassSema::pass1_registerDeclarations(const ProgramAST& program) {
                 msym.loc = m->loc;
                 msym.is_method = true;
                 msym.is_destructor = m->is_destructor;
+                msym.is_constructor = m->is_constructor;
+                msym.is_static = m->is_static;
                 msym.struct_name = qname;
                 msym.has_body = (m->body != nullptr);
                 for (const auto& p : m->params) {
@@ -345,10 +392,14 @@ void GrassSema::pass1_registerDeclarations(const ProgramAST& program) {
             sym.name = qname;
             sym.loc = cls->loc;
             sym.base_class = cls->base_class;
+            sym.is_final = cls->is_final;
             for (const auto& f : cls->fields) {
                 sym.fields[f.name] = resolveType(f.type_name, f.pointer_depth, f.loc);
                 sym.field_access[f.name] = f.access;
                 sym.field_order.push_back(f.name);
+                if (f.is_final) sym.final_fields.insert(f.name);
+                if (f.has_init) sym.initialized_final_fields.insert(f.name);
+                if (f.is_static) sym.static_fields.insert(f.name);
             }
             for (const auto& m : cls->methods) {
                 FunctionSymbol msym;
@@ -359,6 +410,8 @@ void GrassSema::pass1_registerDeclarations(const ProgramAST& program) {
                 msym.loc = m->loc;
                 msym.is_method = true;
                 msym.is_destructor = m->is_destructor;
+                msym.is_constructor = m->is_constructor;
+                msym.is_static = m->is_static;
                 msym.struct_name = qname;
                 msym.has_body = (m->body != nullptr);
                 for (const auto& p : m->params) {

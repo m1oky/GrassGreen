@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
 using GrassGreen.VisualStudio.Constants;
 
 namespace GrassGreen.VisualStudio.Parser
@@ -8,6 +9,7 @@ namespace GrassGreen.VisualStudio.Parser
     {
         private readonly List<GrassToken> _tokens;
         private readonly int _count;
+        private readonly string _sourceFilePath;
         private int _index;
 
         private readonly List<GrassSymbol> _symbols;
@@ -17,10 +19,11 @@ namespace GrassGreen.VisualStudio.Parser
         private string _currentScope = "global";
         private int _braceDepth = 0;
 
-        public GrassParser(List<GrassToken> tokens)
+        public GrassParser(List<GrassToken> tokens, string sourceFilePath = null)
         {
             _tokens = tokens ?? new List<GrassToken>();
             _count = _tokens.Count;
+            _sourceFilePath = sourceFilePath;
             _index = 0;
 
             _symbols = new List<GrassSymbol>();
@@ -53,12 +56,20 @@ namespace GrassGreen.VisualStudio.Parser
             return false;
         }
 
+        private void SkipTrivia()
+        {
+            while (Peek().Kind == GrassTokenKind.CommentLine || Peek().Kind == GrassTokenKind.CommentBlock)
+            {
+                Advance();
+            }
+        }
+
         public GrassParseResult Parse()
         {
-            // 1. First pass: Lexical error verification and brackets balance check
+            // 1. First pass: Lexical error verification and bracket balance check
             CheckLexicalAndBrackets();
 
-            // 2. Second pass: Parse statements, declarations, and extract symbols
+            // 2. Second pass: Parse declarations and extract AST symbols (classes, structs, enums, functions, variables)
             _index = 0;
             _braceDepth = 0;
             _currentScope = "global";
@@ -68,14 +79,14 @@ namespace GrassGreen.VisualStudio.Parser
                 GrassToken tok = Peek();
                 if (tok.Kind == GrassTokenKind.EndOfFile) break;
 
-                // Directives (!GrassGreen!, !baremetal!, !ffi!, !langgen!, etc.)
+                // Directives (!GrassGreen!, !Lexer!, !Token!, !Math!, etc.)
                 if (tok.Kind == GrassTokenKind.Directive)
                 {
                     Advance();
-                    if (!GrassLanguageData.Directives.Contains(tok.Text))
+                    if (!GrassLanguageData.IsDirectiveValid(tok.Text, _sourceFilePath))
                     {
                         _errors.Add(new GrassSyntaxError(
-                            $"Неизвестная библиотека: '{tok.Text}'. Допустимые директивы: !GrassGreen!, !ffi!, !langgen!, !fsys!, !baremetal!, !hardware!, !time!, !interface!, !FastMath!, !audio!, !asm!, !thread! и др.",
+                            $"Модуль '{tok.Text}' не найден ни в папке проекта, ни в C:\\GrassGreen\\stdlib.",
                             tok.Start, tok.Length, tok.Line, tok.Column));
                     }
                     else
@@ -92,16 +103,6 @@ namespace GrassGreen.VisualStudio.Parser
                     continue;
                 }
 
-                // Deprecated keyword 'log'
-                if (tok.Text == "log")
-                {
-                    _errors.Add(new GrassSyntaxError(
-                        "Функция 'log' устарела и полностью удалена из GrassGreen! Используйте потоковый вывод: gout << ... << endl;",
-                        tok.Start, tok.Length, tok.Line, tok.Column));
-                    Advance();
-                    continue;
-                }
-
                 // 'use utf' directive
                 if (tok.Text == "use")
                 {
@@ -109,21 +110,47 @@ namespace GrassGreen.VisualStudio.Parser
                     continue;
                 }
 
-                // Function declaration: take name(args) { ... } or int main() { ... } or void run() { ... }
-                if (IsFunctionDeclarationStart())
+                // Enum declaration: enum Name { ... }
+                if (tok.Text == "enum" && Peek(1).Kind == GrassTokenKind.Identifier)
+                {
+                    ParseEnumDeclaration();
+                    continue;
+                }
+
+                // Class / Struct declaration: [public|private|final] class Name ... { ... } or struct Name { ... }
+                if ((tok.Text == "final" || tok.Text == "public" || tok.Text == "private" || tok.Text == "abstract") &&
+                    (Peek(1).Text == "class" || Peek(1).Text == "struct"))
+                {
+                    Advance();
+                    ParseStructOrClassDeclaration();
+                    continue;
+                }
+                if ((tok.Text == "class" || tok.Text == "struct") && Peek(1).Kind == GrassTokenKind.Identifier)
+                {
+                    ParseStructOrClassDeclaration();
+                    continue;
+                }
+
+                // Namespace pass-through
+                if (tok.Text == "namespace" && Peek(1).Kind == GrassTokenKind.Identifier)
+                {
+                    Advance();
+                    Advance();
+                    continue;
+                }
+
+                // Function declaration: e.g. int main(), vec<Token> tokenize(), void run()
+                if (TryPeekTypeFollowedByMember(out int afterTypeIdx) &&
+                    afterTypeIdx < _count &&
+                    IsNameToken(_tokens[afterTypeIdx]) &&
+                    afterTypeIdx + 1 < _count &&
+                    _tokens[afterTypeIdx + 1].Text == "(")
                 {
                     ParseFunctionDeclaration();
                     continue;
                 }
 
-                // Struct declaration: struct Name { ... }
-                if (tok.Text == "struct" && Peek(1).Kind == GrassTokenKind.Identifier)
-                {
-                    ParseStructDeclaration();
-                    continue;
-                }
-
-                // Variable declaration: take x = ..., int x = ..., etc.
+                // Variable declaration: int x = ..., vec<Token>* tokPtr = ..., take x = ...
                 if (IsVariableDeclarationStart())
                 {
                     ParseVariableDeclaration();
@@ -179,28 +206,18 @@ namespace GrassGreen.VisualStudio.Parser
 
             foreach (var tok in _tokens)
             {
-                // Check unterminated tokens
                 if (tok.IsUnterminated)
                 {
                     if (tok.Kind == GrassTokenKind.String)
-                    {
                         _errors.Add(new GrassSyntaxError("Незакрытая строковая константа (ожидается '\"')", tok.Start, tok.Length, tok.Line, tok.Column));
-                    }
                     else if (tok.Kind == GrassTokenKind.CommentBlock)
-                    {
                         _errors.Add(new GrassSyntaxError("Незакрытый блочный комментарий (ожидается '*/')", tok.Start, tok.Length, tok.Line, tok.Column));
-                    }
                     else if (tok.Kind == GrassTokenKind.Directive)
-                    {
                         _errors.Add(new GrassSyntaxError("Незакрытая директива модуля (ожидается закрывающий '!')", tok.Start, tok.Length, tok.Line, tok.Column));
-                    }
                     else if (tok.Kind == GrassTokenKind.Number)
-                    {
                         _errors.Add(new GrassSyntaxError("Некорректная числовая константа", tok.Start, tok.Length, tok.Line, tok.Column));
-                    }
                 }
 
-                // Bracket balance
                 if (tok.Text == "{" || tok.Text == "(" || tok.Text == "[")
                 {
                     bracketStack.Push(tok);
@@ -238,31 +255,211 @@ namespace GrassGreen.VisualStudio.Parser
                    (open == "[" && close == "]");
         }
 
-        private bool IsFunctionDeclarationStart()
+        private static bool IsNameToken(GrassToken tok)
         {
-            GrassToken t0 = Peek();
-            GrassToken t1 = Peek(1);
-            GrassToken t2 = Peek(2);
+            return tok.Kind == GrassTokenKind.Identifier || tok.Kind == GrassTokenKind.BuiltinFunction;
+        }
 
-            // e.g. int main(), take myFunc(), void run(), fn doSomething()
-            bool isTypeOrFunc = t0.Text == "take" || t0.Text == "fn" || t0.Text == "fun" || t0.Text == "func" ||
-                                t0.Text == "int" || t0.Text == "void" || t0.Text == "string" || t0.Text == "float" ||
-                                t0.Text == "double" || t0.Text == "bool" || t0.Text == "u8" || t0.Text == "u16" ||
-                                t0.Text == "u32" || t0.Text == "u64";
+        private static bool IsTypeKeyword(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            return text == "take" || text == "fn" || text == "fun" || text == "func" ||
+                   GrassLanguageData.Types.Contains(text);
+        }
 
-            return isTypeOrFunc && t1.Kind == GrassTokenKind.Identifier && t2.Text == "(";
+        private bool IsTypeStartToken(GrassToken tok)
+        {
+            if (tok.Kind == GrassTokenKind.EndOfFile) return false;
+            if (IsTypeKeyword(tok.Text)) return true;
+            if (tok.Kind == GrassTokenKind.Identifier)
+            {
+                if (tok.Text == "return" || tok.Text == "if" || tok.Text == "else" ||
+                    tok.Text == "while" || tok.Text == "for" || tok.Text == "break" ||
+                    tok.Text == "continue" || tok.Text == "new" || tok.Text == "delete" ||
+                    tok.Text == "true" || tok.Text == "false" || tok.Text == "null" ||
+                    tok.Text == "nullptr" || tok.Text == "this" || tok.Text == "gout" ||
+                    tok.Text == "gin")
+                {
+                    return false;
+                }
+                return true;
+            }
+            return false;
+        }
+
+        private bool TryPeekTypeFollowedByMember(out int afterTypeIndex)
+        {
+            return TryScanTypeSpan(_index, out afterTypeIndex, out _);
+        }
+
+        private bool TryScanTypeSpan(int startIndex, out int nextIndex, out string typeName)
+        {
+            nextIndex = startIndex;
+            typeName = null;
+            int idx = startIndex;
+
+            while (idx < _count &&
+                   (_tokens[idx].Text == "volatile" || _tokens[idx].Text == "static" || _tokens[idx].Text == "const"))
+            {
+                idx++;
+            }
+
+            if (idx >= _count) return false;
+            GrassToken baseTok = _tokens[idx];
+            if (!IsTypeStartToken(baseTok)) return false;
+
+            var sb = new StringBuilder(baseTok.Text);
+            idx++;
+
+            // Handle Namespace::Type
+            while (idx + 1 < _count && _tokens[idx].Text == "::" && _tokens[idx + 1].Kind == GrassTokenKind.Identifier)
+            {
+                sb.Append("::");
+                sb.Append(_tokens[idx + 1].Text);
+                idx += 2;
+            }
+
+            // Handle generic template arguments like vec<Token> or vec<int>
+            if (idx < _count && _tokens[idx].Text == "<")
+            {
+                int depth = 0;
+                int scan = idx;
+                var genSb = new StringBuilder();
+                bool closed = false;
+                while (scan < _count)
+                {
+                    string t = _tokens[scan].Text;
+                    genSb.Append(t);
+                    if (t == "<") depth++;
+                    else if (t == ">")
+                    {
+                        depth--;
+                        if (depth == 0)
+                        {
+                            scan++;
+                            closed = true;
+                            break;
+                        }
+                    }
+                    else if (t == ">>")
+                    {
+                        depth -= 2;
+                        if (depth <= 0)
+                        {
+                            scan++;
+                            closed = true;
+                            break;
+                        }
+                    }
+                    else if (t == ";" || t == "{" || t == "}" || t == "(" || t == ")" || _tokens[scan].Kind == GrassTokenKind.EndOfFile)
+                    {
+                        break;
+                    }
+                    scan++;
+                }
+                if (closed)
+                {
+                    sb.Append(genSb.ToString());
+                    idx = scan;
+                }
+            }
+
+            // Handle pointer suffix(es) '*', '**'
+            while (idx < _count && _tokens[idx].Text == "*")
+            {
+                sb.Append('*');
+                idx++;
+            }
+
+            typeName = sb.ToString();
+            nextIndex = idx;
+            return true;
+        }
+
+        private string ReadTypeName(out GrassToken firstTok)
+        {
+            while (Peek().Text == "volatile" || Peek().Text == "static" || Peek().Text == "const" || Peek().Text == "final")
+            {
+                Advance();
+            }
+
+            firstTok = Peek();
+            if (TryScanTypeSpan(_index, out int nextIdx, out string typeName))
+            {
+                _index = nextIdx;
+                return typeName;
+            }
+
+            return Advance().Text;
+        }
+
+        private void ParseEnumDeclaration()
+        {
+            Advance(); // 'enum'
+            if (Peek().Kind != GrassTokenKind.Identifier) return;
+            GrassToken nameTok = Advance();
+
+            var enumSym = new GrassSymbol(
+                nameTok.Text,
+                GrassSymbolKind.Enum,
+                "enum",
+                nameTok.Line,
+                nameTok.Column,
+                nameTok.Start,
+                nameTok.Length,
+                "global");
+
+            if (Peek().Text == "{")
+            {
+                enumSym.BodyStart = Peek().Start;
+                Advance(); // '{'
+                while (Peek().Text != "}" && Peek().Kind != GrassTokenKind.EndOfFile)
+                {
+                    SkipTrivia();
+                    if (Peek().Text == "}" || Peek().Kind == GrassTokenKind.EndOfFile) break;
+
+                    if (Peek().Kind == GrassTokenKind.Identifier)
+                    {
+                        GrassToken valTok = Advance();
+                        enumSym.EnumValues.Add(valTok.Text);
+                        while (Peek().Text != "," && Peek().Text != ";" && Peek().Text != "}" && Peek().Kind != GrassTokenKind.EndOfFile)
+                        {
+                            Advance();
+                        }
+                    }
+                    else
+                    {
+                        Advance();
+                    }
+
+                    if (Peek().Text == "," || Peek().Text == ";")
+                    {
+                        Advance();
+                    }
+                }
+                if (Peek().Text == "}")
+                {
+                    enumSym.BodyEnd = Peek().Start + Peek().Length;
+                    Advance();
+                }
+            }
+
+            _symbols.Add(enumSym);
         }
 
         private void ParseFunctionDeclaration()
         {
-            GrassToken typeTok = Advance();
+            string retType = ReadTypeName(out _);
+            if (!IsNameToken(Peek())) return;
+
             GrassToken nameTok = Advance();
+            if (Peek().Text != "(") return;
             Advance(); // '('
 
             var funcSymbol = new GrassSymbol(
                 nameTok.Text,
                 GrassSymbolKind.Function,
-                typeTok.Text,
+                retType,
                 nameTok.Line,
                 nameTok.Column,
                 nameTok.Start,
@@ -270,49 +467,14 @@ namespace GrassGreen.VisualStudio.Parser
                 "global");
 
             _currentScope = nameTok.Text;
-
-            // Parse parameters
-            while (Peek().Text != ")" && Peek().Kind != GrassTokenKind.EndOfFile)
-            {
-                if (Peek().Text == ",")
-                {
-                    Advance();
-                    continue;
-                }
-
-                string paramType = "take";
-                if (GrassLanguageData.Types.Contains(Peek().Text) || Peek().Text == "take")
-                {
-                    paramType = Advance().Text;
-                }
-
-                if (Peek().Kind == GrassTokenKind.Identifier)
-                {
-                    GrassToken paramTok = Advance();
-                    funcSymbol.Parameters.Add($"{paramType} {paramTok.Text}");
-
-                    var paramSymbol = new GrassSymbol(
-                        paramTok.Text,
-                        GrassSymbolKind.Parameter,
-                        paramType,
-                        paramTok.Line,
-                        paramTok.Column,
-                        paramTok.Start,
-                        paramTok.Length,
-                        _currentScope);
-                    _symbols.Add(paramSymbol);
-                }
-                else
-                {
-                    break;
-                }
-            }
+            ParseParameterList(funcSymbol.Parameters, _currentScope);
 
             if (Peek().Text == ")")
             {
                 Advance();
             }
 
+            SkipTrivia();
             if (Peek().Text == "{")
             {
                 funcSymbol.BodyStart = Peek().Start;
@@ -335,21 +497,83 @@ namespace GrassGreen.VisualStudio.Parser
             _symbols.Add(funcSymbol);
         }
 
-        private void ParseStructDeclaration()
+        private void ParseParameterList(List<string> parameterSignatures, string scopeName, bool addSymbols = true)
         {
-            Advance(); // 'struct'
+            while (Peek().Text != ")" && Peek().Kind != GrassTokenKind.EndOfFile)
+            {
+                SkipTrivia();
+                if (Peek().Text == ")" || Peek().Kind == GrassTokenKind.EndOfFile) break;
+                if (Peek().Text == ",")
+                {
+                    Advance();
+                    continue;
+                }
+
+                string paramType = "take";
+                if (TryScanTypeSpan(_index, out int afterTypeIdx, out string scannedType) &&
+                    afterTypeIdx < _count &&
+                    IsNameToken(_tokens[afterTypeIdx]))
+                {
+                    paramType = scannedType;
+                    _index = afterTypeIdx;
+                }
+
+                if (IsNameToken(Peek()))
+                {
+                    GrassToken paramTok = Advance();
+                    parameterSignatures.Add($"{paramType} {paramTok.Text}");
+
+                    if (addSymbols)
+                    {
+                        var paramSymbol = new GrassSymbol(
+                            paramTok.Text,
+                            GrassSymbolKind.Parameter,
+                            paramType,
+                            paramTok.Line,
+                            paramTok.Column,
+                            paramTok.Start,
+                            paramTok.Length,
+                            scopeName);
+                        _symbols.Add(paramSymbol);
+                    }
+
+                    // Skip optional default parameter value (= ...)
+                    if (Peek().Text == "=")
+                    {
+                        while (Peek().Text != "," && Peek().Text != ")" && Peek().Kind != GrassTokenKind.EndOfFile)
+                        {
+                            Advance();
+                        }
+                    }
+                }
+                else
+                {
+                    Advance();
+                }
+            }
+        }
+
+        private void ParseStructOrClassDeclaration()
+        {
+            string declKind = Advance().Text; // 'class' or 'struct'
             if (Peek().Kind != GrassTokenKind.Identifier) return;
-            GrassToken nameTok = Advance(); // Name
+            GrassToken nameTok = Advance();
 
             var structSym = new GrassSymbol(
                 nameTok.Text,
                 GrassSymbolKind.Struct,
-                "struct",
+                declKind,
                 nameTok.Line,
                 nameTok.Column,
                 nameTok.Start,
                 nameTok.Length,
                 "global");
+
+            // Skip optional inheritance clause: extends BaseClass / implements Iface
+            while (Peek().Text != "{" && Peek().Text != ";" && Peek().Kind != GrassTokenKind.EndOfFile)
+            {
+                Advance();
+            }
 
             if (Peek().Text == "{")
             {
@@ -357,144 +581,147 @@ namespace GrassGreen.VisualStudio.Parser
                 Advance(); // '{'
                 while (Peek().Text != "}" && Peek().Kind != GrassTokenKind.EndOfFile)
                 {
+                    SkipTrivia();
+                    if (Peek().Text == "}" || Peek().Kind == GrassTokenKind.EndOfFile) break;
+
                     if (Peek().Text == "," || Peek().Text == ";")
                     {
                         Advance();
                         continue;
                     }
 
-                    // Check for method declaration:
-                    // e.g. take foo(...) { ... } or void foo(...) { ... } or foo(...) { ... }
-                    bool isMethodWithRet = (Peek().Kind == GrassTokenKind.Identifier || Peek().Kind == GrassTokenKind.Keyword || Peek().Kind == GrassTokenKind.Type) &&
-                                           Peek(1).Kind == GrassTokenKind.Identifier && Peek(2).Text == "(";
-                    bool isMethodNoRet = Peek().Kind == GrassTokenKind.Identifier && Peek(1).Text == "(";
-
-                    if (isMethodWithRet || isMethodNoRet)
+                    bool isPublic = (declKind == "struct");
+                    bool isStatic = false;
+                    while (Peek().Text == "public" || Peek().Text == "private" || Peek().Text == "protected" ||
+                           Peek().Text == "static" || Peek().Text == "final" || Peek().Text == "virtual" ||
+                           Peek().Text == "override" || Peek().Text == "const")
                     {
-                        string retType = "take";
-                        GrassToken methNameTok;
-                        if (isMethodWithRet)
-                        {
-                            retType = Advance().Text;
-                            methNameTok = Advance();
-                        }
-                        else
-                        {
-                            methNameTok = Advance();
-                        }
+                        string mod = Advance().Text;
+                        if (mod == "public") isPublic = true;
+                        else if (mod == "private" || mod == "protected") isPublic = false;
+                        else if (mod == "static") isStatic = true;
 
-                        var meth = new GrassStructMethod(methNameTok.Text, retType, methNameTok.Line);
-                        Advance(); // '('
+                        if (Peek().Text == ":") Advance(); // public: style
+                    }
 
-                        while (Peek().Text != ")" && Peek().Kind != GrassTokenKind.EndOfFile)
-                        {
-                            if (Peek().Text == ",")
-                            {
-                                Advance();
-                                continue;
-                            }
-                            if (Peek().Kind == GrassTokenKind.Identifier || Peek().Kind == GrassTokenKind.Keyword || Peek().Kind == GrassTokenKind.Type)
-                            {
-                                GrassToken p0 = Advance();
-                                if (Peek().Kind == GrassTokenKind.Identifier)
-                                {
-                                    GrassToken p1 = Advance();
-                                    meth.Parameters.Add(p1.Text);
-                                }
-                                else
-                                {
-                                    meth.Parameters.Add(p0.Text);
-                                }
-                            }
-                            else
-                            {
-                                Advance();
-                            }
-                        }
+                    SkipTrivia();
+                    if (Peek().Text == "}" || Peek().Kind == GrassTokenKind.EndOfFile) break;
 
-                        if (Peek().Text == ")") Advance();
-
-                        if (Peek().Text == "{")
-                        {
-                            meth.BodyStart = Peek().Start;
-                            Advance(); // '{'
-                            int depth = 1;
-                            while (depth > 0 && Peek().Kind != GrassTokenKind.EndOfFile)
-                            {
-                                if (Peek().Text == "{") depth++;
-                                else if (Peek().Text == "}")
-                                {
-                                    depth--;
-                                    if (depth == 0)
-                                    {
-                                        meth.BodyEnd = Peek().Start + Peek().Length;
-                                        Advance(); // '}'
-                                        break;
-                                    }
-                                }
-                                Advance();
-                            }
-                        }
-
-                        structSym.Methods.Add(meth);
-
-                        // Also register as a callable symbol scoped to this struct
-                        var methSymbol = new GrassSymbol(
-                            meth.Name,
-                            GrassSymbolKind.Function,
-                            meth.ReturnType,
-                            meth.Line,
-                            methNameTok.Column,
-                            methNameTok.Start,
-                            methNameTok.Length,
-                            structSym.Name);
-                        methSymbol.Parameters.AddRange(meth.Parameters);
-                        methSymbol.BodyStart = meth.BodyStart;
-                        methSymbol.BodyEnd = meth.BodyEnd;
-                        _symbols.Add(methSymbol);
-
+                    // Destructor: ~ClassName() { ... }
+                    if (Peek().Text == "~" && Peek(1).Kind == GrassTokenKind.Identifier)
+                    {
+                        Advance(); // ~
+                        Advance(); // ClassName
+                        SkipBalancedParensAndBody();
                         continue;
                     }
 
-                    // Field declaration
-                    if (Peek().Kind == GrassTokenKind.Identifier || Peek().Kind == GrassTokenKind.Keyword || Peek().Kind == GrassTokenKind.Type)
+                    // Constructor or method without return type: ClassName(...) { ... } or method(...) { ... }
+                    if (IsNameToken(Peek()) && Peek(1).Text == "(")
+                    {
+                        GrassToken methNameTok = Advance();
+                        Advance(); // '('
+                        var meth = new GrassStructMethod(methNameTok.Text, methNameTok.Text == nameTok.Text ? nameTok.Text : "take", methNameTok.Line, isPublic, isStatic);
+                        ParseParameterList(meth.Parameters, structSym.Name, addSymbols: false);
+                        if (Peek().Text == ")") Advance();
+                        SkipTrivia();
+                        if (Peek().Text == "{")
+                        {
+                            ConsumeBlockSpan(out int bStart, out int bEnd);
+                            meth.BodyStart = bStart;
+                            meth.BodyEnd = bEnd;
+                        }
+                        structSym.Methods.Add(meth);
+                        AddMethodSymbol(structSym.Name, meth, methNameTok);
+                        continue;
+                    }
+
+                    // Method with explicit return type (including int, string, vec<Token>, etc.)
+                    if (TryScanTypeSpan(_index, out int afterRetIdx, out string retType) &&
+                        afterRetIdx < _count &&
+                        IsNameToken(_tokens[afterRetIdx]) &&
+                        afterRetIdx + 1 < _count &&
+                        _tokens[afterRetIdx + 1].Text == "(")
+                    {
+                        _index = afterRetIdx;
+                        GrassToken methNameTok = Advance();
+                        Advance(); // '('
+                        var meth = new GrassStructMethod(methNameTok.Text, retType, methNameTok.Line, isPublic, isStatic);
+                        ParseParameterList(meth.Parameters, structSym.Name, addSymbols: false);
+                        if (Peek().Text == ")") Advance();
+                        SkipTrivia();
+                        if (Peek().Text == "{")
+                        {
+                            ConsumeBlockSpan(out int bStart, out int bEnd);
+                            meth.BodyStart = bStart;
+                            meth.BodyEnd = bEnd;
+                        }
+                        structSym.Methods.Add(meth);
+                        AddMethodSymbol(structSym.Name, meth, methNameTok);
+                        continue;
+                    }
+
+                    // Field declaration: e.g. private string input; private Expression* a, b; private Expression *a, *b;
+                    if (TryScanTypeSpan(_index, out int afterFieldTypeIdx, out string fieldType) &&
+                        afterFieldTypeIdx < _count &&
+                        Peek().Text != "take" &&
+                        IsNameToken(_tokens[afterFieldTypeIdx]))
+                    {
+                        _index = afterFieldTypeIdx;
+                        string baseFieldType = fieldType.TrimEnd('*');
+                        while (true)
+                        {
+                            string itemType = fieldType;
+                            if (Peek().Text == "*")
+                            {
+                                itemType = baseFieldType;
+                                while (Peek().Text == "*")
+                                {
+                                    Advance();
+                                    itemType += "*";
+                                }
+                            }
+                            if (!IsNameToken(Peek())) break;
+                            GrassToken fieldNameTok = Advance();
+                            if (Peek().Text == "=")
+                            {
+                                while (Peek().Text != ";" && Peek().Text != "," && Peek().Text != "}" && Peek().Kind != GrassTokenKind.EndOfFile)
+                                {
+                                    Advance();
+                                }
+                            }
+                            structSym.Fields.Add(new GrassStructField(fieldNameTok.Text, itemType, isPublic, isStatic));
+                            if (Peek().Text != ",") break;
+                            Advance(); // ','
+                        }
+                    }
+                    else if (Peek().Text == "take" || Peek().Text == "var" || Peek().Text == "let")
+                    {
+                        Advance();
+                        if (IsNameToken(Peek()))
+                        {
+                            GrassToken fieldName = Advance();
+                            if (Peek().Text == "=")
+                            {
+                                while (Peek().Text != ";" && Peek().Text != "," && Peek().Text != "}" && Peek().Kind != GrassTokenKind.EndOfFile)
+                                {
+                                    Advance();
+                                }
+                            }
+                            structSym.Fields.Add(new GrassStructField(fieldName.Text, "take", isPublic, isStatic));
+                        }
+                    }
+                    else if (Peek().Kind == GrassTokenKind.Identifier && (Peek(1).Text == ":" || Peek(1).Text == "="))
                     {
                         GrassToken first = Advance();
-                        if (first.Text == "take" || first.Text == "var" || first.Text == "let")
+                        Advance(); // ':' or '='
+                        string fType = "take";
+                        if (TryScanTypeSpan(_index, out int afterFt, out string parsedFt))
                         {
-                            if (Peek().Kind == GrassTokenKind.Identifier)
-                            {
-                                GrassToken fieldName = Advance();
-                                if (Peek().Text == "=")
-                                {
-                                    while (Peek().Text != ";" && Peek().Text != "," && Peek().Text != "}" && Peek().Kind != GrassTokenKind.EndOfFile)
-                                    {
-                                        Advance();
-                                    }
-                                }
-                                structSym.Fields.Add(new GrassStructField(fieldName.Text, "take"));
-                            }
+                            fType = parsedFt;
+                            _index = afterFt;
                         }
-                        else if (Peek().Text == ":" || Peek().Text == "=")
-                        {
-                            Advance(); // ':' or '='
-                            GrassToken typeTok = Peek();
-                            string fType = "take";
-                            if (typeTok.Kind == GrassTokenKind.Identifier || typeTok.Kind == GrassTokenKind.Type)
-                            {
-                                fType = Advance().Text;
-                            }
-                            structSym.Fields.Add(new GrassStructField(first.Text, fType));
-                        }
-                        else if (Peek().Kind == GrassTokenKind.Identifier)
-                        {
-                            GrassToken nameT = Advance();
-                            structSym.Fields.Add(new GrassStructField(nameT.Text, first.Text));
-                        }
-                        else
-                        {
-                            structSym.Fields.Add(new GrassStructField(first.Text, "take"));
-                        }
+                        structSym.Fields.Add(new GrassStructField(first.Text, fType, isPublic, isStatic));
                     }
                     else
                     {
@@ -516,32 +743,98 @@ namespace GrassGreen.VisualStudio.Parser
             _symbols.Add(structSym);
         }
 
+        private void AddMethodSymbol(string ownerName, GrassStructMethod meth, GrassToken methNameTok)
+        {
+            var methSymbol = new GrassSymbol(
+                meth.Name,
+                GrassSymbolKind.Function,
+                meth.ReturnType,
+                meth.Line,
+                methNameTok.Column,
+                methNameTok.Start,
+                methNameTok.Length,
+                ownerName);
+            methSymbol.Parameters.AddRange(meth.Parameters);
+            methSymbol.BodyStart = meth.BodyStart;
+            methSymbol.BodyEnd = meth.BodyEnd;
+            _symbols.Add(methSymbol);
+        }
+
+        private void ConsumeBlockSpan(out int bodyStart, out int bodyEnd)
+        {
+            bodyStart = Peek().Start;
+            bodyEnd = bodyStart;
+            Advance(); // '{'
+            int depth = 1;
+            while (depth > 0 && Peek().Kind != GrassTokenKind.EndOfFile)
+            {
+                if (Peek().Text == "{") depth++;
+                else if (Peek().Text == "}")
+                {
+                    depth--;
+                    if (depth == 0)
+                    {
+                        bodyEnd = Peek().Start + Peek().Length;
+                        Advance(); // '}'
+                        break;
+                    }
+                }
+                Advance();
+            }
+        }
+
+        private void SkipBalancedParensAndBody()
+        {
+            if (Peek().Text == "(")
+            {
+                int p = 0;
+                do
+                {
+                    if (Peek().Text == "(") p++;
+                    else if (Peek().Text == ")") p--;
+                    Advance();
+                } while (p > 0 && Peek().Kind != GrassTokenKind.EndOfFile);
+            }
+            SkipTrivia();
+            if (Peek().Text == "{")
+            {
+                ConsumeBlockSpan(out _, out _);
+            }
+        }
+
         private bool IsVariableDeclarationStart()
         {
             GrassToken t0 = Peek();
-            if (t0.Text == "volatile" || t0.Text == "static" || t0.Text == "const")
+            if (t0.Text == "volatile" || t0.Text == "static" || t0.Text == "const" || t0.Text == "final")
             {
                 t0 = Peek(1);
             }
 
             if (t0.Text == "take" || t0.Text == "set" || t0.Text == "var" || t0.Text == "let" ||
-                t0.Text == "int" || t0.Text == "string" || t0.Text == "float" || t0.Text == "double" ||
-                t0.Text == "bool" || t0.Text == "array" || t0.Text == "u8" || t0.Text == "u16" ||
-                t0.Text == "u32" || t0.Text == "u64")
+                IsTypeKeyword(t0.Text))
             {
-                return true;
+                if (t0.Text == "void")
+                    return TryScanTypeSpan(_index, out int afterVoid, out string scanned) && scanned.Contains("*") && afterVoid < _count && IsNameToken(_tokens[afterVoid]);
+
+                return TryScanTypeSpan(_index, out int afterType, out _) && afterType < _count && IsNameToken(_tokens[afterType]);
             }
 
-            // Check custom struct type declaration: Point p;
-            if (t0.Kind == GrassTokenKind.Identifier && _symbols.Exists(s => s.Kind == GrassSymbolKind.Struct && s.Name == t0.Text))
+            // Custom class/struct/enum variable declaration: Scanner sc = ...; or Token t;
+            if (t0.Kind == GrassTokenKind.Identifier &&
+                TryScanTypeSpan(_index, out int afterCustomIdx, out _) &&
+                afterCustomIdx < _count &&
+                IsNameToken(_tokens[afterCustomIdx]))
             {
-                return true;
-            }
+                bool isKnownType = _symbols.Exists(s => (s.Kind == GrassSymbolKind.Struct || s.Kind == GrassSymbolKind.Enum) && s.Name == t0.Text);
+                if (isKnownType) return true;
 
-            // Check void* ptr;
-            if (t0.Text == "void" && Peek(1).Text == "*")
-            {
-                return true;
+                // Heuristic for cross-file class/enum types: PascalCase TypeName followed by identifier varName and ';' or '=' or ','
+                if (char.IsUpper(t0.Text[0]) && afterCustomIdx + 1 < _count)
+                {
+                    string afterName = _tokens[afterCustomIdx + 1].Text;
+                    if (afterName == "=" || afterName == ";" || afterName == ",")
+                        return true;
+                }
             }
 
             return false;
@@ -549,21 +842,11 @@ namespace GrassGreen.VisualStudio.Parser
 
         private void ParseVariableDeclaration()
         {
-            GrassToken modTok = default(GrassToken);
-            if (Peek().Text == "volatile" || Peek().Text == "static" || Peek().Text == "const")
-            {
-                modTok = Advance();
-            }
-
-            GrassToken declTok = Advance(); // 'take', 'set', 'int', struct name, etc.
-            if (declTok.Text == "void" && Peek().Text == "*")
-            {
-                Advance(); // '*'
-                declTok = new GrassToken(GrassTokenKind.Keyword, "void*", declTok.Start, declTok.Length + 1, declTok.Line, declTok.Column);
-            }
+            int savedIndex = _index;
+            string declType = ReadTypeName(out GrassToken declTok);
 
             // Handle invalid 'take' syntax: e.g. take = 5; or take 123;
-            if (declTok.Text == "take")
+            if (declType == "take")
             {
                 GrassToken next = Peek();
                 if (next.Text == "=" || next.Kind == GrassTokenKind.Number || (next.Kind != GrassTokenKind.Identifier && next.Text != ";"))
@@ -582,23 +865,52 @@ namespace GrassGreen.VisualStudio.Parser
                 }
             }
 
-            // Parse variable names (e.g. take a = 1, b = 2;)
-            while (Peek().Kind == GrassTokenKind.Identifier)
+            // Parse variable names (e.g. int a = 1, b = 2; or vec<Token>* tokPtr = &tokens;)
+            if (!IsNameToken(Peek()))
             {
+                _index = savedIndex + 1;
+                return;
+            }
+
+            string baseDeclType = declType.TrimEnd('*');
+            while (Peek().Text == "*" || IsNameToken(Peek()))
+            {
+                string itemType = declType;
+                if (Peek().Text == "*")
+                {
+                    itemType = baseDeclType;
+                    while (Peek().Text == "*")
+                    {
+                        Advance();
+                        itemType += "*";
+                    }
+                }
+                if (!IsNameToken(Peek())) break;
                 GrassToken varTok = Advance();
-                string inferredType = declTok.Text;
+                string inferredType = itemType;
+                bool hasInitializer = false;
 
                 if (Peek().Text == "=")
                 {
+                    hasInitializer = true;
                     Advance(); // '='
                     GrassToken initTok = Peek();
                     if (initTok.Text == "[")
                     {
-                        inferredType = "array";
+                        if (inferredType == "take") inferredType = "array";
                     }
-                    else if (initTok.Kind == GrassTokenKind.Identifier && _symbols.Exists(s => s.Kind == GrassSymbolKind.Struct && s.Name == initTok.Text))
+                    else if (initTok.Text == "&" && Peek(1).Kind == GrassTokenKind.Identifier && inferredType == "take")
                     {
-                        inferredType = initTok.Text;
+                        var targetSym = _symbols.Find(s => s.Name == Peek(1).Text);
+                        if (targetSym != null && !string.IsNullOrEmpty(targetSym.TypeName))
+                            inferredType = targetSym.TypeName + "*";
+                    }
+                    else if (inferredType == "take" && initTok.Kind == GrassTokenKind.Identifier)
+                    {
+                        if (_symbols.Exists(s => (s.Kind == GrassSymbolKind.Struct || s.Kind == GrassSymbolKind.Enum) && s.Name == initTok.Text))
+                        {
+                            inferredType = initTok.Text;
+                        }
                     }
 
                     if (Peek().Text == ";" || Peek().Kind == GrassTokenKind.EndOfFile)
@@ -611,6 +923,13 @@ namespace GrassGreen.VisualStudio.Parser
                     {
                         SkipExpression();
                     }
+                }
+
+                if (declType == "take" && !hasInitializer)
+                {
+                    _errors.Add(new GrassSyntaxError(
+                        "Переменная через 'take' требует начального значения; укажите явный тип 'int', 'string' или другой тип",
+                        varTok.Start, varTok.Length, varTok.Line, varTok.Column));
                 }
 
                 var sym = new GrassSymbol(
@@ -656,10 +975,7 @@ namespace GrassGreen.VisualStudio.Parser
                 return;
             }
 
-            if (Peek().Text == "-")
-            {
-                Advance(); // '-'
-            }
+            if (Peek().Text == "-") Advance();
 
             GrassToken valTok = Peek();
             if (valTok.Kind == GrassTokenKind.Number || valTok.Kind == GrassTokenKind.Identifier || valTok.Kind == GrassTokenKind.String)
@@ -669,14 +985,11 @@ namespace GrassGreen.VisualStudio.Parser
             else
             {
                 _errors.Add(new GrassSyntaxError(
-                    "Ожидался идентификатор раскладки или номер кодовой страницы после 'use utf -' (например: 8, 2, 65001, 1251, ru, en)",
+                    "Ожидался идентификатор раскладки или номер кодовой страницы после 'use utf -'",
                     valTok.Start, valTok.Length, valTok.Line, valTok.Column));
             }
 
-            if (Peek().Text == ";")
-            {
-                Advance();
-            }
+            if (Peek().Text == ";") Advance();
         }
 
         private void SkipExpression()

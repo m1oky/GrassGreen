@@ -288,9 +288,26 @@ std::unique_ptr<StructDeclAST> GrassParser::parseStruct() {
                     fn->access = m_acc;
                     methods.push_back(std::move(fn));
                 } else {
-                    fields.emplace_back(tname, fname, ptr, peek(-1).loc(filename), m_acc, m_fin, m_stat);
-                    if (match(TOK_ASSIGN)) {
-                        parseExpression();
+                    std::string cur_fname = fname;
+                    SourceLocation cur_floc = peek(-1).loc(filename);
+                    int cur_ptr = ptr;
+                    while (true) {
+                        bool has_field_init = false;
+                        if (match(TOK_ASSIGN)) {
+                            has_field_init = true;
+                            parseExpression();
+                        }
+                        fields.emplace_back(tname, cur_fname, cur_ptr, cur_floc, m_acc, m_fin, m_stat, has_field_init);
+                        if (!match(TOK_COMMA)) break;
+                        int item_ptr = 0;
+                        while (match(TOK_STAR)) item_ptr++;
+                        cur_ptr = (item_ptr > 0) ? item_ptr : ptr;
+                        if (peek().kind != TOK_IDENT) {
+                            reportError(peek().loc(filename), "Expected field name after ',' in struct", "Provide valid identifier");
+                            break;
+                        }
+                        cur_floc = peek().loc(filename);
+                        cur_fname = advance().text;
                     }
                     match(TOK_SEMI);
                 }
@@ -312,7 +329,7 @@ std::unique_ptr<StructDeclAST> GrassParser::parseStruct() {
     return std::make_unique<StructDeclAST>(loc, sname, std::move(fields), std::move(methods));
 }
 
-std::unique_ptr<ClassDeclAST> GrassParser::parseClass() {
+std::unique_ptr<ClassDeclAST> GrassParser::parseClass(bool is_final_prefix) {
     auto loc = advance().loc(filename);
     if (peek().kind != TOK_IDENT) {
         reportError(peek().loc(filename), "Expected class name after 'class'", "Provide class name");
@@ -321,7 +338,11 @@ std::unique_ptr<ClassDeclAST> GrassParser::parseClass() {
     }
     std::string cname = advance().text;
     custom_types.insert(cname);
-    if (checkIdent("final")) advance();
+    bool is_fin = is_final_prefix;
+    if (checkIdent("final")) {
+        is_fin = true;
+        advance();
+    }
     std::string base_class;
     if (match(TOK_COLON)) {
         if (checkIdent("public") || checkIdent("private") || checkIdent("protected")) {
@@ -447,9 +468,26 @@ std::unique_ptr<ClassDeclAST> GrassParser::parseClass() {
                     fn->access = m_acc;
                     methods.push_back(std::move(fn));
                 } else {
-                    fields.emplace_back(tname, fname, ptr, peek(-1).loc(filename), m_acc, m_fin, m_stat);
-                    if (match(TOK_ASSIGN)) {
-                        parseExpression();
+                    std::string cur_fname = fname;
+                    SourceLocation cur_floc = peek(-1).loc(filename);
+                    int cur_ptr = ptr;
+                    while (true) {
+                        bool has_field_init = false;
+                        if (match(TOK_ASSIGN)) {
+                            has_field_init = true;
+                            parseExpression();
+                        }
+                        fields.emplace_back(tname, cur_fname, cur_ptr, cur_floc, m_acc, m_fin, m_stat, has_field_init);
+                        if (!match(TOK_COMMA)) break;
+                        int item_ptr = 0;
+                        while (match(TOK_STAR)) item_ptr++;
+                        cur_ptr = (item_ptr > 0) ? item_ptr : ptr;
+                        if (peek().kind != TOK_IDENT) {
+                            reportError(peek().loc(filename), "Expected field name after ',' in struct", "Provide valid identifier");
+                            break;
+                        }
+                        cur_floc = peek().loc(filename);
+                        cur_fname = advance().text;
                     }
                     match(TOK_SEMI);
                 }
@@ -468,7 +506,7 @@ std::unique_ptr<ClassDeclAST> GrassParser::parseClass() {
     }
     match(TOK_SEMI);
 
-    return std::make_unique<ClassDeclAST>(loc, cname, base_class, std::move(fields), std::move(methods));
+    return std::make_unique<ClassDeclAST>(loc, cname, base_class, std::move(fields), std::move(methods), is_fin);
 }
 
 std::unique_ptr<ModuleDeclAST> GrassParser::parseModule() {
@@ -489,15 +527,17 @@ std::unique_ptr<ModuleDeclAST> GrassParser::parseModule() {
 
     while (!check(TOK_RBRACE) && !isAtEnd()) {
         if (match(TOK_SEMI)) continue;
+        bool saw_final = false;
         while (peek().kind == TOK_IDENT && isDeclModifierToken(peek().text) &&
                !checkIdent("struct") && !checkIdent("class") && !checkIdent("enum")) {
+            if (peek().text == "final") saw_final = true;
             advance();
         }
         if (checkIdent("struct")) {
             auto st = parseStruct();
             if (st) mod->structs.push_back(std::move(st));
         } else if (checkIdent("class")) {
-            auto cls = parseClass();
+            auto cls = parseClass(saw_final);
             if (cls) mod->classes.push_back(std::move(cls));
         } else if (checkIdent("enum")) {
             auto en = parseEnum();
@@ -552,7 +592,9 @@ std::unique_ptr<NamespaceDeclAST> GrassParser::parseNamespace() {
 
     while (!check(TOK_RBRACE) && !isAtEnd()) {
         if (match(TOK_SEMI)) continue;
+        bool saw_final = false;
         while (peek().kind == TOK_IDENT && isDeclModifierToken(peek().text)) {
+            if (peek().text == "final") saw_final = true;
             advance();
         }
         if (peek().kind == TOK_NAMESPACE || checkIdent("namespace")) {
@@ -565,7 +607,7 @@ std::unique_ptr<NamespaceDeclAST> GrassParser::parseNamespace() {
             auto st = parseStruct();
             if (st) decls.push_back(std::move(st));
         } else if (checkIdent("class")) {
-            auto cls = parseClass();
+            auto cls = parseClass(saw_final);
             if (cls) decls.push_back(std::move(cls));
         } else if (checkIdent("enum")) {
             auto en = parseEnum();
@@ -590,7 +632,7 @@ std::unique_ptr<NamespaceDeclAST> GrassParser::parseNamespace() {
                     auto fn = parseFunction(type_name, ptr_depth, fname);
                     if (fn) decls.push_back(std::move(fn));
                 } else if (peek().kind == TOK_IDENT) {
-                    auto stmt = parseVarDecl(type_name, ptr_depth, false);
+                    auto stmt = parseVarDecl(type_name, ptr_depth, false, saw_final);
                     if (stmt) stmts.push_back(std::move(stmt));
                 } else {
                     reportError(peek().loc(filename), "Expected identifier after type '" + type_name + "'", "Provide variable or function name");
@@ -683,7 +725,9 @@ std::unique_ptr<ProgramAST> GrassParser::parseProgram() {
         }
 
         try {
+            bool saw_final = false;
             while (peek().kind == TOK_IDENT && isDeclModifierToken(peek().text)) {
+                if (peek().text == "final") saw_final = true;
                 advance();
             }
             if (peek().kind == TOK_NAMESPACE || checkIdent("namespace")) {
@@ -696,7 +740,7 @@ std::unique_ptr<ProgramAST> GrassParser::parseProgram() {
                 auto st = parseStruct();
                 if (st) program->declarations.push_back(std::move(st));
             } else if (checkIdent("class")) {
-                auto cls = parseClass();
+                auto cls = parseClass(saw_final);
                 if (cls) program->declarations.push_back(std::move(cls));
             } else if (checkIdent("enum")) {
                 auto en = parseEnum();
@@ -721,7 +765,7 @@ std::unique_ptr<ProgramAST> GrassParser::parseProgram() {
                         auto fn = parseFunction(type_name, ptr_depth, fname);
                         if (fn) program->declarations.push_back(std::move(fn));
                     } else if (peek().kind == TOK_IDENT) {
-                        auto stmt = parseVarDecl(type_name, ptr_depth, false);
+                        auto stmt = parseVarDecl(type_name, ptr_depth, false, saw_final);
                         if (stmt) program->statements.push_back(std::move(stmt));
                     } else {
                         reportError(peek().loc(filename), "Expected identifier after type '" + type_name + "'", "Provide variable or function name");

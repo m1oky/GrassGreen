@@ -149,6 +149,10 @@ namespace GrassImport {
             if (fs::path(target).extension().empty()) {
                 candidates.push_back((dir / "modules" / (target + ".grass")).string());
             }
+            candidates.push_back((dir / "src" / target).string());
+            if (fs::path(target).extension().empty()) {
+                candidates.push_back((dir / "src" / (target + ".grass")).string());
+            }
         };
 
         // 1. Папка текущего компилируемого .grass-файла и родительских импортирующих файлов
@@ -251,7 +255,11 @@ namespace GrassImport {
         int depth = 0
     ) {
         if (depth > 64) {
-            std::cerr << "[GrassImport Error]: Превышена максимальная глубина цепочки импортов (64)!\n";
+            std::string msg = "Превышена максимальная глубина цепочки импортов (64)!";
+            stats.errors.push_back({ current_filepath, 1, 1, msg });
+            if (!stats.quiet) {
+                std::cerr << "[GrassImport Error]: " << msg << "\n";
+            }
             stats.has_error = true;
             return tokens;
         }
@@ -263,14 +271,17 @@ namespace GrassImport {
             pushed_dir = true;
         }
 
-        auto loadAndSplice = [&](const std::string& target_name, int import_line,
+        auto loadAndSplice = [&](const std::string& target_name, int import_line, int import_col,
                                  const std::string& source_file,
                                  std::vector<GrassToken>& out_stream) -> bool {
             std::string resolved = findModuleFile(current_filepath, parent_dirs, target_name);
             if (resolved.empty()) {
-                std::cerr << "[GrassImport Error]: Файл модуля '" << target_name
-                          << "' не найден (импорт из " << source_file
-                          << " на строке " << import_line << ")!\n";
+                std::string msg = "Файл модуля '" + target_name + "' не найден";
+                stats.errors.push_back({ source_file, import_line, import_col, msg });
+                if (!stats.quiet) {
+                    std::cerr << "[GrassImport Error]: " << msg << " (импорт из " << source_file
+                              << " на строке " << import_line << ")!\n";
+                }
                 stats.has_error = true;
                 return false;
             }
@@ -327,7 +338,7 @@ namespace GrassImport {
                 // не входит во встроенные директивы движка -> ищем и подключаем <ModuleName>.grass
                 if (!isBuiltinEngineDirective(lib)) {
                     i++;
-                    loadAndSplice(mod_name, ltok.line, err_file, result);
+                    loadAndSplice(mod_name, ltok.line, ltok.col, err_file, result);
                     continue;
                 }
 
@@ -346,13 +357,13 @@ namespace GrassImport {
                         };
                         for (const char* cm : kCoreMods) {
                             if (!findModuleFile(current_filepath, parent_dirs, cm).empty()) {
-                                loadAndSplice(cm, ltok.line, err_file, result);
+                                loadAndSplice(cm, ltok.line, ltok.col, err_file, result);
                             }
                         }
                     } else {
                         std::string mapped = getStdlibModuleForDirective(lib);
                         if (!mapped.empty() && !findModuleFile(current_filepath, parent_dirs, mapped).empty()) {
-                            loadAndSplice(mapped, ltok.line, err_file, result);
+                            loadAndSplice(mapped, ltok.line, ltok.col, err_file, result);
                         }
                     }
                 }
@@ -365,6 +376,7 @@ namespace GrassImport {
                 (tokens[i].text == "import" || tokens[i].text == "include")) {
                 std::string target_name;
                 int import_line = tokens[i].line;
+                int import_col = tokens[i].col;
                 std::string err_file = tokens[i].file.empty() ? current_filepath : tokens[i].file;
                 bool matched_import = false;
 
@@ -394,7 +406,7 @@ namespace GrassImport {
                     if (i < tokens.size() && tokens[i].kind == TOK_SEMI) {
                         i++;
                     }
-                    loadAndSplice(target_name, import_line, err_file, result);
+                    loadAndSplice(target_name, import_line, import_col, err_file, result);
                     continue;
                 }
             }
@@ -421,6 +433,10 @@ namespace GrassImport {
         ImportStats* out_stats
     ) {
         ImportStats stats;
+        if (out_stats) {
+            stats.quiet = out_stats->quiet;
+            stats.replaced_source_filepath = out_stats->replaced_source_filepath;
+        }
         std::unordered_set<std::string> visited;
         std::unordered_set<std::string> emitted_libs;
         std::vector<std::string> parent_dirs;
@@ -428,6 +444,10 @@ namespace GrassImport {
         std::string root_canon = getCanonicalKey(root_filepath);
         if (!root_canon.empty()) {
             visited.insert(root_canon);
+        }
+        if (!stats.replaced_source_filepath.empty()) {
+            std::string rep_canon = getCanonicalKey(stats.replaced_source_filepath);
+            if (!rep_canon.empty()) visited.insert(rep_canon);
         }
 
         std::vector<GrassToken> tokens_copy = root_tokens;
@@ -450,6 +470,134 @@ namespace GrassImport {
         }
         int last_line = resolved.empty() ? 1 : resolved.back().line;
         std::string last_file = resolved.empty() ? root_filepath : resolved.back().file;
+        resolved.push_back(GrassToken(TOK_EOF, "", 0.0, last_line, 1, last_file));
+
+        stats.total_tokens_after_import = resolved.size();
+        if (out_stats) *out_stats = stats;
+        return resolved;
+    }
+
+    std::vector<GrassToken> resolveProjectImports(
+        const std::vector<GrassToken>& entry_tokens,
+        const std::string& entry_filepath,
+        const std::vector<std::string>& extra_module_files,
+        ImportStats* out_stats
+    ) {
+        ImportStats stats;
+        if (out_stats) {
+            stats.quiet = out_stats->quiet;
+            stats.replaced_source_filepath = out_stats->replaced_source_filepath;
+        }
+        std::unordered_set<std::string> visited;
+        std::unordered_set<std::string> emitted_libs;
+        std::vector<std::string> parent_dirs;
+
+        std::string root_canon = getCanonicalKey(entry_filepath);
+        if (!root_canon.empty()) {
+            visited.insert(root_canon);
+        }
+        if (!stats.replaced_source_filepath.empty()) {
+            std::string rep_canon = getCanonicalKey(stats.replaced_source_filepath);
+            if (!rep_canon.empty()) visited.insert(rep_canon);
+        }
+
+        std::vector<GrassToken> tokens_copy = entry_tokens;
+        if (!entry_filepath.empty()) {
+            for (auto& t : tokens_copy) {
+                if (t.file.empty()) t.file = entry_filepath;
+            }
+        }
+
+        if (isStdlibCanonPath(root_canon)) {
+            emitted_libs.insert("!GrassGreen!");
+        }
+
+        // Find end of leading import/lib directives in entry file
+        size_t header_end = 0;
+        while (header_end < tokens_copy.size()) {
+            const auto& tk = tokens_copy[header_end];
+            if (tk.kind == TOK_LIB || tk.kind == TOK_SEMI) {
+                header_end++;
+                continue;
+            }
+            if (tk.kind == TOK_IDENT && tk.text == "@strict") {
+                header_end++;
+                continue;
+            }
+            if (tk.kind == TOK_IDENT && (tk.text == "import" || tk.text == "include")) {
+                size_t j = header_end + 1;
+                if (j < tokens_copy.size() && (tokens_copy[j].kind == TOK_STRING || tokens_copy[j].kind == TOK_IDENT)) {
+                    j++;
+                } else if (j < tokens_copy.size() && tokens_copy[j].kind == TOK_LT) {
+                    j++;
+                    while (j < tokens_copy.size() && tokens_copy[j].kind != TOK_GT &&
+                           tokens_copy[j].kind != TOK_SEMI && tokens_copy[j].kind != TOK_EOF) {
+                        j++;
+                    }
+                    if (j < tokens_copy.size() && tokens_copy[j].kind == TOK_GT) j++;
+                }
+                if (j + 1 < tokens_copy.size() &&
+                    (tokens_copy[j].kind == TOK_AS || (tokens_copy[j].kind == TOK_IDENT && tokens_copy[j].text == "as")) &&
+                    tokens_copy[j + 1].kind == TOK_IDENT) {
+                    j += 2;
+                }
+                if (j < tokens_copy.size() && tokens_copy[j].kind == TOK_SEMI) j++;
+                header_end = j;
+                continue;
+            }
+            break;
+        }
+
+        std::vector<GrassToken> resolved;
+        if (header_end > 0) {
+            std::vector<GrassToken> hdr(tokens_copy.begin(), tokens_copy.begin() + header_end);
+            std::vector<GrassToken> hdr_res = resolveInternal(
+                hdr, entry_filepath, parent_dirs, visited, emitted_libs, stats, false, 0);
+            resolved.insert(resolved.end(), hdr_res.begin(), hdr_res.end());
+        }
+
+        for (const auto& mod_path : extra_module_files) {
+            std::string mod_canon = getCanonicalKey(mod_path);
+            if (mod_canon.empty() || visited.count(mod_canon)) continue;
+            if (!fileExists(mod_path)) continue;
+            visited.insert(mod_canon);
+            stats.total_modules_imported++;
+
+            std::string mod_src = readFileContent(mod_path);
+            if (mod_src.empty()) continue;
+
+            Lexer mod_lexer(mod_src, mod_path);
+            std::vector<GrassToken> mod_tokens = mod_lexer.tokenize();
+            mod_tokens = resolveInternal(mod_tokens, mod_path, parent_dirs, visited, emitted_libs, stats, false, 1);
+            mod_tokens.erase(
+                std::remove_if(mod_tokens.begin(), mod_tokens.end(), [](const GrassToken& t) {
+                    return t.kind == TOK_EOF;
+                }),
+                mod_tokens.end()
+            );
+            for (size_t k = 0; k < mod_tokens.size(); ++k) {
+                if (mod_tokens[k].kind == TOK_IDENT && mod_tokens[k].text == "main" &&
+                    k > 0 && mod_tokens[k - 1].kind == TOK_IDENT &&
+                    (mod_tokens[k - 1].text == "int" || mod_tokens[k - 1].text == "void" || mod_tokens[k - 1].text == "take") &&
+                    k + 1 < mod_tokens.size() && mod_tokens[k + 1].kind == TOK_LPAREN) {
+                    mod_tokens[k].text = "__mod_main_" + std::to_string(stats.total_modules_imported);
+                }
+            }
+            resolved.insert(resolved.end(), mod_tokens.begin(), mod_tokens.end());
+        }
+
+        if (header_end < tokens_copy.size()) {
+            std::vector<GrassToken> tail(tokens_copy.begin() + header_end, tokens_copy.end());
+            std::vector<GrassToken> tail_res = resolveInternal(
+                tail, entry_filepath, parent_dirs, visited, emitted_libs, stats, true, 0);
+            resolved.insert(resolved.end(), tail_res.begin(), tail_res.end());
+        }
+
+        while (!resolved.empty() && resolved.back().kind == TOK_EOF) {
+            resolved.pop_back();
+        }
+        int last_line = resolved.empty() ? 1 : resolved.back().line;
+        std::string last_file = resolved.empty() ? entry_filepath : resolved.back().file;
         resolved.push_back(GrassToken(TOK_EOF, "", 0.0, last_line, 1, last_file));
 
         stats.total_tokens_after_import = resolved.size();

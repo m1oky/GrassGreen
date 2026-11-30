@@ -122,6 +122,23 @@ void grass_print_ptr(uint64_t p) {
     printf("0x%llx", (unsigned long long)p);
 }
 
+const char* grass_str_concat(const char* a, const char* b) {
+    size_t la = a ? strlen(a) : 0;
+    size_t lb = b ? strlen(b) : 0;
+    char* out = (char*)malloc(la + lb + 1);
+    if (!out) return "";
+    if (la > 0) memcpy(out, a, la);
+    if (lb > 0) memcpy(out + la, b, lb);
+    out[la + lb] = '\0';
+    return out;
+}
+
+int64_t grass_str_eq(const char* a, const char* b) {
+    if (a == b) return 1;
+    if (!a || !b) return 0;
+    return strcmp(a, b) == 0 ? 1 : 0;
+}
+
 /* FastMath implementations */
 double discor(double x) {
     return (x >= 0.0) ? sqrt(x) : 0.0;

@@ -24,6 +24,9 @@ void PrintHelp(bool lang_ru) {
         cout << "GrassGreen (G&G) v" << GRASS_VERSION << " Компилятор и Рантайм (grg / grassc)\n\n"
              << "Использование:\n"
              << "  grg [опции] <файл.grass>\n"
+             << "  grg init         Создать шаблонный grass.toml в текущей папке\n"
+             << "  grg build [-r]   Собрать проект по grass.toml (и запустить с -r)\n"
+             << "  grg --all [-r]   Собрать все *.grass файлы в текущей папке в .exe\n"
              << "  grassc [опции] <файл.grass>\n\n"
              << "Опции сборки и вывода:\n"
              << "  -o <файл>        Указать путь и имя выходного файла\n"
@@ -63,6 +66,9 @@ void PrintHelp(bool lang_ru) {
         cout << "GrassGreen (G&G) v" << GRASS_VERSION << " Compiler & Runner (grg / grassc)\n\n"
              << "Usage:\n"
              << "  grg [options] <source.grass>\n"
+             << "  grg init         Create template grass.toml in current directory\n"
+             << "  grg build [-r]   Build project from grass.toml (and run with -r)\n"
+             << "  grg --all [-r]   Scan *.grass in current directory and build .exe\n"
              << "  grassc [options] <source.grass>\n\n"
              << "Build & Output Options:\n"
              << "  -o <filename>    Specify output file name\n"
@@ -149,6 +155,12 @@ void DisassembleBytecode(const vector<uint8_t>& code, bool lang_ru) {
             case OP_LOAD_VAR:     cout << "OP_LOAD_VAR     \"" << readString() << "\"\n"; break;
             case OP_STORE_VAR:    cout << "OP_STORE_VAR    \"" << readString() << "\"\n"; break;
             case OP_DEF_VAR:      cout << "OP_DEF_VAR      \"" << readString() << "\"\n"; break;
+            case OP_CONST_CHAR: {
+                uint8_t ch = (ip < code.size()) ? code[ip++] : 0;
+                cout << "OP_CONST_CHAR   " << (int)ch << "\n";
+                break;
+            }
+            case OP_TO_CHAR:      cout << "OP_TO_CHAR\n"; break;
             case OP_POP:          cout << "OP_POP\n"; break;
             case OP_ADD:          cout << "OP_ADD\n"; break;
             case OP_SUB:          cout << "OP_SUB\n"; break;

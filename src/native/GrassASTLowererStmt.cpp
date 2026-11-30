@@ -11,7 +11,9 @@ namespace grass::codegen {
     bool ASTLowerer::parse_statement(std::string& error) {
         last_struct_name_.clear();
         if (match(TOK_SEMI)) return true;
-        if (match_ident("volatile")) return parse_statement(error);
+        if (match_ident("volatile") || match_ident("final") || match_ident("static")) {
+            return parse_statement(error);
+        }
 
         if (match_ident("clear")) {
             if (match(TOK_LPAREN)) match(TOK_RPAREN);
@@ -203,6 +205,9 @@ namespace grass::codegen {
                         } else if (vtype->is_bool()) {
                             ir::ValueId arg_val = builder_.create_zext(val, ctx_.get_i64_type());
                             builder_.create_call("grass_print_bool", ctx_.get_void_type(), { arg_val });
+                        } else if (vtype->is_i8()) {
+                            ir::ValueId arg_val = coerce_type(val, ctx_.get_i64_type());
+                            builder_.create_call("grass_print_char", ctx_.get_void_type(), { arg_val });
                         } else {
                             // Integer (int, int64, int32, etc.)
                             ir::ValueId arg_val = coerce_type(val, ctx_.get_i64_type());
@@ -278,13 +283,26 @@ namespace grass::codegen {
             ir::IRType* elem_t = nullptr;
             std::string elem_struct, vec_sname;
             ir::IRType* vst = parse_vec_ir_type(elem_t, elem_struct, vec_sname);
-            bool is_explicit_ptr = false;
-            ir::IRType* vtype = vst;
+            bool base_explicit_ptr = false;
+            ir::IRType* base_vtype = vst;
             while (match(TOK_STAR)) {
-                vtype = ctx_.get_ptr_type(vtype);
-                is_explicit_ptr = true;
+                base_vtype = ctx_.get_ptr_type(base_vtype);
+                base_explicit_ptr = true;
             }
-            while (peek().kind == TOK_IDENT) {
+            bool first_vec = true;
+            while (peek().kind == TOK_IDENT || peek().kind == TOK_STAR) {
+                ir::IRType* vtype = base_vtype;
+                bool is_explicit_ptr = base_explicit_ptr;
+                if (!first_vec && peek().kind == TOK_STAR) {
+                    vtype = vst;
+                    is_explicit_ptr = false;
+                    while (match(TOK_STAR)) {
+                        vtype = ctx_.get_ptr_type(vtype);
+                        is_explicit_ptr = true;
+                    }
+                }
+                first_vec = false;
+                if (peek().kind != TOK_IDENT) break;
                 std::string var_name = advance().text;
                 ir::ValueId alloca_id = builder_.create_alloca(vtype, 1, 0, var_name);
                 if (is_explicit_ptr) {
@@ -322,28 +340,35 @@ namespace grass::codegen {
         }
         if (is_vdecl) {
             std::string type_name = advance().text;
-            ir::IRType* vtype = nullptr;
+            ir::IRType* raw_vtype = nullptr;
             std::string struct_name = "";
             bool is_explicit_ptr = false;
             if (is_struct_decl) {
                 struct_name = type_name;
                 const auto* cd = oop_mgr_->get_class(type_name);
-                vtype = cd ? cd->ir_struct_type : ctx_.get_i64_type();
+                raw_vtype = cd ? cd->ir_struct_type : ctx_.get_i64_type();
             } else {
-                vtype = parse_type_name(type_name);
+                raw_vtype = parse_type_name(type_name);
             }
+            ir::IRType* vtype = raw_vtype;
             while (match(TOK_STAR)) {
                 vtype = ctx_.get_ptr_type(vtype);
                 is_explicit_ptr = true;
             }
 
+            bool first_decl = true;
             while (peek().kind == TOK_IDENT || peek().kind == TOK_STAR) {
                 ir::IRType* cur_vtype = vtype;
                 bool cur_explicit_ptr = is_explicit_ptr;
-                while (match(TOK_STAR)) {
-                    cur_vtype = ctx_.get_ptr_type(cur_vtype);
-                    cur_explicit_ptr = true;
+                if (!first_decl && peek().kind == TOK_STAR) {
+                    cur_vtype = raw_vtype;
+                    cur_explicit_ptr = false;
+                    while (match(TOK_STAR)) {
+                        cur_vtype = ctx_.get_ptr_type(cur_vtype);
+                        cur_explicit_ptr = true;
+                    }
                 }
+                first_decl = false;
                 if (peek().kind != TOK_IDENT) break;
                 std::string var_name = advance().text;
 
@@ -371,10 +396,20 @@ namespace grass::codegen {
                         return false;
                     }
                     cur_vtype = actual_t;
+                    bool is_vec_ptr = false;
+                    ir::IRType* vec_et = nullptr;
+                    std::string vec_es;
                     if (cur_vtype->is_struct()) {
                         struct_name = cur_vtype->struct_name;
-                    } else if (cur_vtype->is_pointer() && !last_struct_name_.empty() && oop_mgr_ && oop_mgr_->has_class(last_struct_name_)) {
-                        struct_name = last_struct_name_;
+                    } else if (cur_vtype->is_pointer() && !last_struct_name_.empty()) {
+                        if (vec_struct_meta_.count(last_struct_name_)) {
+                            struct_name = last_struct_name_;
+                            is_vec_ptr = true;
+                            vec_et = vec_struct_meta_[last_struct_name_].elem_type;
+                            vec_es = vec_struct_meta_[last_struct_name_].elem_struct;
+                        } else if (oop_mgr_ && oop_mgr_->has_class(last_struct_name_)) {
+                            struct_name = last_struct_name_;
+                        }
                     }
                     bool is_ptr_or_borrowed = cur_vtype->is_pointer() || last_expr_is_borrowed_ptr_;
                     bool raii = has_raii_dtor(struct_name, is_ptr_or_borrowed);
@@ -382,7 +417,7 @@ namespace grass::codegen {
                     ir::IRType* arr_et = is_arr ? expr_array_elem_types_[init_val] : nullptr;
                     std::string arr_es = expr_array_elem_structs_.count(init_val) ? expr_array_elem_structs_[init_val] : "";
                     ir::ValueId alloca_id = builder_.create_alloca(cur_vtype, 1, 0, var_name);
-                    declare_var(var_name, alloca_id, cur_vtype, struct_name, raii, false, nullptr, "", is_arr, arr_et, arr_es);
+                    declare_var(var_name, alloca_id, cur_vtype, struct_name, raii, is_vec_ptr, vec_et, vec_es, is_arr, arr_et, arr_es);
                     builder_.create_store(init_val, alloca_id);
                 } else if (is_struct_decl && !cur_explicit_ptr && match(TOK_LPAREN)) {
                     std::vector<ir::ValueId> ctor_args;
@@ -412,6 +447,9 @@ namespace grass::codegen {
                         if (error.empty()) error = "Failed to evaluate initializer for variable '" + var_name + "'";
                         return false;
                     }
+                    bool is_vec_ptr = false;
+                    ir::IRType* vec_et = nullptr;
+                    std::string vec_es;
                     if (type_name == "var" || type_name == "set") {
                         ir::IRType* actual_t = builder_.get_function()->get_value(init_val).type;
                         if (actual_t && !actual_t->is_void()) {
@@ -419,8 +457,15 @@ namespace grass::codegen {
                         }
                         if (cur_vtype && cur_vtype->is_struct()) {
                             struct_name = cur_vtype->struct_name;
-                        } else if (cur_vtype && cur_vtype->is_pointer() && !last_struct_name_.empty() && oop_mgr_ && oop_mgr_->has_class(last_struct_name_)) {
-                            struct_name = last_struct_name_;
+                        } else if (cur_vtype && cur_vtype->is_pointer() && !last_struct_name_.empty()) {
+                            if (vec_struct_meta_.count(last_struct_name_)) {
+                                struct_name = last_struct_name_;
+                                is_vec_ptr = true;
+                                vec_et = vec_struct_meta_[last_struct_name_].elem_type;
+                                vec_es = vec_struct_meta_[last_struct_name_].elem_struct;
+                            } else if (oop_mgr_ && oop_mgr_->has_class(last_struct_name_)) {
+                                struct_name = last_struct_name_;
+                            }
                         }
                     }
                     bool is_ptr_or_borrowed = cur_explicit_ptr || (cur_vtype && cur_vtype->is_pointer()) || last_expr_is_borrowed_ptr_;
@@ -429,7 +474,7 @@ namespace grass::codegen {
                     ir::IRType* arr_et = is_arr ? expr_array_elem_types_[init_val] : nullptr;
                     std::string arr_es = expr_array_elem_structs_.count(init_val) ? expr_array_elem_structs_[init_val] : "";
                     ir::ValueId alloca_id = builder_.create_alloca(cur_vtype, 1, 0, var_name);
-                    declare_var(var_name, alloca_id, cur_vtype, struct_name, raii, false, nullptr, "", is_arr, arr_et, arr_es);
+                    declare_var(var_name, alloca_id, cur_vtype, struct_name, raii, is_vec_ptr, vec_et, vec_es, is_arr, arr_et, arr_es);
                     ir::IRType* init_t = builder_.get_function()->get_value(init_val).type;
                     if (cur_vtype && cur_vtype->is_struct() && init_t && init_t->is_pointer()) {
                         emit_copy_struct(alloca_id, init_val, cur_vtype);
@@ -450,6 +495,12 @@ namespace grass::codegen {
                             }
                             emit_ctor_call(alloca_id, struct_name, {});
                         }
+                    } else if (!cur_explicit_ptr && (type_name == "string" || type_name == "String")) {
+                        ir::ValueId empty_str = builder_.create_call(add_rodata_string(""), ctx_.get_ptr_type(ctx_.get_i8_type()), {});
+                        builder_.create_store(empty_str, alloca_id);
+                    } else if (cur_vtype && cur_vtype->is_floating_point()) {
+                        ir::ValueId default_val = builder_.create_const_f64(0.0);
+                        builder_.create_store(default_val, alloca_id);
                     } else {
                         ir::ValueId default_val = builder_.create_const_int(cur_vtype, 0);
                         builder_.create_store(default_val, alloca_id);

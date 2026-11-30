@@ -12,6 +12,7 @@ namespace GrassGreen.VisualStudio
 {
     [PackageRegistration(UseManagedResourcesOnly = true, AllowsBackgroundLoading = true)]
     [Guid(GrassConstants.PackageGuidString)]
+    [ProvideMenuResource("Menus.ctmenu", 1)]
     [ProvideAutoLoad(VSConstants.UICONTEXT.SolutionExists_string, PackageAutoLoadFlags.BackgroundLoad)]
     [ProvideAutoLoad(VSConstants.UICONTEXT.NoSolution_string, PackageAutoLoadFlags.BackgroundLoad)]
     public sealed class GrassGreenPackage : AsyncPackage
@@ -24,6 +25,10 @@ namespace GrassGreen.VisualStudio
             var commandService = await GetServiceAsync(typeof(IMenuCommandService)) as OleMenuCommandService;
             if (commandService != null)
             {
+                Guid cmdSetGuid = new Guid(GrassConstants.CommandSetGuidString);
+                RegisterInterceptCommand(commandService, cmdSetGuid, GrassConstants.RunProjectCommandId, OnExecuteRun);
+                RegisterInterceptCommand(commandService, cmdSetGuid, GrassConstants.BuildProjectCommandId, OnExecuteBuild);
+
                 RegisterInterceptCommand(commandService, VSConstants.GUID_VSStandardCommandSet97, (int)VSConstants.VSStd97CmdID.Start, OnExecuteRun);
                 RegisterInterceptCommand(commandService, VSConstants.GUID_VSStandardCommandSet97, (int)VSConstants.VSStd97CmdID.StartNoDebug, OnExecuteRun);
                 RegisterInterceptCommand(commandService, VSConstants.GUID_VSStandardCommandSet97, (int)VSConstants.VSStd97CmdID.BuildSel, OnExecuteBuild);
@@ -43,8 +48,7 @@ namespace GrassGreen.VisualStudio
         {
             ThreadHelper.ThrowIfNotOnUIThread();
             var cmd = (OleMenuCommand)sender;
-            string activeFile = GrassExecutionService.GetActiveGrassFilePath();
-            bool isGrass = !string.IsNullOrEmpty(activeFile);
+            bool isGrass = GrassExecutionService.IsGrassProjectContextAvailable();
 
             cmd.Supported = isGrass;
             cmd.Enabled = isGrass;

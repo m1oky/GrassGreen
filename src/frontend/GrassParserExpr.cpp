@@ -93,9 +93,10 @@ bool GrassParser::isTypeStart(size_t offset) const {
     if ((peek(offset).text == "vec" || peek(offset).text == "vector") && peek(offset + 1).kind == TOK_LT) {
         return true;
     }
-    if (isTypeName(peek(offset).text)) return true;
+    if (isTypeName(peek(offset).text) && !custom_types.count(peek(offset).text)) return true;
     if (peek(offset).kind == TOK_IDENT) {
         size_t off = offset + 1;
+        while (peek(off).kind == TOK_COLON_COLON && peek(off + 1).kind == TOK_IDENT) off += 2;
         while (peek(off).kind == TOK_STAR) off++;
         if (peek(off).kind == TOK_IDENT) return true;
     }
@@ -284,7 +285,7 @@ std::unique_ptr<ExprAST> GrassParser::parseUnary() {
             if (peek(off).kind == TOK_RPAREN) {
                 auto next_tok = peek(off + 1);
                 if (next_tok.kind == TOK_IDENT || next_tok.kind == TOK_NUMBER ||
-                    next_tok.kind == TOK_STRING || next_tok.kind == TOK_LPAREN ||
+                    next_tok.kind == TOK_STRING || next_tok.kind == TOK_CHAR || next_tok.kind == TOK_LPAREN ||
                     next_tok.kind == TOK_STAR || next_tok.kind == TOK_AMP ||
                     next_tok.kind == TOK_MINUS || next_tok.kind == TOK_NULLPTR) {
                     auto loc = advance().loc(filename); // consume '('
@@ -410,6 +411,11 @@ std::unique_ptr<ExprAST> GrassParser::parsePrimary() {
     if (peek().kind == TOK_STRING) {
         auto tok = advance();
         return std::make_unique<LiteralExprAST>(tok.loc(filename), tok.text);
+    }
+    if (peek().kind == TOK_CHAR) {
+        auto tok = advance();
+        char ch = tok.text.empty() ? '\0' : tok.text[0];
+        return std::make_unique<LiteralExprAST>(tok.loc(filename), ch);
     }
     if (checkIdent("true")) {
         auto tok = advance();

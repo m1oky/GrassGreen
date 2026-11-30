@@ -8,7 +8,7 @@ rem Fast build check: Python with parallel compilation
 where python >nul 2>&1
 if %ERRORLEVEL% equ 0 (
     python tools/fast_build.py
-    goto :post_build
+    exit /b %ERRORLEVEL%
 )
 
 rem Check if MSVC cl.exe is used
@@ -63,17 +63,42 @@ if %ERRORLEVEL% equ 0 (
     g++ -std=c++17 -O3 -Isrc -Iinclude src/cli/gpm.cpp -o bin/gpm.exe
 
     echo [GrassCompiler] Building libgrassvm embedded library...
-    g++ -std=c++17 -O3 -shared src/vm/grassvm_capi.cpp src/media/Grass2DGraphics.cpp src/media/GrassGfx3D.cpp src/media/GrassPhysics.cpp src/media/GrassMath3D.cpp src/media/GrassAudio.cpp src/media/gui_engine.cpp src/runtime/GrassJson.cpp src/runtime/GrassSys.cpp src/runtime/GrassProc.cpp src/runtime/GrassHardware.cpp src/runtime/GrassTg.cpp src/runtime/GrassNet.cpp src/runtime/GrassTime.cpp src/runtime/GrassFsys.cpp src/runtime/GrassWeb.cpp src/vm/GrassMemory.cpp src/baremetal/GrassHAL.cpp src/baremetal/GrassMMIO.cpp src/baremetal/GrassBaremetal.cpp src/frontend/GrassLangGen.cpp -Isrc -Iinclude -o bin/grassvm.dll "-Wl,--out-implib,bin/grassvm.lib" -lgdiplus -lgdi32 -luser32 -lcomctl32 -lwinmm -lws2_32 -lwininet -lurlmon -lpsapi -liphlpapi -ldxgi -lpdh -ladvapi32
+    g++ -std=c++20 -O3 -shared -static-libgcc -static-libstdc++ -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic src/vm/grassvm_capi.cpp src/media/Grass2DGraphics.cpp src/media/GrassGfx3D.cpp src/media/GrassPhysics.cpp src/media/GrassMath3D.cpp src/media/GrassAudio.cpp src/media/gui_engine.cpp src/runtime/GrassJson.cpp src/runtime/GrassSys.cpp src/runtime/GrassProc.cpp src/runtime/GrassHardware.cpp src/runtime/GrassTg.cpp src/runtime/GrassNet.cpp src/runtime/GrassTime.cpp src/runtime/GrassFsys.cpp src/runtime/GrassWeb.cpp src/vm/GrassMemory.cpp src/baremetal/GrassHAL.cpp src/baremetal/GrassMMIO.cpp src/baremetal/GrassBaremetal.cpp src/frontend/GrassLangGen.cpp -Isrc -Iinclude -o bin/grassvm.dll "-Wl,--out-implib,bin/grassvm.lib" -lgdiplus -lgdi32 -luser32 -lcomctl32 -lwinmm -lws2_32 -lwininet -lurlmon -lpsapi -liphlpapi -ldxgi -lpdh -ladvapi32
+    if %ERRORLEVEL% neq 0 (
+        echo [GrassCompiler] Failed to build bin\grassvm.dll
+        exit /b %ERRORLEVEL%
+    )
+    if exist "bin\grassvm.lib" copy /Y bin\grassvm.lib bin\libgrassvm.dll.a >nul
+
+    for /f "delims=" %%G in ('where g++ 2^>nul') do (
+        set "MINGW_BIN=%%~dpG"
+        goto :copy_mingw_rt
+    )
+    :copy_mingw_rt
+    if defined MINGW_BIN (
+        if exist "%MINGW_BIN%libstdc++-6.dll" copy /Y "%MINGW_BIN%libstdc++-6.dll" bin\ >nul
+        if exist "%MINGW_BIN%libgcc_s_seh-1.dll" copy /Y "%MINGW_BIN%libgcc_s_seh-1.dll" bin\ >nul
+        if exist "%MINGW_BIN%libwinpthread-1.dll" copy /Y "%MINGW_BIN%libwinpthread-1.dll" bin\ >nul
+    )
 
     if exist "C:\GrassGreen" (
         if not exist "C:\GrassGreen\bin" mkdir "C:\GrassGreen\bin"
+        if not exist "C:\GrassGreen\lib" mkdir "C:\GrassGreen\lib"
         if not exist "C:\GrassGreen\stdlib" mkdir "C:\GrassGreen\stdlib"
-        copy /Y bin\*.exe "C:\GrassGreen\bin\" >nul
+        copy /Y bin\grassc.exe "C:\GrassGreen\bin\grassc.exe" >nul
+        copy /Y bin\grg.exe "C:\GrassGreen\bin\grg.exe" >nul
+        if exist "bin\gpm.exe" copy /Y bin\gpm.exe "C:\GrassGreen\bin\gpm.exe" >nul
         if exist "bin\*.cmd" copy /Y bin\*.cmd "C:\GrassGreen\bin\" >nul
-        if exist "bin\grassvm.dll" copy /Y bin\grassvm.dll "C:\GrassGreen\bin\" >nul
-        if exist "bin\grassvm.lib" copy /Y bin\grassvm.lib "C:\GrassGreen\bin\" >nul
+        if exist "bin\grassvm.dll" copy /Y bin\grassvm.dll "C:\GrassGreen\bin\grassvm.dll" >nul
+        if exist "bin\grassvm.lib" copy /Y bin\grassvm.lib "C:\GrassGreen\bin\grassvm.lib" >nul
+        if exist "bin\grassvm.lib" copy /Y bin\grassvm.lib "C:\GrassGreen\lib\grassvm.lib" >nul
+        if exist "bin\libgrassvm.dll.a" copy /Y bin\libgrassvm.dll.a "C:\GrassGreen\bin\libgrassvm.dll.a" >nul
+        if exist "bin\libgrassvm.dll.a" copy /Y bin\libgrassvm.dll.a "C:\GrassGreen\lib\libgrassvm.dll.a" >nul
+        if exist "bin\libstdc++-6.dll" copy /Y bin\libstdc++-6.dll "C:\GrassGreen\bin\" >nul
+        if exist "bin\libgcc_s_seh-1.dll" copy /Y bin\libgcc_s_seh-1.dll "C:\GrassGreen\bin\" >nul
+        if exist "bin\libwinpthread-1.dll" copy /Y bin\libwinpthread-1.dll "C:\GrassGreen\bin\" >nul
         xcopy /Y /E /I stdlib\* "C:\GrassGreen\stdlib\" >nul
-        echo [GrassCompiler] Successfully updated global C:\GrassGreen\bin and synchronized C:\GrassGreen\stdlib
+        echo [GrassCompiler] Successfully updated global C:\GrassGreen\bin and C:\GrassGreen\lib and synchronized C:\GrassGreen\stdlib
     )
 ) else (
     echo [GrassCompiler] Build FAILED with code %ERRORLEVEL%

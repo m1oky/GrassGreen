@@ -334,7 +334,52 @@ namespace grass::codegen {
             }
             case ir::IROp::Trunc:
             case ir::IROp::SExt:
-            case ir::IROp::ZExt:
+            case ir::IROp::ZExt: {
+                ir::IRType* src_t = fn->get_value(inst->operands[0]).type;
+                ir::IRType* dst_t = inst->type;
+                uint32_t src_bits = src_t ? src_t->bit_width() : 64;
+                uint32_t dst_bits = dst_t ? dst_t->bit_width() : 64;
+                backend::Reg src = load_val(inst->operands[0], backend::Reg::RAX);
+                if (src != backend::Reg::RAX) {
+                    encoder.mov_rr(backend::Reg::RAX, src);
+                }
+                if (inst->op == ir::IROp::Trunc) {
+                    if (dst_bits == 1) {
+                        encoder.and_ri(backend::Reg::RAX, 1);
+                    } else if (dst_bits == 8) {
+                        encoder.movzx_rr8(backend::Reg::RAX, backend::Reg::AL);
+                    } else if (dst_bits == 16) {
+                        encoder.movzx_rr16(backend::Reg::RAX, backend::Reg::AX);
+                    } else if (dst_bits == 32) {
+                        encoder.shl_ri(backend::Reg::RAX, 32);
+                        encoder.shr_ri(backend::Reg::RAX, 32);
+                    }
+                } else if (inst->op == ir::IROp::ZExt) {
+                    if (src_bits == 1) {
+                        encoder.and_ri(backend::Reg::RAX, 1);
+                    } else if (src_bits == 8) {
+                        encoder.movzx_rr8(backend::Reg::RAX, backend::Reg::AL);
+                    } else if (src_bits == 16) {
+                        encoder.movzx_rr16(backend::Reg::RAX, backend::Reg::AX);
+                    } else if (src_bits == 32) {
+                        encoder.shl_ri(backend::Reg::RAX, 32);
+                        encoder.shr_ri(backend::Reg::RAX, 32);
+                    }
+                } else { // SExt
+                    if (src_bits == 1) {
+                        encoder.shl_ri(backend::Reg::RAX, 63);
+                        encoder.sar_ri(backend::Reg::RAX, 63);
+                    } else if (src_bits == 8) {
+                        encoder.movsx_rr8(backend::Reg::RAX, backend::Reg::AL);
+                    } else if (src_bits == 16) {
+                        encoder.movsx_rr16(backend::Reg::RAX, backend::Reg::AX);
+                    } else if (src_bits == 32) {
+                        encoder.movsxd_rr32(backend::Reg::RAX, backend::Reg::EAX);
+                    }
+                }
+                store_val(inst->result_id, backend::Reg::RAX);
+                break;
+            }
             case ir::IROp::PtrToInt:
             case ir::IROp::IntToPtr:
             case ir::IROp::Bitcast: {

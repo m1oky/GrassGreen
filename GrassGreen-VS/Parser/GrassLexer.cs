@@ -160,14 +160,14 @@ namespace GrassGreen.VisualStudio.Parser
                     continue;
                 }
 
-                // Directives: !GrassGreen!
+                // Directives: !GrassGreen!, !Token!, !..\models!
                 if (c == '!')
                 {
                     // Check if it's a directive (!ident!) or logical NOT / !=
-                    if (IsIdentStart(Peek(1)))
+                    if (IsIdentStart(Peek(1)) || Peek(1) == '.' || Peek(1) == '/' || Peek(1) == '\\')
                     {
                         Advance(); // !
-                        while (_pos < _length && (IsIdentChar(Peek()) || Peek() == '+' || Peek() == '-'))
+                        while (_pos < _length && (IsIdentChar(Peek()) || Peek() == '+' || Peek() == '-' || Peek() == '/' || Peek() == '\\' || Peek() == '.'))
                         {
                             Advance();
                         }
@@ -391,6 +391,13 @@ namespace GrassGreen.VisualStudio.Parser
                 {
                     Advance(); Advance();
                     tokens.Add(new GrassToken(GrassTokenKind.Operator, "||", start, 2, tokenLine, tokenCol));
+                    continue;
+                }
+
+                if (c == ':' && Peek(1) == ':')
+                {
+                    Advance(); Advance();
+                    tokens.Add(new GrassToken(GrassTokenKind.Operator, "::", start, 2, tokenLine, tokenCol));
                     continue;
                 }
 
