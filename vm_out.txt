@@ -1,1 +1,0 @@
-vd++ GPU blur demo finished cleanly.
