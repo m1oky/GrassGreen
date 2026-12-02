@@ -15,14 +15,18 @@ string BytecodeCompiler::extractParenArgsAsString() {
     string res;
     if (match(TOK_LPAREN)) {
         bool first = true;
+        bool prev_minus = false;
         while (peek().kind != TOK_RPAREN && peek().kind != TOK_EOF && peek().kind != TOK_RBRACE) {
             if (peek().kind == TOK_COMMA) {
                 advance();
                 res += ", ";
                 first = true;
+                prev_minus = false;
             } else {
-                if (!first) res += " ";
-                res += advance().text;
+                GrassToken tk = advance();
+                if (!first && !(prev_minus && tk.kind == TOK_NUMBER)) res += " ";
+                res += tk.text;
+                prev_minus = (tk.kind == TOK_MINUS && first);
                 first = false;
             }
         }
@@ -58,7 +62,7 @@ bool BytecodeCompiler::parseSingleGuiDirective() {
         return true;
     }
 
-    // Контейнеры UI-DSL без обязательного заголовка: tabs { ... }, row { ... }, col { ... }, panel { ... }
+    // Контейнеры UI-DSL без обязательного заголовка: tabs { ... }, row { ... }, col { ... }, panel { ... }, card { ... }
     if (cmd == "tabs" || cmd == "row" || cmd == "col" || cmd == "panel" ||
         cmd == "group" || cmd == "card" || cmd == "grid" || cmd == "vbox" ||
         cmd == "hbox" || cmd == "header-bar") {
@@ -78,15 +82,95 @@ bool BytecodeCompiler::parseSingleGuiDirective() {
         } else if (peek().kind == TOK_STRING) {
             container_arg = advance().text;
         }
+        bool is_visual_container = (cmd == "panel" || cmd == "card" || cmd == "group");
+        if (is_visual_container) {
+            emitUICmd("begin_container(" + cmd + (container_arg.empty() ? "" : ", " + container_arg) + ")");
+        }
         if (match(TOK_LBRACE)) {
             while (peek().kind != TOK_RBRACE && peek().kind != TOK_EOF) {
                 if (!parseSingleGuiDirective()) advance();
             }
             consume(TOK_RBRACE, "Ожидалась закрывающая фигурная скобка '}'!");
             match(TOK_SEMI);
+            if (is_visual_container) emitUICmd("end_container");
             return true;
         }
         match(TOK_SEMI);
+        if (is_visual_container) emitUICmd("end_container");
+        return true;
+    }
+
+    if (cmd == "scene3d") {
+        int s_line = peek().span.line;
+        if (!included_libs.count("vdpp")) {
+            reportError(s_line, "2.5D и 3D графика доступна только в библиотеке !vd++!");
+        }
+        advance();
+        string scene_id = "default";
+        if (match(TOK_LPAREN)) {
+            if (peek().kind == TOK_STRING || peek().kind == TOK_IDENT) scene_id = advance().text;
+            consume(TOK_RPAREN, "Ожидалась закрывающая круглая скобка ')' после scene3d!");
+        } else if (peek().kind == TOK_STRING || peek().kind == TOK_IDENT) {
+            if (peek().kind != TOK_LBRACE) scene_id = advance().text;
+        }
+        emitUICmd("begin_scene3d(" + scene_id + ")");
+        if (match(TOK_LBRACE)) {
+            while (peek().kind != TOK_RBRACE && peek().kind != TOK_EOF) {
+                if (match(TOK_SEMI)) continue;
+                if (peek().kind != TOK_IDENT) { advance(); continue; }
+                string scmd = peek().text;
+                if (scmd == "camera" || scmd == "sun" || scmd == "light" ||
+                    scmd == "cube" || scmd == "sphere" || scmd == "plane" ||
+                    scmd == "cylinder" || scmd == "torus" || scmd == "cone" || scmd == "mesh") {
+                    advance();
+                    string sarg1, sarg2;
+                    if (match(TOK_LPAREN)) {
+                        if (peek().kind == TOK_STRING || peek().kind == TOK_IDENT) sarg1 = advance().text;
+                        if (match(TOK_COMMA) && (peek().kind == TOK_STRING || peek().kind == TOK_IDENT)) sarg2 = advance().text;
+                        consume(TOK_RPAREN, "Ожидалась закрывающая ')' в 3D блоке!");
+                    } else {
+                        if (peek().kind == TOK_STRING || (peek().kind == TOK_IDENT && peek().text != "{")) sarg1 = advance().text;
+                        if (peek().kind == TOK_STRING) sarg2 = advance().text;
+                    }
+                    if (scmd == "camera") emitUICmd("s3d_begin_camera");
+                    else if (scmd == "sun") emitUICmd("s3d_begin_sun");
+                    else if (scmd == "light") emitUICmd("s3d_begin_light(" + sarg1 + ")");
+                    else emitUICmd("s3d_begin_obj(" + scmd + (sarg1.empty() ? "" : ", " + sarg1) + (sarg2.empty() ? "" : ", " + sarg2) + ")");
+
+                    string prefix = (scmd == "camera") ? "s3d_cam_" : (scmd == "sun") ? "s3d_sun_" : (scmd == "light") ? "s3d_light_" : "s3d_obj_";
+                    if (match(TOK_LBRACE)) {
+                        while (peek().kind != TOK_RBRACE && peek().kind != TOK_EOF) {
+                            if (match(TOK_SEMI)) continue;
+                            if (peek().kind != TOK_IDENT) { advance(); continue; }
+                            string p = advance().text;
+                            string parg = extractParenArgsAsString();
+                            emitUICmd(prefix + p + "(" + parg + ")");
+                        }
+                        consume(TOK_RBRACE, "Ожидалась закрывающая '}' в 3D субблоке!");
+                        match(TOK_SEMI);
+                    } else {
+                        match(TOK_SEMI);
+                    }
+                    if (scmd == "camera") emitUICmd("s3d_end_camera");
+                    else if (scmd == "sun") emitUICmd("s3d_end_sun");
+                    else if (scmd == "light") emitUICmd("s3d_end_light");
+                    else emitUICmd("s3d_end_obj");
+                    continue;
+                }
+                if (scmd == "sky" || scmd == "fog" || scmd == "ambient") {
+                    advance();
+                    string parg = extractParenArgsAsString();
+                    emitUICmd("s3d_" + scmd + "(" + parg + ")");
+                    continue;
+                }
+                if (!parseSingleGuiDirective()) advance();
+            }
+            consume(TOK_RBRACE, "Ожидалась закрывающая '}' блока scene3d!");
+            match(TOK_SEMI);
+        } else {
+            match(TOK_SEMI);
+        }
+        emitUICmd("end_scene3d");
         return true;
     }
 
@@ -106,7 +190,7 @@ bool BytecodeCompiler::parseSingleGuiDirective() {
         }
 
         if (!match(TOK_LBRACE)) {
-            reportError(peek().line, "Ожидался блок '{ ... }' для таймера every(" + ms + ")!");
+            reportError(peek().span.line, "Ожидался блок '{ ... }' для таймера every(" + ms + ")!");
             return true;
         }
 
@@ -135,7 +219,7 @@ bool BytecodeCompiler::parseSingleGuiDirective() {
         if (match(TOK_LPAREN)) match(TOK_RPAREN);
 
         if (!match(TOK_LBRACE)) {
-            reportError(peek().line, "Ожидался блок '{ ... }' для обработчика on_click!");
+            reportError(peek().span.line, "Ожидался блок '{ ... }' для обработчика on_click!");
             return true;
         }
 
@@ -164,7 +248,7 @@ bool BytecodeCompiler::parseSingleGuiDirective() {
         if (match(TOK_LPAREN)) match(TOK_RPAREN);
 
         if (!match(TOK_LBRACE)) {
-            reportError(peek().line, "Ожидался блок '{ ... }' для обработчика on_change!");
+            reportError(peek().span.line, "Ожидался блок '{ ... }' для обработчика on_change!");
             return true;
         }
 
@@ -190,7 +274,7 @@ bool BytecodeCompiler::parseSingleGuiDirective() {
     // Элементы интерфейса: button, label, enter, icon, video, svg, clock, progress, slider, checkbox, list
     if (cmd == "button" || cmd == "label" || cmd == "enter" || cmd == "icon" || cmd == "video" || cmd == "svg" || cmd == "clock" ||
         cmd == "progress" || cmd == "slider" || cmd == "checkbox" || cmd == "list" || cmd == "scroll-box") {
-        int el_line = peek().line;
+        int el_line = peek().span.line;
         advance();
         string inline_id = "";
         if (peek().kind == TOK_IDENT && peek(1).kind == TOK_ASSIGN) {
@@ -301,6 +385,7 @@ bool BytecodeCompiler::parseSingleGuiDirective() {
             }
             consume(TOK_RBRACE, "Ожидалась закрывающая фигурная скобка '}'!");
             match(TOK_SEMI);
+            emitUICmd("end_elem");
             return true;
         }
         if (match(TOK_SEMI)) {
@@ -372,7 +457,16 @@ bool BytecodeCompiler::parseSingleGuiDirective() {
         cmd == "fullscreen" || cmd == "fullscrean" ||
         cmd == "layout" || cmd == "align-all" || cmd == "align_all" ||
         cmd == "center-all" || cmd == "center_all" ||
-        cmd == "engine" || cmd == "vd_plus" || cmd == "vdplus" ||
+        cmd == "engine" || cmd == "vd_plus" || cmd == "vdplus" || cmd == "vdpp" || cmd == "vd_pp" ||
+        cmd == "blur" || cmd == "blur-passes" || cmd == "blur_passes" ||
+        cmd == "blur-noise" || cmd == "blur_noise" ||
+        cmd == "blur-vibrancy" || cmd == "blur_vibrancy" ||
+        cmd == "blur-tint" || cmd == "blur_tint" ||
+        cmd == "backdrop-blur" || cmd == "backdrop_blur" ||
+        cmd == "perspective" || cmd == "tilt" || cmd == "depth" ||
+        cmd == "rotate-x" || cmd == "rotate_x" || cmd == "rotate-y" || cmd == "rotate_y" ||
+        cmd == "rotate-z" || cmd == "rotate_z" || cmd == "hover-tilt" || cmd == "hover_tilt" ||
+        cmd == "border-radius" || cmd == "border_radius" ||
         cmd == "particles" || cmd == "animate" ||
         cmd == "gradient" || cmd == "glow" || cmd == "border" || cmd == "placeholder" ||
         cmd == "placeholder-color" || cmd == "placeholder_color" ||
@@ -390,7 +484,14 @@ bool BytecodeCompiler::parseSingleGuiDirective() {
         cmd == "val" || cmd == "value" || cmd == "percent" || cmd == "item" || cmd == "add_item" ||
         cmd == "click-ob" || cmd == "click-switch" || cmd == "click_switch" ||
         cmd == "switch" || cmd == "switch_tab" || cmd == "run" || cmd == "action") {
+        int prop_line = peek().span.line;
         advance();
+        if ((cmd == "perspective" || cmd == "tilt" || cmd == "depth" ||
+             cmd == "rotate-x" || cmd == "rotate_x" || cmd == "rotate-y" || cmd == "rotate_y" ||
+             cmd == "rotate-z" || cmd == "rotate_z" || cmd == "hover-tilt" || cmd == "hover_tilt") &&
+            !included_libs.count("vdpp")) {
+            reportError(prop_line, "2.5D и 3D графика доступна только в библиотеке !vd++!");
+        }
         string arg = extractParenArgsAsString();
 
         if (cmd == "auto-size-display") cmd = "auto_size_display";
@@ -426,6 +527,17 @@ bool BytecodeCompiler::parseSingleGuiDirective() {
         else if (cmd == "font_size") cmd = "font-size";
         else if (cmd == "font_style") cmd = "font-style";
         else if (cmd == "font_weight") cmd = "font-weight";
+        else if (cmd == "blur_passes") cmd = "blur-passes";
+        else if (cmd == "blur_noise") cmd = "blur-noise";
+        else if (cmd == "blur_vibrancy") cmd = "blur-vibrancy";
+        else if (cmd == "blur_tint") cmd = "blur-tint";
+        else if (cmd == "backdrop_blur") cmd = "backdrop-blur";
+        else if (cmd == "rotate_x") cmd = "rotate-x";
+        else if (cmd == "rotate_y") cmd = "rotate-y";
+        else if (cmd == "rotate_z") cmd = "rotate-z";
+        else if (cmd == "hover_tilt") cmd = "hover-tilt";
+        else if (cmd == "border-radius" || cmd == "border_radius") cmd = "radius";
+        else if (cmd == "vdpp" || cmd == "vd_pp") cmd = "engine";
         else if (cmd == "action") cmd = "run";
 
         if (cmd == "align") {
@@ -494,8 +606,8 @@ bool BytecodeCompiler::parseSingleGuiDirective() {
 }
 
 void BytecodeCompiler::parseWindowBlock() {
-    int win_line = peek(-1).line;
-    requireLib("gui", "!interface!", "window { ... }", win_line);
+    int win_line = peek(-1).span.line;
+    requireLib("gui", "!vd++! / !interface!", "window { ... }", win_line);
 
     if (match(TOK_LPAREN)) {
         while (peek().kind != TOK_RPAREN && peek().kind != TOK_EOF) advance();
@@ -513,6 +625,7 @@ void BytecodeCompiler::parseWindowBlock() {
     emitU32(480);
     emitString("#09090b");
     emitString("");
+    emitUICmd(included_libs.count("vdpp") ? "engine(vdpp)" : "engine(vd+)");
 
     while (peek().kind != TOK_RBRACE && peek().kind != TOK_EOF) {
         if (!parseSingleGuiDirective()) {
@@ -534,7 +647,7 @@ bool BytecodeCompiler::parseStatementUIAndMedia() {
 
     // Директива движка отображения: surface("auto" | "windowed" | "freestanding" | "borderless")
     if (matchIdent("surface")) {
-        int sf_line = peek(-1).line;
+        int sf_line = peek(-1).span.line;
         requireLib("gui", "!interface!", "surface()", sf_line);
         string mode = "auto";
         if (match(TOK_LPAREN)) {
@@ -552,7 +665,7 @@ bool BytecodeCompiler::parseStatementUIAndMedia() {
 
     // Директива авто-масштабирования High-DPI: auto_size_display();
     if (matchIdent("auto_size_display")) {
-        int as_line = peek(-1).line;
+        int as_line = peek(-1).span.line;
         requireLib("gui", "!interface!", "auto_size_display()", as_line);
         if (match(TOK_LPAREN)) match(TOK_RPAREN);
         match(TOK_SEMI);
@@ -563,7 +676,7 @@ bool BytecodeCompiler::parseStatementUIAndMedia() {
 
     // Директива скругления углов окна приложения: border_radius_app(16) / border-radius-app(16)
     if (matchIdent("border_radius_app") || matchIdent("border-radius-app")) {
-        int br_line = peek(-1).line;
+        int br_line = peek(-1).span.line;
         requireLib("gui", "!interface!", "border_radius_app()", br_line);
         string rad = "12";
         if (match(TOK_LPAREN)) {
@@ -581,7 +694,7 @@ bool BytecodeCompiler::parseStatementUIAndMedia() {
 
     // ── БИБЛИОТЕКА !audio! ──
     if (matchIdent("tone")) {
-        int aud_line = peek(-1).line;
+        int aud_line = peek(-1).span.line;
         requireLib("audio", "!audio!", "tone()", aud_line);
         match(TOK_LPAREN);
         parseExpression();
@@ -600,7 +713,7 @@ bool BytecodeCompiler::parseStatementUIAndMedia() {
     }
 
     if (matchIdent("beep")) {
-        int aud_line = peek(-1).line;
+        int aud_line = peek(-1).span.line;
         requireLib("audio", "!audio!", "beep()", aud_line);
         match(TOK_LPAREN);
         uint8_t argc = 0;
@@ -620,7 +733,7 @@ bool BytecodeCompiler::parseStatementUIAndMedia() {
     }
 
     if (matchIdent("synth_play") || matchIdent("synth")) {
-        int aud_line = peek(-1).line;
+        int aud_line = peek(-1).span.line;
         requireLib("audio", "!audio!", "synth_play()", aud_line);
         match(TOK_LPAREN);
         parseExpression();
@@ -641,7 +754,7 @@ bool BytecodeCompiler::parseStatementUIAndMedia() {
     }
 
     if (matchIdent("sound_play")) {
-        int aud_line = peek(-1).line;
+        int aud_line = peek(-1).span.line;
         requireLib("audio", "!audio!", "sound_play()", aud_line);
         match(TOK_LPAREN);
         parseExpression();
@@ -658,7 +771,7 @@ bool BytecodeCompiler::parseStatementUIAndMedia() {
     }
 
     if (matchIdent("sound_stop")) {
-        int aud_line = peek(-1).line;
+        int aud_line = peek(-1).span.line;
         requireLib("audio", "!audio!", "sound_stop()", aud_line);
         if (match(TOK_LPAREN)) match(TOK_RPAREN);
         match(TOK_SEMI);
@@ -668,7 +781,7 @@ bool BytecodeCompiler::parseStatementUIAndMedia() {
     }
 
     if (matchIdent("sound_pause")) {
-        int aud_line = peek(-1).line;
+        int aud_line = peek(-1).span.line;
         requireLib("audio", "!audio!", "sound_pause()", aud_line);
         if (match(TOK_LPAREN)) match(TOK_RPAREN);
         match(TOK_SEMI);
@@ -678,7 +791,7 @@ bool BytecodeCompiler::parseStatementUIAndMedia() {
     }
 
     if (matchIdent("sound_resume")) {
-        int aud_line = peek(-1).line;
+        int aud_line = peek(-1).span.line;
         requireLib("audio", "!audio!", "sound_resume()", aud_line);
         if (match(TOK_LPAREN)) match(TOK_RPAREN);
         match(TOK_SEMI);
@@ -688,7 +801,7 @@ bool BytecodeCompiler::parseStatementUIAndMedia() {
     }
 
     if (matchIdent("sound_volume")) {
-        int aud_line = peek(-1).line;
+        int aud_line = peek(-1).span.line;
         requireLib("audio", "!audio!", "sound_volume()", aud_line);
         match(TOK_LPAREN);
         parseExpression();
@@ -701,7 +814,7 @@ bool BytecodeCompiler::parseStatementUIAndMedia() {
 
     // Блок настройки сетевого агента: agent { browser "..."; device "..."; }
     if (matchIdent("agent")) {
-        int ag_line = peek(-1).line;
+        int ag_line = peek(-1).span.line;
         requireLib("net", "!GrassNet!", "agent { ... }", ag_line);
         if (match(TOK_LPAREN)) match(TOK_RPAREN);
 
@@ -735,7 +848,7 @@ bool BytecodeCompiler::parseStatementUIAndMedia() {
 
     // Блок создания сервера: create_serv() { port: 443; IP: 127.0.0.1; password: 1234; certainIP: 127.0.0.1; }
     if (matchIdent("create_serv")) {
-        int srv_line = peek(-1).line;
+        int srv_line = peek(-1).span.line;
         requireLib("net", "!GrassNet!", "create_serv()", srv_line);
         if (match(TOK_LPAREN)) match(TOK_RPAREN);
 
@@ -782,7 +895,7 @@ bool BytecodeCompiler::parseStatementUIAndMedia() {
 
     // Команда асинхронного запуска: async worker(a, b);
     if (peek().kind == TOK_IDENT && peek().text == "async" && peek(1).kind == TOK_IDENT && peek(2).kind == TOK_LPAREN) {
-        int as_line = peek().line;
+        int as_line = peek().span.line;
         requireLib("thread", "!thread!", "async", as_line);
         advance(); // consume "async"
         string fn_target = advance().text; // consume fn name
@@ -811,7 +924,7 @@ bool BytecodeCompiler::parseStatementUIAndMedia() {
 
     // Команда синхронизации async
     if (matchIdent("async")) {
-        int as_line = peek(-1).line;
+        int as_line = peek(-1).span.line;
         requireLib("net", "!GrassNet!", "async", as_line);
         if (match(TOK_LPAREN)) {
             if (peek().kind != TOK_RPAREN) parseExpression();

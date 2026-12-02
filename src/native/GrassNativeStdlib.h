@@ -84,6 +84,7 @@ namespace grass::native {
         void populate_net(ir::IRContext& ctx);
         void populate_json(ir::IRContext& ctx);
         void populate_disp(ir::IRContext& ctx);
+        void populate_display(ir::IRContext& ctx);
         void populate_game2d(ir::IRContext& ctx);
         void populate_physics3d(ir::IRContext& ctx);
         void populate_memory(ir::IRContext& ctx);

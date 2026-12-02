@@ -4,7 +4,7 @@ namespace grass::backend {
 
     void inject_win64_rt_sys(Win64RuntimeCtx& ctx) {
         // 12b. exit: flush 64KB stdout buffer and terminate via ExitProcess
-        if (ctx.needed_symbols.count("exit") > 0 && ctx.defined_symbols.count("exit") == 0) {
+        if (ctx.needed_symbols.count("exit") > 0 && ctx.defined_symbols.count("exit") == 0 && !ctx.is_extern_c_declared("exit")) {
             std::vector<uint8_t> code = {
                 0x53,                               // 0: push rbx
                 0x48, 0x83, 0xEC, 0x20,             // 1: sub rsp, 32
@@ -588,8 +588,8 @@ namespace grass::backend {
             if (ctx.needed_symbols.count("discor") > 0 && ctx.defined_symbols.count("discor") == 0) ctx.append_function("discor", code, rels);
         }
 
-        if ((ctx.needed_symbols.count("abs") > 0 && ctx.defined_symbols.count("abs") == 0) ||
-            (ctx.needed_symbols.count("fabs") > 0 && ctx.defined_symbols.count("fabs") == 0)) {
+        if ((ctx.needed_symbols.count("abs") > 0 && ctx.defined_symbols.count("abs") == 0 && !ctx.is_extern_c_declared("abs")) ||
+            (ctx.needed_symbols.count("fabs") > 0 && ctx.defined_symbols.count("fabs") == 0 && !ctx.is_extern_c_declared("fabs"))) {
             std::vector<uint8_t> code = {
                 0x66, 0x0F, 0x76, 0xC9,             // pcmpeqd xmm1, xmm1
                 0x66, 0x0F, 0x73, 0xD1, 0x01,       // psrlq xmm1, 1
@@ -597,8 +597,8 @@ namespace grass::backend {
                 0xC3                                // ret
             };
             std::vector<RelocEntry> rels;
-            if (ctx.needed_symbols.count("abs") > 0) ctx.append_function("abs", code, rels);
-            if (ctx.needed_symbols.count("fabs") > 0) ctx.append_function("fabs", code, rels);
+            if (ctx.needed_symbols.count("abs") > 0 && !ctx.is_extern_c_declared("abs")) ctx.append_function("abs", code, rels);
+            if (ctx.needed_symbols.count("fabs") > 0 && !ctx.is_extern_c_declared("fabs")) ctx.append_function("fabs", code, rels);
         }
 
         if (ctx.needed_symbols.count("floor") > 0 && ctx.defined_symbols.count("floor") == 0) {
@@ -694,6 +694,27 @@ namespace grass::backend {
             vemit({0x48, 0x8B, 0x01});                                     // mov rax, [rcx]
             vemit({0x48, 0x85, 0xC0});                                     // test rax, rax
             vemit({0x74, 0x00}); size_t jz_p2 = veh_code.size() - 1;
+            vemit({0x8B, 0x00});                                           // mov eax, [rax] (ExceptionCode)
+            vemit({0x3D, 0x05, 0x00, 0x00, 0xC0});                         // cmp eax, 0xC0000005 (ACCESS_VIOLATION)
+            vemit({0x74, 0x00}); size_t je_c1 = veh_code.size() - 1;
+            vemit({0x3D, 0x94, 0x00, 0x00, 0xC0});                         // cmp eax, 0xC0000094 (INT_DIVIDE_BY_ZERO)
+            vemit({0x74, 0x00}); size_t je_c2 = veh_code.size() - 1;
+            vemit({0x3D, 0xFD, 0x00, 0x00, 0xC0});                         // cmp eax, 0xC00000FD (STACK_OVERFLOW)
+            vemit({0x74, 0x00}); size_t je_c3 = veh_code.size() - 1;
+            vemit({0x3D, 0x1D, 0x00, 0x00, 0xC0});                         // cmp eax, 0xC000001D (ILLEGAL_INSTRUCTION)
+            vemit({0x74, 0x00}); size_t je_c4 = veh_code.size() - 1;
+            vemit({0x3D, 0x8C, 0x00, 0x00, 0xC0});                         // cmp eax, 0xC000008C (ARRAY_BOUNDS_EXCEEDED)
+            vemit({0x74, 0x00}); size_t je_c5 = veh_code.size() - 1;
+            size_t pass_lbl = veh_code.size();
+            veh_code[jz_p1] = static_cast<uint8_t>(pass_lbl - (jz_p1 + 1));
+            veh_code[jz_p2] = static_cast<uint8_t>(pass_lbl - (jz_p2 + 1));
+            vemit({0x31, 0xC0, 0xC3});                                     // xor eax, eax; ret (EXCEPTION_CONTINUE_SEARCH)
+            size_t crash_lbl = veh_code.size();
+            veh_code[je_c1] = static_cast<uint8_t>(crash_lbl - (je_c1 + 1));
+            veh_code[je_c2] = static_cast<uint8_t>(crash_lbl - (je_c2 + 1));
+            veh_code[je_c3] = static_cast<uint8_t>(crash_lbl - (je_c3 + 1));
+            veh_code[je_c4] = static_cast<uint8_t>(crash_lbl - (je_c4 + 1));
+            veh_code[je_c5] = static_cast<uint8_t>(crash_lbl - (je_c5 + 1));
             vemit({0x48, 0x83, 0xEC, 0x38});                               // sub rsp, 56
             vemit({0xB9, 0xF4, 0xFF, 0xFF, 0xFF});                         // mov ecx, -12 (STD_ERROR_HANDLE)
             size_t rel_std = veh_code.size() + 1;
@@ -716,9 +737,6 @@ namespace grass::backend {
             vemit({0xB9, 0x01, 0x00, 0x00, 0x00});                         // mov ecx, 1
             size_t rel_exit = veh_code.size() + 1;
             vemit({0xE8, 0x00, 0x00, 0x00, 0x00});                         // call ExitProcess
-            size_t pass_lbl = veh_code.size();
-            veh_code[jz_p1] = static_cast<uint8_t>(pass_lbl - (jz_p1 + 1));
-            veh_code[jz_p2] = static_cast<uint8_t>(pass_lbl - (jz_p2 + 1));
             vemit({0x31, 0xC0, 0xC3});                                     // xor eax, eax; ret
             std::vector<RelocEntry> veh_rels = {
                 { SectionKind::Text, static_cast<uint32_t>(rel_std), "GetStdHandle", RelocType::Rel32, -4 },

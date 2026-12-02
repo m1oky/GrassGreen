@@ -171,10 +171,20 @@ namespace grass::backend {
 
         // Bare-metal I/O and CPU control intrinsics
         void in_al_dx();
+        void in_ax_dx();
+        void in_eax_dx();
         void out_dx_al();
+        void out_dx_ax();
+        void out_dx_eax();
         void cli();
         void sti();
         void hlt();
+        void mov_r_cr(Reg dst, uint8_t cr);
+        void mov_cr_r(uint8_t cr, Reg src);
+        void lgdt_rax();
+        void lidt_rax();
+        void ltr_ax();
+        void invlpg_rax();
 
         // Integer arithmetic and logic
         void add_rr(Reg dst, Reg src);

@@ -42,10 +42,11 @@ namespace grass::backend {
     constexpr uint16_t COFF_REL_I386_DIR32 = 0x0006;
     constexpr uint16_t COFF_REL_I386_REL32 = 0x0014;
 
-    constexpr uint8_t  COFF_SYM_CLASS_EXTERNAL = 2;
-    constexpr uint8_t  COFF_SYM_CLASS_STATIC   = 3;
-    constexpr uint16_t COFF_SYM_TYPE_NULL      = 0x0000;
-    constexpr uint16_t COFF_SYM_TYPE_FUNC      = 0x0020;
+    constexpr uint8_t  COFF_SYM_CLASS_EXTERNAL      = 2;
+    constexpr uint8_t  COFF_SYM_CLASS_STATIC        = 3;
+    constexpr uint8_t  COFF_SYM_CLASS_WEAK_EXTERNAL = 105;
+    constexpr uint16_t COFF_SYM_TYPE_NULL           = 0x0000;
+    constexpr uint16_t COFF_SYM_TYPE_FUNC           = 0x0020;
 
 #pragma pack(push, 1)
 

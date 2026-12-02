@@ -11,6 +11,9 @@ namespace grass::codegen {
     bool ASTLowerer::lower_declaration(std::string& error) {
         if (peek().kind == TOK_LIB) {
             std::string lib = advance().text;
+            if (lib == "!vd++!") {
+                uses_vdpp_ = true;
+            }
             if (lib == "!GrassWeb!" || lib == "!GREEN_WWW1!") {
                 while (peek().kind != TOK_EOF) advance();
                 if (!module_.get_function("main")) {
@@ -77,131 +80,183 @@ namespace grass::codegen {
             namespace_stack_.pop_back();
             return true;
         }
-        while (peek().kind == TOK_IDENT &&
-               (peek().text == "public" || peek().text == "private" || peek().text == "protected" ||
-                peek().text == "final" || peek().text == "abstract" || peek().text == "virtual" ||
-                peek().text == "override" || peek().text == "static" || peek().text == "inline" ||
-                peek().text == "export")) {
-            advance();
+        bool mod_extern_c = false;
+        bool mod_export_c = false;
+        bool mod_packed = false;
+        while (peek().kind == TOK_IDENT) {
+            if (peek().text == "extern") {
+                advance();
+                if (peek().kind == TOK_STRING && peek().text == "C") advance();
+                mod_extern_c = true;
+            } else if (peek().text == "export") {
+                advance();
+                if (peek().kind == TOK_STRING && peek().text == "C") advance();
+                mod_export_c = true;
+            } else if (peek().text == "packed" && peek(1).kind == TOK_IDENT && peek(1).text == "struct") {
+                advance();
+                mod_packed = true;
+            } else if (peek().text == "public" || peek().text == "private" || peek().text == "protected" ||
+                       peek().text == "final" || peek().text == "abstract" || peek().text == "virtual" ||
+                       peek().text == "override" || peek().text == "static" || peek().text == "inline") {
+                advance();
+            } else {
+                break;
+            }
+        }
+        if (mod_extern_c && match(TOK_LBRACE)) {
+            while (peek().kind != TOK_RBRACE && peek().kind != TOK_EOF) {
+                if (match(TOK_SEMI)) continue;
+                bool inner_is_fn = false;
+                if (is_type_spec_start()) {
+                    int off = 0;
+                    while (peek(off).kind == TOK_IDENT && (peek(off).text == "volatile" || peek(off).text == "const")) off++;
+                    if ((peek(off).text == "ptr" || peek(off).text == "vec" || peek(off).text == "vector") && peek(off + 1).kind == TOK_LT) {
+                        off++;
+                        int d = 0;
+                        while (peek(off).kind != TOK_EOF) {
+                            if (peek(off).kind == TOK_LT) d++;
+                            else if (peek(off).kind == TOK_GT) { d--; if (d <= 0) { off++; break; } }
+                            else if (peek(off).kind == TOK_SHR) { d -= 2; if (d <= 0) { off++; break; } }
+                            off++;
+                        }
+                    } else {
+                        off++;
+                    }
+                    while (peek(off).kind == TOK_STAR) off++;
+                    if (peek(off).kind == TOK_IDENT && peek(off + 1).kind == TOK_LPAREN) inner_is_fn = true;
+                }
+                if (inner_is_fn) {
+                    if (!parse_function(error, true, false)) return false;
+                } else if (is_type_spec_start()) {
+                    ir::IRType* dt = nullptr;
+                    std::string tname, sname, ves;
+                    ir::IRType* ve = nullptr;
+                    bool eptr = false, ivol = false, ivec = false;
+                    if (!parse_ir_type_spec(dt, tname, sname, eptr, ivol, ivec, ve, ves, error)) return false;
+                    if (!lower_global_var_decl(true, ivol, dt, tname, sname, eptr, error)) return false;
+                } else {
+                    advance();
+                }
+            }
+            match(TOK_RBRACE);
+            match(TOK_SEMI);
+            return true;
         }
         if (peek().kind == TOK_IDENT && peek().text == "enum") {
             return parse_enum_definition(error);
         }
         if (peek().kind == TOK_IDENT && (peek().text == "struct" || peek().text == "class")) {
-            if (!parse_struct_definition(error)) return false;
+            if (!parse_struct_definition(error, mod_packed)) return false;
             return true;
         }
         bool is_fn = false;
-        if (is_vec_type_start()) {
-            int off = 2; int depth = 1;
-            while (peek(off).kind != TOK_EOF && depth > 0) {
-                if (peek(off).kind == TOK_LT) depth++;
-                else if (peek(off).kind == TOK_GT) depth--;
+        if (is_type_spec_start()) {
+            int off = 0;
+            while (peek(off).kind == TOK_IDENT && (peek(off).text == "volatile" || peek(off).text == "const")) off++;
+            if ((peek(off).text == "ptr" || peek(off).text == "vec" || peek(off).text == "vector") && peek(off + 1).kind == TOK_LT) {
                 off++;
+                int d = 0;
+                while (peek(off).kind != TOK_EOF) {
+                    if (peek(off).kind == TOK_LT) d++;
+                    else if (peek(off).kind == TOK_GT) { d--; if (d <= 0) { off++; break; } }
+                    else if (peek(off).kind == TOK_SHR) { d -= 2; if (d <= 0) { off++; break; } }
+                    off++;
+                }
+            } else if (peek(off).kind == TOK_IDENT) {
+                off++;
+                while (peek(off).kind == TOK_COLON_COLON && peek(off + 1).kind == TOK_IDENT) off += 2;
             }
-            while (peek(off).kind == TOK_STAR) off++;
-            if (peek(off).kind == TOK_IDENT && peek(off + 1).kind == TOK_LPAREN) is_fn = true;
-        } else if (is_type_or_func_keyword(peek().text) || is_known_user_type(peek().text)) {
-            size_t off = 1;
             while (peek(off).kind == TOK_STAR) off++;
             if (peek(off).kind == TOK_IDENT && peek(off + 1).kind == TOK_LPAREN) is_fn = true;
         }
         if (is_fn) {
-            if (!parse_function(error)) return false;
+            if (!parse_function(error, mod_extern_c, mod_export_c)) return false;
             return true;
         }
-        if (is_var_keyword(peek().text) || is_type_or_func_keyword(peek().text) || is_known_user_type(peek().text)) {
-            std::string tname = advance().text;
-            bool base_explicit_ptr = false;
-            ir::IRType* raw_dt = (oop_mgr_ && oop_mgr_->has_class(tname))
-                ? (oop_mgr_->get_class(tname)->ir_struct_type ? oop_mgr_->get_class(tname)->ir_struct_type : ctx_.get_i64_type())
-                : parse_type_name(tname);
-            ir::IRType* base_dt = raw_dt;
-            std::string sname = (oop_mgr_ && oop_mgr_->has_class(tname)) ? tname : "";
-            while (match(TOK_STAR)) {
-                base_dt = ctx_.get_ptr_type(base_dt);
-                base_explicit_ptr = true;
-            }
-            bool first_gdecl = true;
-            while (peek().kind == TOK_IDENT || peek().kind == TOK_STAR) {
-                ir::IRType* dt = base_dt;
-                bool is_explicit_ptr = base_explicit_ptr;
-                if (!first_gdecl && peek().kind == TOK_STAR) {
-                    dt = raw_dt;
-                    is_explicit_ptr = false;
-                    while (match(TOK_STAR)) {
-                        dt = ctx_.get_ptr_type(dt);
-                        is_explicit_ptr = true;
-                    }
-                }
-                first_gdecl = false;
-                if (peek().kind != TOK_IDENT) break;
-                std::string vname = advance().text;
-                std::string gsym = "__grass_g_" + std::to_string(global_decls_.size()) + "_" + vname;
-                module_.data_globals[gsym] = module_.data_globals_size;
-                module_.data_globals_size += 8;
-
-                GlobalDeclSpec spec;
-                spec.global_sym = gsym;
-                spec.var_name = vname;
-                spec.type_name = tname;
-                spec.is_explicit_ptr = is_explicit_ptr;
-                spec.decl_type = dt;
-                spec.struct_name = sname;
-
-                VarBinding gvb;
-                gvb.type = dt;
-                gvb.struct_type_name = sname;
-                gvb.is_global = true;
-                gvb.global_sym = gsym;
-
-                if (match(TOK_ASSIGN)) {
-                    spec.has_init = true;
-                    spec.init_start_pos = pos_;
-                    int bdepth = 0, pdepth = 0;
-                    while (peek().kind != TOK_EOF) {
-                        if (bdepth == 0 && pdepth == 0 && (peek().kind == TOK_SEMI || peek().kind == TOK_COMMA)) break;
-                        if (peek().kind == TOK_LBRACKET) bdepth++;
-                        else if (peek().kind == TOK_RBRACKET && bdepth > 0) bdepth--;
-                        else if (peek().kind == TOK_LPAREN) pdepth++;
-                        else if (peek().kind == TOK_RPAREN && pdepth > 0) pdepth--;
-                        advance();
-                    }
-                    spec.init_end_pos = pos_;
-                    if ((tname == "take" || tname == "var" || tname == "set") && spec.init_start_pos < spec.init_end_pos) {
-                        const auto& first = tokens_[spec.init_start_pos];
-                        if (first.kind == TOK_LBRACKET) {
-                            gvb.type = ctx_.get_ptr_type();
-                            gvb.is_array = true;
-                            gvb.array_elem_type = predict_array_elem_from_tokens(tokens_, spec.init_start_pos, spec.init_end_pos);
-                        } else if (first.kind == TOK_STRING) {
-                            gvb.type = ctx_.get_ptr_type(ctx_.get_i8_type());
-                        } else if (first.kind == TOK_CHAR) {
-                            gvb.type = ctx_.get_i8_type();
-                        } else if (first.kind == TOK_NUMBER) {
-                            bool is_fp = (first.text.find('.') != std::string::npos ||
-                                          first.text.find('e') != std::string::npos ||
-                                          first.text.find('E') != std::string::npos);
-                            gvb.type = is_fp ? ctx_.get_f64_type() : ctx_.get_i64_type();
-                        } else if (first.kind == TOK_IDENT && (first.text == "true" || first.text == "false")) {
-                            gvb.type = ctx_.get_i1_type();
-                        }
-                    }
-                }
-                global_vars_[vname] = gvb;
-                global_decls_.push_back(std::move(spec));
-                if (!match(TOK_COMMA)) break;
-            }
-            match(TOK_SEMI);
-            return true;
+        if (is_var_keyword(peek().text) || is_type_spec_start()) {
+            ir::IRType* dt = nullptr;
+            std::string tname, sname, ves;
+            ir::IRType* ve = nullptr;
+            bool is_explicit_ptr = false, is_vol = false, is_vec = false;
+            if (!parse_ir_type_spec(dt, tname, sname, is_explicit_ptr, is_vol, is_vec, ve, ves, error)) return false;
+            return lower_global_var_decl(mod_extern_c, is_vol, dt, tname, sname, is_explicit_ptr, error);
         }
         advance();
         return true;
     }
 
+    bool ASTLowerer::lower_global_var_decl(bool is_extern_c, bool is_volatile, ir::IRType* dt,
+                                           const std::string& tname, const std::string& sname,
+                                           bool is_explicit_ptr, std::string& error) {
+        (void)error;
+        while (peek().kind == TOK_IDENT) {
+            std::string vname = advance().text;
+            std::string gsym = is_extern_c ? vname : ("__grass_g_" + std::to_string(global_decls_.size()) + "_" + vname);
+            if (is_extern_c) {
+                module_.extern_globals.insert(gsym);
+            } else {
+                module_.data_globals[gsym] = module_.data_globals_size;
+                module_.data_globals_size += 8;
+            }
+
+            GlobalDeclSpec spec;
+            spec.global_sym = gsym;
+            spec.var_name = vname;
+            spec.type_name = tname;
+            spec.is_explicit_ptr = is_explicit_ptr;
+            spec.is_volatile = is_volatile;
+            spec.is_extern = is_extern_c;
+            spec.decl_type = dt;
+            spec.struct_name = sname;
+
+            VarBinding gvb;
+            gvb.type = dt;
+            gvb.struct_type_name = sname;
+            gvb.is_global = true;
+            gvb.is_volatile = is_volatile;
+            gvb.is_extern = is_extern_c;
+            gvb.global_sym = gsym;
+
+            if (match(TOK_ASSIGN)) {
+                spec.has_init = true;
+                spec.init_start_pos = pos_;
+                int bdepth = 0, pdepth = 0;
+                while (peek().kind != TOK_EOF) {
+                    if (bdepth == 0 && pdepth == 0 && (peek().kind == TOK_SEMI || peek().kind == TOK_COMMA)) break;
+                    if (peek().kind == TOK_LBRACKET) bdepth++;
+                    else if (peek().kind == TOK_RBRACKET && bdepth > 0) bdepth--;
+                    else if (peek().kind == TOK_LPAREN) pdepth++;
+                    else if (peek().kind == TOK_RPAREN && pdepth > 0) pdepth--;
+                    advance();
+                }
+                spec.init_end_pos = pos_;
+                if ((tname == "take" || tname == "var" || tname == "set") && spec.init_start_pos < spec.init_end_pos) {
+                    const auto& first = tokens_[spec.init_start_pos];
+                    if (first.kind == TOK_LBRACKET) {
+                        gvb.type = ctx_.get_ptr_type();
+                        gvb.is_array = true;
+                        gvb.array_elem_type = predict_array_elem_from_tokens(tokens_, spec.init_start_pos, spec.init_end_pos);
+                    } else if (first.kind == TOK_STRING) {
+                        gvb.type = ctx_.get_ptr_type(ctx_.get_i8_type());
+                    } else if (first.kind == TOK_NUMBER) {
+                        bool is_fp = (first.text.find('.') != std::string::npos ||
+                                      first.text.find('e') != std::string::npos ||
+                                      first.text.find('E') != std::string::npos);
+                        gvb.type = is_fp ? ctx_.get_f64_type() : ctx_.get_i64_type();
+                    } else if (first.kind == TOK_IDENT && (first.text == "true" || first.text == "false")) {
+                        gvb.type = ctx_.get_i1_type();
+                    }
+                }
+            }
+            global_vars_[vname] = gvb;
+            global_decls_.push_back(std::move(spec));
+            if (!match(TOK_COMMA)) break;
+        }
+        match(TOK_SEMI);
+        return true;
+    }
+
     bool ASTLowerer::lower(std::string& error) {
-        last_error_file_.clear();
-        last_error_line_ = 0;
         if (oop_mgr_ && !oop_mgr_->has_class("Vec3")) {
             oop_mgr_->begin_struct("Vec3");
             oop_mgr_->add_field("x", ctx_.get_f64_type());
@@ -210,19 +265,7 @@ namespace grass::codegen {
             oop_mgr_->finalize_class();
         }
         while (peek().kind != TOK_EOF) {
-            if (!lower_declaration(error)) {
-                if (last_error_line_ <= 0) {
-                    const GrassToken& err_tok = (peek().kind == TOK_EOF && pos_ > 0) ? tokens_[pos_ - 1] : peek();
-                    record_error_loc(err_tok);
-                }
-                if (error.rfind("Line ", 0) == 0) {
-                    size_t colon = error.find(": ");
-                    if (colon != std::string::npos) {
-                        error = error.substr(colon + 2);
-                    }
-                }
-                return false;
-            }
+            if (!lower_declaration(error)) return false;
         }
         return true;
     }
@@ -236,19 +279,19 @@ namespace grass::codegen {
                s == "int8_t" || s == "int16_t" || s == "int32_t" || s == "int64_t" ||
                s == "u8" || s == "u16" || s == "u32" || s == "u64" ||
                s == "i8" || s == "i16" || s == "i32" || s == "i64" ||
-               s == "f32" || s == "f64" || s == "char" || s == "byte" || s == "size_t";
+               s == "f32" || s == "f64" || s == "char" || s == "byte" || s == "size_t" || s == "usize";
     }
 
     bool ASTLowerer::is_var_keyword(const std::string& s) {
         return s == "take" || s == "int" || s == "double" || s == "float" ||
-               s == "string" || s == "bool" || s == "set" || s == "array" ||
+               s == "string" || s == "bool" || s == "set" || s == "array" || s == "var" || s == "auto" ||
                s == "uint8" || s == "uint16" || s == "uint32" || s == "uint64" ||
                s == "int8" || s == "int16" || s == "int32" || s == "int64" ||
                s == "uint8_t" || s == "uint16_t" || s == "uint32_t" || s == "uint64_t" ||
                s == "int8_t" || s == "int16_t" || s == "int32_t" || s == "int64_t" ||
                s == "u8" || s == "u16" || s == "u32" || s == "u64" ||
                s == "i8" || s == "i16" || s == "i32" || s == "i64" ||
-               s == "f32" || s == "f64" || s == "char" || s == "byte" || s == "size_t";
+               s == "f32" || s == "f64" || s == "char" || s == "byte" || s == "size_t" || s == "usize";
     }
 
     bool ASTLowerer::is_known_user_type(const std::string& name) const {
@@ -257,13 +300,152 @@ namespace grass::codegen {
         return false;
     }
 
+    bool ASTLowerer::consume_closing_angle() {
+        if (pending_gt_count_ > 0) {
+            pending_gt_count_--;
+            return true;
+        }
+        if (match(TOK_GT)) return true;
+        if (match(TOK_SHR)) {
+            pending_gt_count_++;
+            return true;
+        }
+        return false;
+    }
+
+    bool ASTLowerer::is_type_spec_start(int offset) const {
+        if (peek(offset).kind == TOK_IDENT &&
+            (peek(offset).text == "volatile" || peek(offset).text == "const")) {
+            return is_type_spec_start(offset + 1);
+        }
+        if (peek(offset).kind == TOK_IDENT && peek(offset).text == "ptr" && peek(offset + 1).kind == TOK_LT) {
+            return true;
+        }
+        if (is_vec_type_start(offset)) return true;
+        if (peek(offset).kind == TOK_IDENT &&
+            (is_type_or_func_keyword(peek(offset).text) || is_known_user_type(peek(offset).text))) {
+            return true;
+        }
+        return false;
+    }
+
+    bool ASTLowerer::is_cast_ahead(int start_off, int& out_rparen_off) const {
+        int off = start_off;
+        while (peek(off).kind == TOK_IDENT && (peek(off).text == "volatile" || peek(off).text == "const")) {
+            off++;
+        }
+        if (peek(off).kind != TOK_IDENT) return false;
+        if ((peek(off).text == "ptr" || peek(off).text == "vec" || peek(off).text == "vector") &&
+            peek(off + 1).kind == TOK_LT) {
+            int d = 0;
+            off++;
+            while (peek(off).kind != TOK_EOF) {
+                if (peek(off).kind == TOK_LT) d++;
+                else if (peek(off).kind == TOK_GT) { d--; if (d <= 0) { off++; break; } }
+                else if (peek(off).kind == TOK_SHR) { d -= 2; if (d <= 0) { off++; break; } }
+                off++;
+            }
+            if (d > 0) return false;
+        } else if (is_type_or_func_keyword(peek(off).text) || is_known_user_type(peek(off).text)) {
+            off++;
+            while (peek(off).kind == TOK_COLON_COLON && peek(off + 1).kind == TOK_IDENT) off += 2;
+        } else {
+            return false;
+        }
+        while (peek(off).kind == TOK_STAR) off++;
+        if (peek(off).kind != TOK_RPAREN) return false;
+        out_rparen_off = off;
+        return true;
+    }
+
+    bool ASTLowerer::parse_ir_type_spec(ir::IRType*& out_type, std::string& out_type_name,
+                                          std::string& out_struct_name, bool& out_is_explicit_ptr,
+                                          bool& out_is_volatile, bool& out_is_vec,
+                                          ir::IRType*& out_vec_elem, std::string& out_vec_elem_struct,
+                                          std::string& error) {
+        out_is_explicit_ptr = false;
+        out_is_volatile = false;
+        out_is_vec = false;
+        out_vec_elem = nullptr;
+        out_vec_elem_struct.clear();
+        out_struct_name.clear();
+
+        while (peek().kind == TOK_IDENT && (peek().text == "volatile" || peek().text == "const")) {
+            if (peek().text == "volatile") out_is_volatile = true;
+            advance();
+        }
+
+        if (peek().kind == TOK_IDENT && peek().text == "ptr" && peek(1).kind == TOK_LT) {
+            advance(); // ptr
+            advance(); // <
+            ir::IRType* inner_t = nullptr;
+            std::string inner_tn, inner_sn, inner_ves;
+            bool inner_eptr = false, inner_vol = false, inner_ivec = false;
+            ir::IRType* inner_ve = nullptr;
+            if (!parse_ir_type_spec(inner_t, inner_tn, inner_sn, inner_eptr, inner_vol, inner_ivec, inner_ve, inner_ves, error)) {
+                return false;
+            }
+            if (!consume_closing_angle()) {
+                error = "Line " + std::to_string(peek().span.line) + ": Expected '>' closing ptr<T>";
+                return false;
+            }
+            out_type = ctx_.get_ptr_type(inner_t ? inner_t : ctx_.get_void_type());
+            out_type_name = inner_tn;
+            out_struct_name = inner_sn;
+            out_is_explicit_ptr = true;
+            out_is_volatile = out_is_volatile || inner_vol;
+            while (match(TOK_STAR)) {
+                out_type = ctx_.get_ptr_type(out_type);
+            }
+            return true;
+        }
+
+        if (is_vec_type_start()) {
+            std::string vsn;
+            out_type = parse_vec_ir_type(out_vec_elem, out_vec_elem_struct, vsn);
+            out_type_name = vsn;
+            out_struct_name = vsn;
+            out_is_vec = true;
+            while (match(TOK_STAR)) {
+                out_type = ctx_.get_ptr_type(out_type);
+                out_is_explicit_ptr = true;
+                out_is_vec = false;
+            }
+            return true;
+        }
+
+        if (peek().kind != TOK_IDENT) {
+            error = "Line " + std::to_string(peek().span.line) + ": Expected type name";
+            return false;
+        }
+        std::string tname = advance().text;
+        while (match(TOK_COLON_COLON)) {
+            if (peek().kind == TOK_IDENT) tname += "::" + advance().text;
+        }
+        out_type_name = tname;
+        if (tname == "fn" || tname == "fun") {
+            out_type = ctx_.get_void_type();
+        } else {
+            out_type = parse_type_name(tname);
+        }
+        if (oop_mgr_ && oop_mgr_->has_class(tname)) {
+            out_struct_name = tname;
+        }
+        while (match(TOK_STAR)) {
+            out_type = ctx_.get_ptr_type(out_type);
+            out_is_explicit_ptr = true;
+        }
+        return true;
+    }
+
     ir::IRType* ASTLowerer::parse_type_name(const std::string& name) {
         if (name == "void") return ctx_.get_void_type();
         if (name == "bool") return ctx_.get_i1_type();
-        if (name == "i8" || name == "u8" || name == "int8" || name == "uint8" || name == "char" || name == "byte") return ctx_.get_i8_type();
-        if (name == "i16" || name == "u16" || name == "int16" || name == "uint16") return ctx_.get_i16_type();
-        if (name == "i32" || name == "u32" || name == "int32" || name == "uint32" || name == "int") return ctx_.get_i32_type();
-        if (name == "i64" || name == "u64" || name == "int64" || name == "uint64" || name == "take" || name == "size_t") return ctx_.get_i64_type();
+        if (name == "i8" || name == "u8" || name == "int8" || name == "uint8" || name == "int8_t" || name == "uint8_t" || name == "char" || name == "byte") return ctx_.get_i8_type();
+        if (name == "i16" || name == "u16" || name == "int16" || name == "uint16" || name == "int16_t" || name == "uint16_t") return ctx_.get_i16_type();
+        if (name == "i32" || name == "u32" || name == "int32" || name == "uint32" || name == "int32_t" || name == "uint32_t" || name == "int") return ctx_.get_i32_type();
+        if (name == "usize") return (module_.arch == backend::TargetArch::X86_32) ? ctx_.get_i32_type() : ctx_.get_i64_type();
+        if (name == "i64" || name == "u64" || name == "int64" || name == "uint64" || name == "int64_t" || name == "uint64_t" || name == "take" || name == "size_t" || name == "var" || name == "auto") return ctx_.get_i64_type();
         if (name == "float" || name == "double" || name == "f32" || name == "f64") return ctx_.get_f64_type();
         if (name == "string" || name == "String") return ctx_.get_ptr_type(ctx_.get_i8_type());
         if (name == "array") return ctx_.get_ptr_type(ctx_.get_void_type());
@@ -280,7 +462,7 @@ namespace grass::codegen {
         advance(); // 'enum'
         bool is_scoped = match_ident("class") || match_ident("struct");
         if (peek().kind != TOK_IDENT) {
-            error = "Line " + std::to_string(peek().line) + ": Expected enum name!";
+            error = "Line " + std::to_string(peek().span.line) + ": Expected enum name!";
             return false;
         }
         std::string ename = advance().text;
@@ -310,11 +492,7 @@ namespace grass::codegen {
         }
         consume(TOK_RBRACE, "Expected '}' closing enum definition!", error);
         match(TOK_SEMI);
-        enum_defs_[ename] = entries;
-        std::string qname = qualify_name(ename);
-        if (qname != ename) {
-            enum_defs_[qname] = entries;
-        }
+        enum_defs_[ename] = std::move(entries);
         return true;
     }
 
@@ -348,18 +526,16 @@ namespace grass::codegen {
         size_t body_end_pos = 0;
         bool is_dtor = false;
         bool is_ctor = false;
-        bool is_static = false;
         std::vector<PendingCtorInit> ctor_inits;
     };
 
-    bool ASTLowerer::parse_struct_definition(std::string& error) {
+    bool ASTLowerer::parse_struct_definition(std::string& error, bool is_packed) {
         bool is_class = (advance().text == "class"); // consume 'struct' or 'class'
         if (peek().kind != TOK_IDENT) {
-            error = "Line " + std::to_string(peek().line) + ": Expected " + (is_class ? "class" : "struct") + " name!";
+            error = "Line " + std::to_string(peek().span.line) + ": Expected " + (is_class ? "class" : "struct") + " name!";
             return false;
         }
         std::string struct_name = advance().text;
-        if (match_ident("final")) {}
         std::string base_class = "";
         if (match(TOK_COLON)) {
             if (peek().kind == TOK_IDENT &&
@@ -396,7 +572,7 @@ namespace grass::codegen {
             if (is_class) {
                 oop_mgr_->begin_class(struct_name, base_class);
             } else {
-                oop_mgr_->begin_struct(struct_name);
+                oop_mgr_->begin_struct(struct_name, is_packed);
             }
         }
 
@@ -421,7 +597,6 @@ namespace grass::codegen {
             // Inline member modifiers: public, private, protected, final, virtual, override, static, inline
             bool is_virtual_mod = false;
             bool is_override_mod = false;
-            bool is_static_mod = false;
             while (peek().kind == TOK_IDENT &&
                    (peek().text == "public" || peek().text == "private" || peek().text == "protected" ||
                     peek().text == "final" || peek().text == "virtual" || peek().text == "override" ||
@@ -429,18 +604,17 @@ namespace grass::codegen {
                 std::string mod = advance().text;
                 if (mod == "virtual") is_virtual_mod = true;
                 if (mod == "override") { is_override_mod = true; is_virtual_mod = true; }
-                if (mod == "static") is_static_mod = true;
             }
 
             // Destructor: ~StructName() { ... }
             if (match(TOK_TILDE)) {
                 if (peek().kind != TOK_IDENT) {
-                    error = "Line " + std::to_string(peek().line) + ": Expected destructor name after '~'!";
+                    error = "Line " + std::to_string(peek().span.line) + ": Expected destructor name after '~'!";
                     return false;
                 }
                 std::string dname = advance().text;
                 if (dname != struct_name) {
-                    error = "Line " + std::to_string(peek().line) + ": Destructor name '~" + dname + "' does not match struct '" + struct_name + "'!";
+                    error = "Line " + std::to_string(peek().span.line) + ": Destructor name '~" + dname + "' does not match struct '" + struct_name + "'!";
                     return false;
                 }
                 if (!consume(TOK_LPAREN, "Expected '(' in destructor declaration!", error)) return false;
@@ -516,7 +690,7 @@ namespace grass::codegen {
                             }
                         }
                         if (peek().kind != TOK_IDENT) {
-                            error = "Line " + std::to_string(peek().line) + ": Expected constructor parameter name!";
+                            error = "Line " + std::to_string(peek().span.line) + ": Expected constructor parameter name!";
                             return false;
                         }
                         std::string pname = advance().text;
@@ -601,18 +775,14 @@ namespace grass::codegen {
                 std::string mname = advance().text;
                 advance(); // ':' or '='
                 ir::IRType* ftype = ctx_.get_i64_type();
-                if (is_vec_type_start()) {
-                    ir::IRType* ve = nullptr;
-                    std::string ves, vsn;
-                    ftype = parse_vec_ir_type(ve, ves, vsn);
-                    if (!match(TOK_STAR) && oop_mgr_) {
+                if (is_type_spec_start()) {
+                    std::string ftn, fsn, fves;
+                    ir::IRType* fve = nullptr;
+                    bool feptr = false, fvol = false, fvec = false;
+                    if (!parse_ir_type_spec(ftype, ftn, fsn, feptr, fvol, fvec, fve, fves, error)) return false;
+                    if (fvec && !feptr && oop_mgr_) {
                         oop_mgr_->add_destructor();
-                    } else {
-                        ftype = ctx_.get_ptr_type(ftype);
                     }
-                } else if (peek().kind == TOK_IDENT) {
-                    ftype = parse_type_name(advance().text);
-                    while (match(TOK_STAR)) ftype = ctx_.get_ptr_type(ftype);
                 }
                 field_types.push_back(ftype);
                 field_names.push_back(mname);
@@ -621,35 +791,18 @@ namespace grass::codegen {
                 match(TOK_SEMI);
                 continue;
             }
-            bool is_struct_field_or_ret = is_known_user_type(peek().text);
-            bool is_vec_field_or_ret = is_vec_type_start();
-            if (peek().kind == TOK_IDENT && (is_var_keyword(peek().text) || is_type_or_func_keyword(peek().text) || is_struct_field_or_ret || is_vec_field_or_ret)) {
-                ir::IRType* raw_ftype = nullptr;
+            if (is_type_spec_start() || (peek().kind == TOK_IDENT && is_var_keyword(peek().text))) {
                 ir::IRType* ftype = nullptr;
-                bool field_is_ptr = false;
-                std::string ftype_str;
-                if (is_vec_field_or_ret) {
-                    ir::IRType* ve = nullptr;
-                    std::string ves, vsn;
-                    raw_ftype = parse_vec_ir_type(ve, ves, vsn);
-                    ftype = raw_ftype;
-                    if (!match(TOK_STAR) && oop_mgr_) {
-                        oop_mgr_->add_destructor();
-                    } else {
-                        ftype = ctx_.get_ptr_type(ftype);
-                        field_is_ptr = true;
-                    }
-                } else {
-                    ftype_str = advance().text;
-                    raw_ftype = (ftype_str == "fn") ? ctx_.get_void_type() : parse_type_name(ftype_str);
-                    ftype = raw_ftype;
-                }
-                while (match(TOK_STAR)) {
-                    ftype = ctx_.get_ptr_type(ftype);
-                    field_is_ptr = true;
+                std::string ftn, fsn, fves;
+                ir::IRType* fve = nullptr;
+                bool field_is_ptr = false, fvol = false, fvec = false;
+                if (!parse_ir_type_spec(ftype, ftn, fsn, field_is_ptr, fvol, fvec, fve, fves, error)) return false;
+                (void)fvol;
+                if (fvec && !field_is_ptr && oop_mgr_) {
+                    oop_mgr_->add_destructor();
                 }
                 if (peek().kind != TOK_IDENT) {
-                    error = "Line " + std::to_string(peek().line) + ": Expected field or method name!";
+                    error = "Line " + std::to_string(peek().span.line) + ": Expected field or method name!";
                     return false;
                 }
                 std::string mname = advance().text;
@@ -694,7 +847,7 @@ namespace grass::codegen {
                                 }
                             }
                             if (peek().kind != TOK_IDENT) {
-                                error = "Line " + std::to_string(peek().line) + ": Expected parameter name!";
+                                error = "Line " + std::to_string(peek().span.line) + ": Expected parameter name!";
                                 return false;
                             }
                             std::string pname = advance().text;
@@ -738,96 +891,37 @@ namespace grass::codegen {
                     pm.param_vec_elem_structs = param_vec_elem_structs;
                     pm.body_start_pos = body_start;
                     pm.body_end_pos = body_end;
-                    pm.is_static = is_static_mod;
                     pending_methods.push_back(std::move(pm));
-                    if (is_static_mod) {
-                        static_class_methods_[struct_name].insert(mname);
-                    }
                     if (oop_mgr_) {
-                        oop_mgr_->add_method(mname, ftype, param_types, param_names, is_virtual_mod, is_override_mod, is_static_mod);
+                        oop_mgr_->add_method(mname, ftype, param_types, param_names, is_virtual_mod, is_override_mod);
                     }
                 } else {
-                    std::string cur_mname = mname;
-                    ir::IRType* cur_ftype = ftype;
-                    bool cur_ptr = field_is_ptr;
-                    std::string f_sname = (!ftype_str.empty() && oop_mgr_ && oop_mgr_->has_class(ftype_str)) ? ftype_str : "";
-                    while (true) {
-                        size_t dstart = 0, dend = 0;
-                        bool has_init = false;
-                        if (match(TOK_ASSIGN)) {
-                            has_init = true;
-                            dstart = pos_;
-                            int depth = 0;
-                            while (peek().kind != TOK_EOF) {
-                                if (peek().kind == TOK_LPAREN || peek().kind == TOK_LBRACKET || peek().kind == TOK_LBRACE) depth++;
-                                else if (peek().kind == TOK_RPAREN || peek().kind == TOK_RBRACKET || peek().kind == TOK_RBRACE) {
-                                    if (depth == 0) break;
-                                    depth--;
-                                } else if (depth == 0 && (peek().kind == TOK_SEMI || peek().kind == TOK_COMMA)) {
-                                    break;
-                                }
-                                advance();
+                    if (match(TOK_ASSIGN)) {
+                        size_t dstart = pos_;
+                        int depth = 0;
+                        while (peek().kind != TOK_EOF) {
+                            if (peek().kind == TOK_LPAREN || peek().kind == TOK_LBRACKET || peek().kind == TOK_LBRACE) depth++;
+                            else if (peek().kind == TOK_RPAREN || peek().kind == TOK_RBRACKET || peek().kind == TOK_RBRACE) {
+                                if (depth == 0) break;
+                                depth--;
+                            } else if (peek().kind == TOK_SEMI && depth == 0) {
+                                break;
                             }
-                            dend = pos_;
+                            advance();
                         }
-                        if ((ftype_str == "take" || ftype_str == "var" || ftype_str == "set") &&
-                            !cur_ftype->is_struct() && !cur_ftype->is_pointer() &&
-                            (cur_mname == "name" || cur_mname == "title" || cur_mname == "msg" || cur_mname == "text" || cur_mname == "path" || cur_mname == "str")) {
-                            cur_ftype = ctx_.get_ptr_type(ctx_.get_i8_type());
-                        }
-                        if (is_static_mod) {
-                            std::string gsym = "__grass_sf_" + struct_name + "_" + cur_mname + "_" + std::to_string(global_decls_.size());
-                            module_.data_globals[gsym] = module_.data_globals_size;
-                            module_.data_globals_size += 8;
-
-                            GlobalDeclSpec spec;
-                            spec.global_sym = gsym;
-                            spec.class_name = struct_name;
-                            spec.var_name = cur_mname;
-                            spec.type_name = ftype_str;
-                            spec.is_explicit_ptr = cur_ptr;
-                            spec.decl_type = cur_ftype;
-                            spec.struct_name = f_sname;
-                            spec.has_init = has_init;
-                            spec.init_start_pos = dstart;
-                            spec.init_end_pos = dend;
-
-                            VarBinding svb;
-                            svb.type = cur_ftype;
-                            svb.struct_type_name = f_sname;
-                            svb.is_global = true;
-                            svb.global_sym = gsym;
-                            static_fields_[struct_name][cur_mname] = svb;
-                            global_decls_.push_back(std::move(spec));
-                        } else {
-                            if (has_init && dend > dstart) {
-                                field_defaults.push_back({ cur_mname, dstart, dend });
-                            }
-                            field_types.push_back(cur_ftype);
-                            field_names.push_back(cur_mname);
-                            if (oop_mgr_) {
-                                oop_mgr_->add_field(cur_mname, cur_ftype);
-                            }
-                        }
-                        if (!match(TOK_COMMA)) break;
-                        if (peek().kind == TOK_STAR) {
-                            cur_ftype = raw_ftype;
-                            cur_ptr = false;
-                            while (match(TOK_STAR)) {
-                                cur_ftype = ctx_.get_ptr_type(cur_ftype);
-                                cur_ptr = true;
-                            }
-                        } else {
-                            cur_ftype = ftype;
-                            cur_ptr = field_is_ptr;
-                        }
-                        if (peek().kind != TOK_IDENT) {
-                            error = "Line " + std::to_string(peek().line) + ": Expected field name after ','!";
-                            return false;
-                        }
-                        cur_mname = advance().text;
+                        size_t dend = pos_;
+                        if (dend > dstart) field_defaults.push_back({ mname, dstart, dend });
                     }
                     match(TOK_SEMI);
+                    if (!ftype->is_struct() && !ftype->is_pointer() && ftype->is_i64() &&
+                        (mname == "name" || mname == "title" || mname == "msg" || mname == "text" || mname == "path" || mname == "str")) {
+                        ftype = ctx_.get_ptr_type(ctx_.get_i8_type());
+                    }
+                    field_types.push_back(ftype);
+                    field_names.push_back(mname);
+                    if (oop_mgr_) {
+                        oop_mgr_->add_field(mname, ftype);
+                    }
                 }
             } else {
                 advance();
@@ -851,9 +945,10 @@ namespace grass::codegen {
             oop_mgr_->add_method("ctor_0", ctx_.get_void_type(), {}, {}, false, false);
         }
 
-        ctx_.get_struct_type(struct_name, field_types, field_names);
         if (oop_mgr_) {
             oop_mgr_->finalize_class();
+        } else {
+            ctx_.get_struct_type(struct_name, field_types, field_names, is_packed);
         }
 
         std::vector<ir::IRFunction*> method_fns;
@@ -866,10 +961,11 @@ namespace grass::codegen {
             if (!fn) {
                 std::string mangled = pm.is_dtor ? (struct_name + "__dtor") : (struct_name + "_" + pm.name);
                 fn = module_.create_function(mangled, pm.ret_type);
-                if (!pm.is_static) {
-                    ir::IRType* this_t = ctx_.get_ptr_type(ctx_.get_struct_type(struct_name, field_types, field_names));
-                    fn->add_argument("this", this_t);
-                }
+                ir::IRType* st_t = (oop_mgr_ && oop_mgr_->get_class(struct_name))
+                    ? oop_mgr_->get_class(struct_name)->ir_struct_type
+                    : ctx_.get_struct_type(struct_name, field_types, field_names, is_packed);
+                ir::IRType* this_t = ctx_.get_ptr_type(st_t);
+                fn->add_argument("this", this_t);
                 for (size_t i = 0; i < pm.param_types.size(); ++i) {
                     fn->add_argument(pm.param_names[i], pm.param_types[i]);
                 }
@@ -897,38 +993,24 @@ namespace grass::codegen {
             ir::BasicBlock* entry_bb = builder_.create_block("entry");
             builder_.set_insert_point(entry_bb);
 
-            if (!pm.is_static && !fn->arguments.empty()) {
-                ir::ValueId this_alloca = builder_.create_alloca(fn->arguments[0].type, 1, 0, "this");
-                builder_.create_store(fn->arguments[0].id, this_alloca);
-                declare_var("this", this_alloca, fn->arguments[0].type, struct_name, false);
+            ir::ValueId this_alloca = builder_.create_alloca(fn->arguments[0].type, 1, 0, "this");
+            builder_.create_store(fn->arguments[0].id, this_alloca);
+            declare_var("this", this_alloca, fn->arguments[0].type, struct_name, false);
 
-                for (size_t i = 1; i < fn->arguments.size(); ++i) {
-                    ir::ValueId p_alloca = builder_.create_alloca(fn->arguments[i].type, 1, 0, fn->arguments[i].name);
-                    builder_.create_store(fn->arguments[i].id, p_alloca);
-                    size_t pi = i - 1;
-                    std::string sname = (pi < pm.param_struct_names.size()) ? pm.param_struct_names[pi] : "";
-                    bool pvec = (pi < pm.param_is_vec.size()) ? pm.param_is_vec[pi] : false;
-                    ir::IRType* pve = (pi < pm.param_vec_elem_types.size()) ? pm.param_vec_elem_types[pi] : nullptr;
-                    std::string pves = (pi < pm.param_vec_elem_structs.size()) ? pm.param_vec_elem_structs[pi] : "";
-                    declare_var(fn->arguments[i].name, p_alloca, fn->arguments[i].type, sname, false, pvec, pve, pves);
-                }
-            } else {
-                for (size_t i = 0; i < fn->arguments.size(); ++i) {
-                    ir::ValueId p_alloca = builder_.create_alloca(fn->arguments[i].type, 1, 0, fn->arguments[i].name);
-                    builder_.create_store(fn->arguments[i].id, p_alloca);
-                    size_t pi = i;
-                    std::string sname = (pi < pm.param_struct_names.size()) ? pm.param_struct_names[pi] : "";
-                    bool pvec = (pi < pm.param_is_vec.size()) ? pm.param_is_vec[pi] : false;
-                    ir::IRType* pve = (pi < pm.param_vec_elem_types.size()) ? pm.param_vec_elem_types[pi] : nullptr;
-                    std::string pves = (pi < pm.param_vec_elem_structs.size()) ? pm.param_vec_elem_structs[pi] : "";
-                    declare_var(fn->arguments[i].name, p_alloca, fn->arguments[i].type, sname, false, pvec, pve, pves);
-                }
+            for (size_t i = 1; i < fn->arguments.size(); ++i) {
+                ir::ValueId p_alloca = builder_.create_alloca(fn->arguments[i].type, 1, 0, fn->arguments[i].name);
+                builder_.create_store(fn->arguments[i].id, p_alloca);
+                size_t pi = i - 1;
+                std::string sname = (pi < pm.param_struct_names.size()) ? pm.param_struct_names[pi] : "";
+                bool pvec = (pi < pm.param_is_vec.size()) ? pm.param_is_vec[pi] : false;
+                ir::IRType* pve = (pi < pm.param_vec_elem_types.size()) ? pm.param_vec_elem_types[pi] : nullptr;
+                std::string pves = (pi < pm.param_vec_elem_structs.size()) ? pm.param_vec_elem_structs[pi] : "";
+                declare_var(fn->arguments[i].name, p_alloca, fn->arguments[i].type, sname, false, pvec, pve, pves);
             }
 
             size_t saved_pos = pos_;
             if (pm.is_ctor && oop_mgr_) {
-                const VarBinding* this_vb = lookup_var("this");
-                ir::ValueId this_val = this_vb ? builder_.create_load(this_vb->alloca_id, "this_ctor") : ir::kInvalidValueId;
+                ir::ValueId this_val = builder_.create_load(this_alloca, "this_ctor");
                 bool explicit_base_ctor = false;
                 for (const auto& ci : pm.ctor_inits) {
                     if (!base_class.empty() && ci.target_name == base_class) {
@@ -1001,11 +1083,8 @@ namespace grass::codegen {
             if (cur_bb && !cur_bb->has_terminator()) {
                 pop_scope(true);
                 if (pm.is_dtor) {
-                    const VarBinding* dtor_this = lookup_var("this");
-                    if (dtor_this) {
-                        ir::ValueId this_val = builder_.create_load(dtor_this->alloca_id, "this_dtor");
-                        emit_struct_field_dtors(this_val, struct_name);
-                    }
+                    ir::ValueId this_val = builder_.create_load(this_alloca, "this_dtor");
+                    emit_struct_field_dtors(this_val, struct_name);
                 }
                 cur_bb = builder_.get_insert_block();
                 if (cur_bb && !cur_bb->has_terminator()) {
@@ -1049,34 +1128,40 @@ namespace grass::codegen {
         return true;
     }
 
-    bool ASTLowerer::parse_function(std::string& error) {
+    bool ASTLowerer::parse_function(std::string& error, bool is_extern_c, bool is_export_c) {
         ir::IRType* ret_type = nullptr;
-        if (is_vec_type_start()) {
-            ir::IRType* ve = nullptr;
-            std::string ves, vsn;
-            ret_type = parse_vec_ir_type(ve, ves, vsn);
-        } else {
-            std::string ret_type_name = advance().text;
-            if (oop_mgr_ && oop_mgr_->has_class(ret_type_name)) {
-                const auto* cd = oop_mgr_->get_class(ret_type_name);
-                ret_type = (cd && cd->ir_struct_type) ? cd->ir_struct_type : ctx_.get_i64_type();
-            } else {
-                ret_type = parse_type_name(ret_type_name);
-            }
+        std::string ret_tn, ret_sn, ret_ves;
+        ir::IRType* ret_ve = nullptr;
+        bool ret_eptr = false, ret_vol = false, ret_ivec = false;
+        if (!parse_ir_type_spec(ret_type, ret_tn, ret_sn, ret_eptr, ret_vol, ret_ivec, ret_ve, ret_ves, error)) {
+            return false;
         }
-        while (match(TOK_STAR)) {
-            ret_type = ctx_.get_ptr_type(ret_type);
-        }
+        (void)ret_sn; (void)ret_eptr; (void)ret_vol; (void)ret_ivec; (void)ret_ve; (void)ret_ves;
 
         std::string raw_fn_name = advance().text;
-        std::string qualified_name = qualify_name(raw_fn_name);
-        std::string mangled_name = grass::sema::GrassSema::mangleName(qualified_name);
-        ir::IRFunction* fn = module_.create_function(mangled_name, ret_type);
+        std::string qualified_name = (is_extern_c || is_export_c) ? raw_fn_name : qualify_name(raw_fn_name);
+        std::string mangled_name = (is_extern_c || is_export_c) ? raw_fn_name : grass::sema::GrassSema::mangleName(qualified_name);
+
+        if (is_extern_c) extern_c_funcs_.insert(raw_fn_name);
+        if (is_export_c) export_c_funcs_.insert(raw_fn_name);
+
+        ir::IRFunction* fn = module_.get_function(mangled_name);
+        if (fn && fn->is_declaration) {
+            fn->return_type = ret_type;
+            fn->arguments.clear();
+            fn->values.clear();
+            fn->next_value_id = 1;
+        } else {
+            fn = module_.create_function(mangled_name, ret_type);
+        }
+        fn->is_extern_c = fn->is_extern_c || is_extern_c;
+        fn->is_export_c = fn->is_export_c || is_export_c;
 
         builder_.set_function(fn);
         scopes_.clear();
         expr_array_elem_types_.clear();
         expr_array_elem_structs_.clear();
+        volatile_values_.clear();
         push_scope();
 
         if (!consume(TOK_LPAREN, "Expected '(' in function signature!", error)) return false;
@@ -1086,53 +1171,76 @@ namespace grass::codegen {
             ir::IRType* type;
             std::string struct_name;
             bool is_vec = false;
+            bool is_volatile = false;
             ir::IRType* vec_elem_t = nullptr;
             std::string vec_elem_struct;
         };
         std::vector<ParamInfo> params;
+        bool is_variadic = false;
 
         if (peek().kind != TOK_RPAREN && peek().kind != TOK_EOF) {
             while (true) {
+                if (match(TOK_ELLIPSIS)) {
+                    is_variadic = true;
+                    break;
+                }
                 ir::IRType* ptype = ctx_.get_i64_type();
                 std::string struct_name = "";
                 bool p_is_vec = false;
+                bool p_is_vol = false;
+                bool p_is_eptr = false;
                 ir::IRType* p_velem = nullptr;
-                std::string p_vestruct;
-                if (is_vec_type_start()) {
-                    std::string vsn;
-                    ir::IRType* vst = parse_vec_ir_type(p_velem, p_vestruct, vsn);
-                    ptype = vst;
-                    struct_name = vsn;
-                    p_is_vec = true;
-                } else if (peek().kind == TOK_IDENT &&
-                    (peek(1).kind == TOK_IDENT || peek(1).kind == TOK_STAR || is_known_user_type(peek().text))) {
-                    std::string tname = advance().text;
-                    if (oop_mgr_ && oop_mgr_->has_class(tname)) {
-                        struct_name = tname;
-                        const auto* cd = oop_mgr_->get_class(tname);
-                        ptype = (cd && cd->ir_struct_type) ? ctx_.get_ptr_type(cd->ir_struct_type) : ctx_.get_ptr_type();
-                        (void)match(TOK_STAR); // Guard and Guard* both pass ptr(Guard) in native ABI
-                    } else {
-                        ptype = parse_type_name(tname);
+                std::string p_vestruct, p_tname;
+                if (is_type_spec_start() || (peek().kind == TOK_IDENT && is_var_keyword(peek().text))) {
+                    if (!parse_ir_type_spec(ptype, p_tname, struct_name, p_is_eptr, p_is_vol, p_is_vec, p_velem, p_vestruct, error)) {
+                        return false;
                     }
-                } else if (is_type_or_func_keyword(peek().text)) {
-                    ptype = parse_type_name(advance().text);
+                    if (!p_is_eptr && !p_is_vec && !struct_name.empty() && oop_mgr_ && oop_mgr_->has_class(struct_name)) {
+                        ptype = ctx_.get_ptr_type(ptype);
+                    }
                 }
-                while (match(TOK_STAR)) {
-                    ptype = ctx_.get_ptr_type(ptype);
+                if (ptype && ptype->is_void() && !p_is_eptr && peek().kind == TOK_RPAREN) {
+                    break;
                 }
                 if (peek().kind != TOK_IDENT) {
-                    error = "Line " + std::to_string(peek().line) + ": Expected parameter name!";
+                    error = "Line " + std::to_string(peek().span.line) + ": Expected parameter name!";
                     return false;
                 }
                 std::string pname = advance().text;
-                params.push_back({ pname, ptype, struct_name, p_is_vec, p_velem, p_vestruct });
+                params.push_back({ pname, ptype, struct_name, p_is_vec, p_is_vol, p_velem, p_vestruct });
                 fn->add_argument(pname, ptype);
                 if (!match(TOK_COMMA)) break;
             }
         }
+        fn->is_variadic = is_variadic;
         if (!consume(TOK_RPAREN, "Expected ')' closing parameter list!", error)) return false;
+        if (match(TOK_SEMI)) {
+            fn->is_declaration = true;
+            pop_scope(false);
+            return true;
+        }
         if (!consume(TOK_LBRACE, "Expected '{' at start of function body!", error)) return false;
+        fn->is_declaration = false;
+
+        // Если в теле функции есть UI-колбэки (on_click / on_change / every),
+        // поднимаем верхнеуровневые переменные функции в .data, чтобы колбэки видели общее состояние.
+        size_t body_scan_end = pos_;
+        {
+            int bdepth = 1;
+            while (body_scan_end < tokens_.size() && bdepth > 0) {
+                if (tokens_[body_scan_end].kind == TOK_LBRACE) bdepth++;
+                else if (tokens_[body_scan_end].kind == TOK_RBRACE) bdepth--;
+                body_scan_end++;
+            }
+        }
+        struct PromoteScopeGuard {
+            bool& flag;
+            bool saved;
+            ~PromoteScopeGuard() { flag = saved; }
+        } promote_guard{ promote_locals_to_globals_, promote_locals_to_globals_ };
+        if (function_has_ui_callbacks(pos_, body_scan_end)) {
+            promote_locals_to_globals_ = true;
+        }
 
         ir::BasicBlock* entry_bb = builder_.create_block("entry");
         builder_.set_insert_point(entry_bb);
@@ -1140,18 +1248,23 @@ namespace grass::codegen {
         // Store arguments in stack allocas for SSA promotion
         for (size_t i = 0; i < params.size(); ++i) {
             ir::ValueId alloca_id = builder_.create_alloca(params[i].type, 1, 0, params[i].name);
-            builder_.create_store(fn->arguments[i].id, alloca_id);
+            if (params[i].is_volatile && fn->has_value(alloca_id)) {
+                mark_inst_volatile(fn->get_value(alloca_id).def_inst);
+            }
+            ir::IRInst* st = builder_.create_store(fn->arguments[i].id, alloca_id);
+            if (params[i].is_volatile) mark_inst_volatile(st);
             declare_var(params[i].name, alloca_id, params[i].type, params[i].struct_name, false,
                         params[i].is_vec, params[i].vec_elem_t, params[i].vec_elem_struct);
+            if (params[i].is_volatile) {
+                if (VarBinding* vb = lookup_var_mut(params[i].name)) vb->is_volatile = true;
+            }
         }
 
         if (mangled_name == "main" && !globals_initialized_ && !global_decls_.empty()) {
             globals_initialized_ = true;
             size_t saved_pos = pos_;
             for (const auto& gd : global_decls_) {
-                VarBinding* gvb = gd.class_name.empty()
-                    ? lookup_var_mut(gd.var_name)
-                    : lookup_static_field_mut(gd.class_name, gd.var_name);
+                VarBinding* gvb = lookup_var_mut(gd.var_name);
                 if (!gvb) continue;
                 if (gd.has_init && gd.init_start_pos < gd.init_end_pos) {
                     pos_ = gd.init_start_pos;
@@ -1184,7 +1297,7 @@ namespace grass::codegen {
 
         while (peek().kind != TOK_RBRACE && peek().kind != TOK_EOF) {
             if (!parse_statement(error)) {
-                if (error.empty()) error = "Failed to parse statement in function '" + mangled_name + "' near token '" + peek().text + "' (line " + std::to_string(peek().line) + ")";
+                if (error.empty()) error = "Failed to parse statement in function '" + mangled_name + "' near token '" + peek().text + "' (line " + std::to_string(peek().span.line) + ")";
                 return false;
             }
         }

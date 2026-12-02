@@ -253,8 +253,8 @@ void DumpAST(const vector<GrassToken>& tokens, const string& filename, bool lang
     int cur_line = -1;
     for (const auto& tok : tokens) {
         if (tok.kind == TOK_EOF) break;
-        if (tok.line != cur_line) {
-            cur_line = tok.line;
+        if (static_cast<int>(tok.span.line) != cur_line) {
+            cur_line = static_cast<int>(tok.span.line);
             cout << "\n[Line " << setw(3) << setfill('0') << cur_line << "] " << setfill(' ');
         }
         cout << tok.text << " ";

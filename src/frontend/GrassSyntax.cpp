@@ -11,8 +11,9 @@ using namespace std;
 
 extern std::unordered_map<std::string, GrassStructDef> g_struct_registry;
 
-BytecodeCompiler::BytecodeCompiler(const vector<GrassToken>& toks, const string& fname)
-    : tokens(toks), source_filename(fname) {}
+BytecodeCompiler::BytecodeCompiler(const vector<GrassToken>& toks, const string& fname,
+                                   DiagnosticEngine* diag, bool lang_ru)
+    : tokens(toks), source_filename(fname), diag_(diag), lang_ru_(lang_ru) {}
 
 GrassToken& BytecodeCompiler::peek(int offset) {
     if (cur + offset >= tokens.size()) return tokens.back();
@@ -40,27 +41,69 @@ bool BytecodeCompiler::consume(GrassTokenKind kind, const string& error_msg) {
         advance();
         return true;
     }
-    reportError(peek().line, error_msg, peek().col);
+    SourceSpan sp = peek().span;
+    if (cur > 0 && (peek().kind == TOK_EOF || peek().span.line > peek(-1).span.end_line)) {
+        sp = peek(-1).span.after();
+    }
+    std::string code = (kind == TOK_SEMI) ? "E104" : ((kind == TOK_RPAREN || kind == TOK_LPAREN) ? "E105" : ((kind == TOK_RBRACE || kind == TOK_LBRACE) ? "E106" : "E101"));
+    reportError(sp, code, error_msg);
     return false;
 }
 
-void BytecodeCompiler::reportError(int line, const string& msg, int col, const string& hint) {
-    diagnostics.push_back(SyntaxDiagnostic(DiagnosticSeverity::Error,
-        SourceLocation(source_filename, line, col), msg, hint));
-    cerr << "[GrassSyntax Error] (" << source_filename;
-    if (!source_filename.empty()) cerr << ":";
-    cerr << line << ":" << col << "): " << msg;
-    if (!hint.empty()) cerr << " (подсказка: " << hint << ")";
-    cerr << endl;
+void BytecodeCompiler::reportError(const SourceSpan& span, const std::string& code, const std::string& msg, const std::string& hint) {
+    SourceManager* sm = diag_ ? diag_->sourceManager() : &SourceManager::global();
+    SourceSpan sp = span;
+    if (sp.file_id == 0 && !source_filename.empty() && sm) {
+        sp.file_id = sm->registerFile(source_filename);
+    }
+    Diagnostic d(DiagnosticSeverity::Error, DiagnosticStage::Syntax, code, sp, msg, hint, sm);
+    diagnostics.push_back(d);
+    if (diag_) {
+        diag_->report(d);
+    } else {
+        cerr << "[GrassSyntax Error] (" << source_filename;
+        if (!source_filename.empty()) cerr << ":";
+        cerr << d.loc.line << ":" << d.loc.col << "): " << msg;
+        if (!hint.empty()) cerr << " (" << tr("подсказка: ", "hint: ") << hint << ")";
+        cerr << endl;
+    }
     has_error = true;
 }
 
+void BytecodeCompiler::reportError(int line, const string& msg, int col, const string& hint) {
+    uint32_t fid = 0;
+    SourceManager* sm = diag_ ? diag_->sourceManager() : &SourceManager::global();
+    if (!source_filename.empty() && sm) fid = sm->registerFile(source_filename);
+    SourceSpan sp(fid, static_cast<uint32_t>(line > 0 ? line : 1),
+                  static_cast<uint32_t>(col > 0 ? col : 1),
+                  static_cast<uint32_t>(col > 0 ? col + 1 : 2));
+    reportError(sp, "E101", msg, hint);
+}
+
 void BytecodeCompiler::reportError(const SourceLocation& loc, const string& msg, const string& hint) {
-    reportError(loc.line, msg, loc.col, hint);
+    reportError(loc.span, "E101", msg, hint);
 }
 
 void BytecodeCompiler::synchronize() {
-    if (peek().kind != TOK_EOF) advance();
+    if (peek().kind != TOK_EOF) {
+        if (cur > 0 && peek().span.line > peek(-1).span.end_line) {
+            // Check if already at a clean statement start on new line
+            if (peek().kind == TOK_RBRACE || peek().kind == TOK_LBRACE || peek().kind == TOK_LIB) return;
+            if (peek().kind == TOK_IDENT) {
+                const string& txt = peek().text;
+                if (isTypeOrFuncKeyword(txt) || isVarKeyword(txt) ||
+                    txt == "struct" || txt == "class" || txt == "if" || txt == "check" ||
+                    txt == "while" || txt == "for" || txt == "again" ||
+                    txt == "loop" || txt == "return" || txt == "break" ||
+                    txt == "continue" || txt == "gout" || txt == "cout" ||
+                    txt == "gin" || txt == "cin" || txt == "clear" ||
+                    txt == "window" || txt == "surface" || txt == "tab") {
+                    return;
+                }
+            }
+        }
+        advance();
+    }
     while (peek().kind != TOK_EOF) {
         if (peek(-1).kind == TOK_SEMI) return;
         switch (peek().kind) {
@@ -71,7 +114,7 @@ void BytecodeCompiler::synchronize() {
             case TOK_IDENT: {
                 const string& txt = peek().text;
                 if (isTypeOrFuncKeyword(txt) || isVarKeyword(txt) ||
-                    txt == "struct" || txt == "if" || txt == "check" ||
+                    txt == "struct" || txt == "class" || txt == "if" || txt == "check" ||
                     txt == "while" || txt == "for" || txt == "again" ||
                     txt == "loop" || txt == "return" || txt == "break" ||
                     txt == "continue" || txt == "gout" || txt == "cout" ||
@@ -90,12 +133,28 @@ void BytecodeCompiler::synchronize() {
     }
 }
 
-bool BytecodeCompiler::requireLib(const string& lib_key, const string& display_name, const string& feature_desc, int line) {
+bool BytecodeCompiler::requireLib(const string& lib_key, const string& display_name, const string& feature_desc, const SourceSpan& span) {
     if (!included_libs.count(lib_key)) {
-        reportError(line, "Использование '" + feature_desc + "' запрещено без подключения библиотеки " + display_name + " в начале файла!");
+        reportError(span, "E111",
+                    tr("использование '" + feature_desc + "' запрещено без подключения библиотеки " + display_name + " в начале файла",
+                       "use of '" + feature_desc + "' requires including " + display_name + " at the top of the file"),
+                    tr("Добавьте директиву " + display_name + " в начало файла",
+                       "Add " + display_name + " at the top of the file"));
         return false;
     }
     return true;
+}
+
+bool BytecodeCompiler::requireLib(const string& lib_key, const string& display_name, const string& feature_desc, int line) {
+    uint32_t fid = 0;
+    SourceManager* sm = diag_ ? diag_->sourceManager() : &SourceManager::global();
+    if (!source_filename.empty() && sm) fid = sm->registerFile(source_filename);
+    return requireLib(lib_key, display_name, feature_desc,
+                      SourceSpan(fid, static_cast<uint32_t>(line > 0 ? line : 1), 1, 1));
+}
+
+void BytecodeCompiler::checkBuiltinLibraryRequirement(const string& fn, const SourceSpan& span) {
+    checkBuiltinLibraryRequirement(fn, static_cast<int>(span.line));
 }
 
 void BytecodeCompiler::checkBuiltinLibraryRequirement(const string& fn, int line) {
@@ -140,9 +199,12 @@ void BytecodeCompiler::checkBuiltinLibraryRequirement(const string& fn, int line
              fn == "sys_fps_stabilizer" || fn == "sys_gpu_force_integrated") {
         requireLib("db", "!database!", fn + "()", line);
     }
-    // 6. Проверка !interface!
+    // 6. Проверка !vd++! / !interface! / !vd+!
     else if (fn.find("gui_") == 0 || fn == "surface" || fn == "auto_size_display" ||
              fn == "border_radius_app" || fn == "border-radius-app" ||
+             fn == "blur" || fn == "blur_passes" || fn == "blur_noise" ||
+             fn == "blur_vibrancy" || fn == "blur_tint" || fn == "backdrop_blur" ||
+             fn == "vdpp_info" ||
              fn == "switch_tab" || fn == "switch" ||
              fn == "fullscreen" || fn == "fullscrean" ||
              fn == "set_text" || fn == "get_text" || fn == "set_val" || fn == "get_val" ||
@@ -150,7 +212,7 @@ void BytecodeCompiler::checkBuiltinLibraryRequirement(const string& fn, int line
              fn == "hide" || fn == "show" || fn == "is_checked" ||
              fn == "add_item" || fn == "clear_list" || fn == "get_selected" ||
              fn == "on_timer") {
-        requireLib("gui", "!interface!", fn + "()", line);
+        requireLib("gui", "!vd++! / !interface!", fn + "()", line);
     }
     else if (fn == "bind_synth" || fn == "bind_sound") {
         if (!included_libs.count("gui") && !included_libs.count("audio")) {
@@ -248,11 +310,13 @@ void BytecodeCompiler::checkBuiltinLibraryRequirement(const string& fn, int line
     else if (fn == "mmio_read8" || fn == "mmio_read16" || fn == "mmio_read32" || fn == "mmio_read64" ||
              fn == "mmio_write8" || fn == "mmio_write16" || fn == "mmio_write32" || fn == "mmio_write64" ||
              fn == "io_in8" || fn == "io_in16" || fn == "io_in32" ||
-             fn == "inb" || fn == "inw" || fn == "inl" ||
+             fn == "inb" || fn == "inw" || fn == "inl" || fn == "ind" ||
              fn == "io_out8" || fn == "io_out16" || fn == "io_out32" ||
-             fn == "outb" || fn == "outw" || fn == "outl" ||
+             fn == "outb" || fn == "outw" || fn == "outl" || fn == "outd" || fn == "io_wait" ||
              fn == "memory_barrier" || fn == "read_barrier" || fn == "write_barrier") {
-        requireLib("mmio", "!mmio!", fn + "()", line);
+        if (!included_libs.count("mmio") && !included_libs.count("baremetal") && !included_libs.count("asm")) {
+            requireLib("mmio", "!mmio!", fn + "()", line);
+        }
     }
     // 17. Проверка библиотеки !audio!
     else if (fn == "tone" || fn == "beep" || fn == "synth_play" || fn == "synth" ||
@@ -270,10 +334,14 @@ void BytecodeCompiler::checkBuiltinLibraryRequirement(const string& fn, int line
              fn == "read_cr3" || fn == "write_cr3" ||
              fn == "read_cr4" || fn == "write_cr4" ||
              fn == "read_rflags" || fn == "write_rflags" ||
+             fn == "lgdt" || fn == "lidt" || fn == "ltr" ||
              fn == "invlpg" || fn == "rdtsc" || fn == "pause" || fn == "nop" ||
+             fn == "cpuid" ||
              fn == "cpuid_eax" || fn == "cpuid_ebx" || fn == "cpuid_ecx" || fn == "cpuid_edx" ||
              fn == "asm_run" || fn == "asm_bytes" || fn == "asm_hex" || fn == "asm_machine_hex") {
-        requireLib("asm", "!asm!", fn + "()", line);
+        if (!included_libs.count("asm") && !included_libs.count("baremetal")) {
+            requireLib("asm", "!asm!", fn + "()", line);
+        }
     }
     // 19. Проверка библиотеки !keyboard!
     else if (fn == "kbd_has_key" || fn == "kbd_available" ||
@@ -309,8 +377,13 @@ void BytecodeCompiler::checkBuiltinLibraryRequirement(const string& fn, int line
              fn == "bm_exec" || fn == "cat" || fn == "read_file" ||
              fn == "gui" || fn == "vd" || fn == "vd_desktop" ||
              fn == "mouse_init" || fn == "mouse_x" || fn == "mouse_y" ||
-             fn == "mouse_btn" || fn == "mouse_down" || fn == "mouse_poll" || fn == "mouse_cursor") {
-        requireLib("baremetal", "!baremetal!", fn + "()", line);
+             fn == "mouse_btn" || fn == "mouse_down" || fn == "mouse_poll" || fn == "mouse_cursor" ||
+             fn == "mb_fb_addr" || fn == "mb_fb_width" || fn == "mb_fb_height" ||
+             fn == "mb_fb_pitch" || fn == "mb_fb_bpp" || fn == "mb_mem_kb" ||
+             fn == "alloc_page" || fn == "free_page") {
+        if (!included_libs.count("baremetal") && !included_libs.count("asm")) {
+            requireLib("baremetal", "!baremetal!", fn + "()", line);
+        }
     }
 }
 
@@ -324,7 +397,7 @@ bool BytecodeCompiler::isTypeOrFuncKeyword(const string& s) {
            s == "int8_t" || s == "int16_t" || s == "int32_t" || s == "int64_t" ||
            s == "u8" || s == "u16" || s == "u32" || s == "u64" ||
            s == "i8" || s == "i16" || s == "i32" || s == "i64" ||
-           s == "f32" || s == "f64" || s == "char" || s == "byte" || s == "size_t";
+           s == "f32" || s == "f64" || s == "char" || s == "byte" || s == "size_t" || s == "usize";
 }
 
 bool BytecodeCompiler::isVarKeyword(const string& s) {
@@ -337,7 +410,7 @@ bool BytecodeCompiler::isVarKeyword(const string& s) {
            s == "int8_t" || s == "int16_t" || s == "int32_t" || s == "int64_t" ||
            s == "u8" || s == "u16" || s == "u32" || s == "u64" ||
            s == "i8" || s == "i16" || s == "i32" || s == "i64" ||
-           s == "f32" || s == "f64" || s == "char" || s == "byte" || s == "size_t";
+           s == "f32" || s == "f64" || s == "char" || s == "byte" || s == "size_t" || s == "usize";
 }
 
 void BytecodeCompiler::emitByte(uint8_t b) { code.push_back(b); }

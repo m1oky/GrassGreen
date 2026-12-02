@@ -46,6 +46,7 @@ namespace grass::native {
         std::string name;
         std::string base_name;
         bool is_class = true;
+        bool is_packed = false;
         bool has_vtable = false;
         bool has_destructor = false;
         bool has_explicit_destructor = false;
@@ -99,7 +100,7 @@ namespace grass::native {
         // =====================================================================
 
         // Begin definition of struct or class
-        void begin_struct(const std::string& name);
+        void begin_struct(const std::string& name, bool is_packed = false);
         void begin_class(const std::string& name, const std::string& base_class = "");
 
         // Add field to current struct/class being declared

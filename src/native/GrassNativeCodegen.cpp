@@ -351,8 +351,8 @@ __attribute__((constructor)) static void grass_auto_init_sig(void) {
                                          const std::string& base_name,
                                          NativeCodegenResult& res,
                                          std::string& error) {
-        // Flat Binary emission
-        if (!options_.emit_bin_path.empty() || options_.freestanding) {
+        // Flat Binary emission (skip if user only requested --emit-obj without --emit-bin)
+        if (!options_.emit_bin_path.empty() || (options_.freestanding && options_.emit_obj_path.empty())) {
             std::string bin_target = options_.emit_bin_path.empty() ? (base_name + ".bin") : options_.emit_bin_path;
             res.bin_file_created = bin_target;
             std::string map_file = base_name + ".map";
@@ -369,7 +369,7 @@ __attribute__((constructor)) static void grass_auto_init_sig(void) {
         }
 
         if (options_.abi == TargetABI::Win64 || options_.abi == TargetABI::Cdecl32) {
-            if (!backend::GrassObjWriter::write_coff_obj_file(unit, obj_target, &error)) {
+            if (!backend::GrassObjWriter::write_coff_obj_file(unit, obj_target, &error, !options_.freestanding)) {
                 return false;
             }
         } else {
@@ -394,12 +394,29 @@ __attribute__((constructor)) static void grass_auto_init_sig(void) {
             std::string runtime_c;
             if (!ensure_runtime_c_file(runtime_c, error)) return false;
 
+            bool uses_display = false;
+            for (const auto& s : unit.symbols) {
+                if (s.is_external && s.name.rfind("grass_display_", 0) == 0) {
+                    uses_display = true;
+                    break;
+                }
+            }
+
             std::ostringstream cmd;
-            cmd << "gcc -O2 \"" << obj_path << "\" \"" << runtime_c << "\" -o \"" << exe_path << "\"";
-            if (options_.abi == TargetABI::Win64 || options_.abi == TargetABI::Cdecl32) {
-                cmd << " -lkernel32 -lws2_32 -luser32 -lm";
+            if (uses_display && fs::exists("src/media/GrassDisplay.cpp")) {
+                cmd << "g++ -O2 \"" << obj_path << "\" -x c \"" << runtime_c << "\" -x c++ -DGRASS_DISPLAY_C_EXPORTS -Isrc \"src/media/GrassDisplay.cpp\" -x none -o \"" << exe_path << "\"";
+                if (options_.abi == TargetABI::Win64 || options_.abi == TargetABI::Cdecl32) {
+                    cmd << " -lkernel32 -lws2_32 -luser32 -lgdi32 -ld3d11 -ldxgi -lm";
+                } else {
+                    cmd << " -ldl -pthread -lm";
+                }
             } else {
-                cmd << " -lm";
+                cmd << "gcc -O2 \"" << obj_path << "\" \"" << runtime_c << "\" -o \"" << exe_path << "\"";
+                if (options_.abi == TargetABI::Win64 || options_.abi == TargetABI::Cdecl32) {
+                    cmd << " -lkernel32 -lws2_32 -luser32 -lm";
+                } else {
+                    cmd << " -lm";
+                }
             }
 
             int code = std::system(cmd.str().c_str());
@@ -432,6 +449,47 @@ __attribute__((constructor)) static void grass_auto_init_sig(void) {
 
         if (!backend::GrassObjWriter::write_pe_executable_file(unit, exe_path, &error, entry_point)) {
             return false;
+        }
+
+        // Если нативный .exe импортирует GUI/Runtime функции из grassvm.dll, копируем её рядом с .exe
+        bool needs_vm_dll = false;
+        for (const auto& s : unit.symbols) {
+            if (s.is_external) {
+                if (s.name.rfind("gui_", 0) == 0 || s.name.rfind("g2d_", 0) == 0 ||
+                    s.name.rfind("gfx_", 0) == 0 || s.name.rfind("g3d_", 0) == 0 ||
+                    s.name.rfind("phys_", 0) == 0 || s.name.rfind("vdpp_", 0) == 0 ||
+                    s.name.rfind("grass_display_", 0) == 0 ||
+                    s.name.rfind("obj_", 0) == 0 || s.name.rfind("cam_", 0) == 0 ||
+                    s.name.rfind("light_", 0) == 0 || s.name == "raycast_hit" ||
+                    s.name == "set_text" || s.name == "get_text" ||
+                    s.name == "set_val" || s.name == "set_val_num" || s.name == "get_val" ||
+                    s.name == "surface" || s.name == "grass_float_to_str" ||
+                    s.name == "blur" || s.name == "backdrop_blur" || s.name == "border_radius_app") {
+                    needs_vm_dll = true;
+                    break;
+                }
+            }
+        }
+        if (needs_vm_dll) {
+            std::error_code ec;
+            fs::path out_dir = fs::path(exe_path).parent_path();
+            if (out_dir.empty()) out_dir = fs::current_path();
+            fs::path dst_dll = out_dir / "grassvm.dll";
+            std::vector<fs::path> candidates = { fs::path("bin/grassvm.dll"), fs::path("grassvm.dll") };
+#if defined(_WIN32)
+            char exe_buf[MAX_PATH] = {};
+            if (GetModuleFileNameA(NULL, exe_buf, MAX_PATH) > 0) {
+                candidates.insert(candidates.begin(), fs::path(exe_buf).parent_path() / "grassvm.dll");
+            }
+#endif
+            for (const auto& src_dll : candidates) {
+                if (fs::exists(src_dll, ec)) {
+                    if (!fs::equivalent(src_dll, dst_dll, ec)) {
+                        fs::copy_file(src_dll, dst_dll, fs::copy_options::overwrite_existing, ec);
+                    }
+                    break;
+                }
+            }
         }
         return true;
     }
@@ -523,14 +581,15 @@ __attribute__((constructor)) static void grass_auto_init_sig(void) {
     }
 
     NativeCodegenResult NativeCompiler::compile_source(const std::string& source_code, const std::string& source_path) {
-        Lexer lexer(source_code, source_path);
+        DiagnosticEngine diag(&SourceManager::global(), options_.lang_ru);
+        Lexer lexer(source_code, source_path, &SourceManager::global(), &diag, options_.lang_ru);
         std::vector<GrassToken> tokens = lexer.tokenize();
         GrassImport::ImportStats import_stats;
-        tokens = GrassImport::resolveImports(tokens, source_path, &import_stats);
+        tokens = GrassImport::resolveImports(tokens, source_path, &import_stats, &SourceManager::global(), &diag, options_.lang_ru);
         if (import_stats.has_error) {
             NativeCodegenResult res;
             res.success = false;
-            res.error_message = "Import resolution failed!";
+            res.error_message = diag.formatAll(false, false);
             return res;
         }
         return compile(tokens, source_path);

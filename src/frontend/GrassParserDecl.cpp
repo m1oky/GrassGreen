@@ -11,50 +11,92 @@ using namespace std;
 
 extern std::unordered_map<std::string, GrassStructDef> g_struct_registry;
 
-std::unique_ptr<FunctionDeclAST> GrassParser::parseFunction(const std::string& ret_type, int ret_ptr, const std::string& name) {
-    SourceLocation loc = peek(-1).loc(filename);
+std::unique_ptr<FunctionDeclAST> GrassParser::parseFunction(const std::string& ret_type, int ret_ptr, const std::string& name,
+                                                            const SourceSpan& decl_start, const TypeRef& ret_tref) {
+    SourceSpan name_sp = peek(-1).span;
+    SourceSpan start_sp = decl_start.isValid() ? decl_start : name_sp;
+    SourceSpan end_sp = name_sp;
+
     if (!match(TOK_LPAREN)) {
-        reportError(peek().loc(filename), "Expected '(' after function name '" + name + "'", "Enclose parameters in '(' and ')'");
+        reportError(peek().span, "E105",
+                    tr("ожидалась '(' после имени функции '" + name + "'",
+                       "expected '(' after function name '" + name + "'"),
+                    tr("Заключите параметры в круглые скобки '(' и ')'",
+                       "Enclose parameters in '(' and ')'"));
     }
 
+    bool is_varargs = false;
     std::vector<ParamDecl> params;
     if (!check(TOK_RPAREN) && !isAtEnd()) {
         do {
+            if (match(TOK_ELLIPSIS)) {
+                is_varargs = true;
+                break;
+            }
             std::string ptype = "var";
             int pptr = 0;
-            if (isTypeName(peek().text) || isVarKeyword(peek().text)) {
-                parseTypeSpec(ptype, pptr);
+            TypeRef ptref;
+            if (isTypeStart() || isTypeName(peek().text) || isVarKeyword(peek().text)) {
+                parseTypeSpec(ptype, pptr, &ptref);
             }
             if (peek().kind == TOK_IDENT) {
                 auto ptok = advance();
-                params.emplace_back(ptype, ptok.text, pptr, ptok.loc(filename));
+                SourceSpan pspan = ptref.span.isValid() ? SourceSpan::merge(ptref.span, ptok.span) : ptok.span;
+                params.emplace_back(ptype, ptok.text, pptr, pspan, ptref);
+            } else if (ptype == "void" && pptr == 0 && check(TOK_RPAREN)) {
+                break;
             } else {
-                reportError(peek().loc(filename), "Expected parameter name", "Provide identifier for parameter");
+                reportError(peek().span, "E103",
+                            tr("ожидалось имя параметра функции '" + name + "'",
+                               "expected parameter name"),
+                            tr("Укажите идентификатор параметра",
+                               "Provide identifier for parameter"));
+                if (!check(TOK_COMMA) && !check(TOK_RPAREN) && !isAtEnd()) advance();
             }
         } while (match(TOK_COMMA));
     }
 
-    if (!match(TOK_RPAREN)) {
-        reportError(peek().loc(filename), "Expected ')' after parameter list in function '" + name + "'", "Close parameter list with ')'");
+    if (match(TOK_RPAREN)) {
+        end_sp = peek(-1).span;
+    } else {
+        reportError(missingTokenSpanAfterPrev(), "E105",
+                    tr("ожидалась ')' после списка параметров функции '" + name + "'",
+                       "expected ')' after parameter list in function '" + name + "'"),
+                    tr("Закройте список параметров символом ')'",
+                       "Close parameter list with ')'"));
     }
 
     std::unique_ptr<BlockStmtAST> body = nullptr;
     if (check(TOK_LBRACE)) {
         body = parseBlock();
+        if (body) end_sp = body->span;
     } else if (match(TOK_SEMI)) {
-        // Prototype
+        end_sp = peek(-1).span;
     } else {
-        reportError(peek().loc(filename), "Expected '{' for function body or ';' for declaration", "Provide function body block");
+        reportError(peek().span, "E106",
+                    tr("ожидалась '{' для тела функции или ';' для объявления '" + name + "'",
+                       "expected '{' for function body or ';' for declaration"),
+                    tr("Добавьте тело функции в фигурных скобках '{ ... }'",
+                       "Provide function body block"));
         synchronize();
     }
 
-    return std::make_unique<FunctionDeclAST>(loc, ret_type, ret_ptr, name, std::move(params), std::move(body));
+    SourceSpan full_sp = SourceSpan::merge(start_sp, end_sp);
+    auto fn_node = std::make_unique<FunctionDeclAST>(full_sp, ret_type, ret_ptr, name, std::move(params), std::move(body),
+                                                     false, false, false, false, AccessLevel::Default, ret_tref);
+    fn_node->is_variadic = is_varargs;
+    return fn_node;
 }
 
 std::unique_ptr<FunctionDeclAST> GrassParser::parseConstructor(const std::string& class_name, AccessLevel access) {
-    SourceLocation loc = peek(-1).loc(filename);
+    SourceSpan start_sp = peek(-1).span;
+    SourceSpan end_sp = start_sp;
     if (!match(TOK_LPAREN)) {
-        reportError(peek().loc(filename), "Expected '(' in constructor '" + class_name + "'", "Enclose constructor parameters in '(' and ')'");
+        reportError(peek().span, "E105",
+                    tr("ожидалась '(' в конструкторе '" + class_name + "'",
+                       "expected '(' in constructor '" + class_name + "'"),
+                    tr("Заключите параметры конструктора в '(' и ')'",
+                       "Enclose constructor parameters in '(' and ')'"));
     }
 
     std::vector<ParamDecl> params;
@@ -62,20 +104,31 @@ std::unique_ptr<FunctionDeclAST> GrassParser::parseConstructor(const std::string
         do {
             std::string ptype = "var";
             int pptr = 0;
+            TypeRef ptref;
             if (isTypeName(peek().text) || isVarKeyword(peek().text) ||
                 (peek().kind == TOK_IDENT && (peek(1).kind == TOK_IDENT || peek(1).kind == TOK_STAR || peek(1).kind == TOK_COLON_COLON))) {
-                parseTypeSpec(ptype, pptr);
+                parseTypeSpec(ptype, pptr, &ptref);
             }
             if (peek().kind == TOK_IDENT) {
                 auto ptok = advance();
-                params.emplace_back(ptype, ptok.text, pptr, ptok.loc(filename));
+                SourceSpan pspan = ptref.span.isValid() ? SourceSpan::merge(ptref.span, ptok.span) : ptok.span;
+                params.emplace_back(ptype, ptok.text, pptr, pspan, ptref);
             } else {
-                reportError(peek().loc(filename), "Expected parameter name in constructor '" + class_name + "'", "Provide parameter name");
+                reportError(peek().span, "E103",
+                            tr("ожидалось имя параметра в конструкторе '" + class_name + "'",
+                               "expected parameter name in constructor '" + class_name + "'"),
+                            tr("Укажите имя параметра", "Provide parameter name"));
+                if (!check(TOK_COMMA) && !check(TOK_RPAREN) && !isAtEnd()) advance();
             }
         } while (match(TOK_COMMA));
     }
-    if (!match(TOK_RPAREN)) {
-        reportError(peek().loc(filename), "Expected ')' closing constructor parameter list", "Close with ')'");
+    if (match(TOK_RPAREN)) {
+        end_sp = peek(-1).span;
+    } else {
+        reportError(missingTokenSpanAfterPrev(), "E105",
+                    tr("ожидалась ')' после списка параметров конструктора",
+                       "expected ')' closing constructor parameter list"),
+                    tr("Закройте список параметров символом ')'", "Close with ')'"));
     }
 
     // Optional C++ member initializer list: : field1(val1), field2(val2)
@@ -83,11 +136,14 @@ std::unique_ptr<FunctionDeclAST> GrassParser::parseConstructor(const std::string
     if (match(TOK_COLON)) {
         do {
             if (peek().kind != TOK_IDENT) {
-                reportError(peek().loc(filename), "Expected member name in constructor initializer list", "Specify field name");
+                reportError(peek().span, "E103",
+                            tr("ожидалось имя поля в списке инициализации конструктора",
+                               "expected member name in constructor initializer list"),
+                            tr("Укажите имя поля", "Specify field name"));
                 break;
             }
             MemberInitAST mi;
-            mi.loc = peek().loc(filename);
+            mi.span = peek().span;
             mi.member_name = advance().text;
             if (match(TOK_LPAREN)) {
                 if (!check(TOK_RPAREN) && !isAtEnd()) {
@@ -95,8 +151,14 @@ std::unique_ptr<FunctionDeclAST> GrassParser::parseConstructor(const std::string
                         mi.args.push_back(parseExpression());
                     } while (match(TOK_COMMA));
                 }
-                if (!match(TOK_RPAREN)) {
-                    reportError(peek().loc(filename), "Expected ')' after member initializer for '" + mi.member_name + "'", "Close with ')'");
+                if (match(TOK_RPAREN)) {
+                    mi.span = SourceSpan::merge(mi.span, peek(-1).span);
+                    end_sp = mi.span;
+                } else {
+                    reportError(missingTokenSpanAfterPrev(), "E105",
+                                tr("ожидалась ')' после инициализатора поля '" + mi.member_name + "'",
+                                   "expected ')' after member initializer for '" + mi.member_name + "'"),
+                                tr("Закройте скобку ')'", "Close with ')'"));
                 }
             }
             inits.push_back(std::move(mi));
@@ -106,23 +168,33 @@ std::unique_ptr<FunctionDeclAST> GrassParser::parseConstructor(const std::string
     std::unique_ptr<BlockStmtAST> body = nullptr;
     if (check(TOK_LBRACE)) {
         body = parseBlock();
-    } else if (!match(TOK_SEMI)) {
-        reportError(peek().loc(filename), "Expected '{' for constructor body", "Provide constructor body");
+        if (body) end_sp = body->span;
+    } else if (match(TOK_SEMI)) {
+        end_sp = peek(-1).span;
+    } else {
+        reportError(peek().span, "E106",
+                    tr("ожидалась '{' для тела конструктора '" + class_name + "'",
+                       "expected '{' for constructor body"),
+                    tr("Добавьте тело конструктора", "Provide constructor body"));
         synchronize();
     }
 
-    auto ctor = std::make_unique<FunctionDeclAST>(loc, "void", 0, class_name, std::move(params), std::move(body), true, false, false, true, access);
+    auto ctor = std::make_unique<FunctionDeclAST>(SourceSpan::merge(start_sp, end_sp), "void", 0, class_name,
+                                                  std::move(params), std::move(body), true, false, false, true, access);
     ctor->member_inits = std::move(inits);
     return ctor;
 }
 
 std::unique_ptr<EnumDeclAST> GrassParser::parseEnum() {
-    auto loc = advance().loc(filename); // consume 'enum'
+    SourceSpan start_sp = advance().span; // consume 'enum'
     bool is_scoped = checkIdent("class") || checkIdent("struct");
     if (is_scoped) advance();
 
     if (peek().kind != TOK_IDENT) {
-        reportError(peek().loc(filename), "Expected enum name after 'enum'", "Provide enum identifier");
+        reportError(peek().span, "E103",
+                    tr("ожидалось имя перечисления после 'enum'",
+                       "expected enum name after 'enum'"),
+                    tr("Укажите идентификатор перечисления", "Provide enum identifier"));
         synchronize();
         return nullptr;
     }
@@ -135,7 +207,10 @@ std::unique_ptr<EnumDeclAST> GrassParser::parseEnum() {
     }
 
     if (!match(TOK_LBRACE)) {
-        reportError(peek().loc(filename), "Expected '{' after enum name '" + ename + "'", "Open enum body with '{'");
+        reportError(peek().span, "E106",
+                    tr("ожидалась '{' после имени перечисления '" + ename + "'",
+                       "expected '{' after enum name '" + ename + "'"),
+                    tr("Откройте тело перечисления скобкой '{'", "Open enum body with '{'"));
         synchronize();
         return nullptr;
     }
@@ -145,20 +220,28 @@ std::unique_ptr<EnumDeclAST> GrassParser::parseEnum() {
     while (!check(TOK_RBRACE) && !isAtEnd()) {
         if (match(TOK_COMMA) || match(TOK_SEMI)) continue;
         if (peek().kind != TOK_IDENT) {
-            reportError(peek().loc(filename), "Expected enum constant identifier in '" + ename + "'", "Provide constant name");
+            reportError(peek().span, "E103",
+                        tr("ожидался идентификатор константы в перечислении '" + ename + "'",
+                           "expected enum constant identifier in '" + ename + "'"),
+                        tr("Укажите имя константы", "Provide constant name"));
             synchronize();
             break;
         }
         EnumEntryAST entry;
-        entry.loc = peek().loc(filename);
+        entry.span = peek().span;
         entry.name = advance().text;
         if (match(TOK_ASSIGN)) {
             bool neg = match(TOK_MINUS);
             if (peek().kind == TOK_NUMBER) {
-                int64_t v = static_cast<int64_t>(advance().num_val);
+                GrassToken ntok = advance();
+                int64_t v = static_cast<int64_t>(ntok.num_val);
                 next_val = neg ? -v : v;
+                entry.span = SourceSpan::merge(entry.span, ntok.span);
             } else {
-                reportError(peek().loc(filename), "Expected integer literal in enum initializer", "Assign integer value");
+                reportError(peek().span, "E108",
+                            tr("ожидался целочисленный литерал в инициализаторе перечисления",
+                               "expected integer literal in enum initializer"),
+                            tr("Присвойте целое число", "Assign integer value"));
             }
         }
         entry.value = next_val;
@@ -167,30 +250,43 @@ std::unique_ptr<EnumDeclAST> GrassParser::parseEnum() {
         match(TOK_COMMA);
     }
 
-    if (!match(TOK_RBRACE)) {
-        reportError(peek().loc(filename), "Expected '}' closing enum '" + ename + "'", "Close enum with '}'");
+    SourceSpan end_sp = start_sp;
+    if (match(TOK_RBRACE)) {
+        end_sp = peek(-1).span;
+    } else {
+        reportError(missingTokenSpanAfterPrev(), "E106",
+                    tr("ожидалась '}' в конце перечисления '" + ename + "'",
+                       "expected '}' closing enum '" + ename + "'"),
+                    tr("Закройте перечисление скобкой '}'", "Close enum with '}'"));
     }
-    match(TOK_SEMI);
-    return std::make_unique<EnumDeclAST>(loc, ename, is_scoped, std::move(entries));
+    if (match(TOK_SEMI)) end_sp = peek(-1).span;
+    return std::make_unique<EnumDeclAST>(SourceSpan::merge(start_sp, end_sp), ename, is_scoped, std::move(entries));
 }
 
 static bool isDeclModifierToken(const std::string& t) {
     return t == "public" || t == "private" || t == "protected" ||
            t == "final" || t == "abstract" || t == "static" ||
-           t == "virtual" || t == "override" || t == "export" || t == "inline";
+           t == "virtual" || t == "override" || t == "export" || t == "inline" ||
+           t == "extern";
 }
 
-std::unique_ptr<StructDeclAST> GrassParser::parseStruct() {
-    auto loc = advance().loc(filename);
+std::unique_ptr<StructDeclAST> GrassParser::parseStruct(bool is_packed) {
+    SourceSpan start_sp = advance().span;
     if (peek().kind != TOK_IDENT) {
-        reportError(peek().loc(filename), "Expected struct name after 'struct'", "Provide struct identifier");
+        reportError(peek().span, "E103",
+                    tr("ожидалось имя структуры после 'struct'",
+                       "expected struct name after 'struct'"),
+                    tr("Укажите имя структуры", "Provide struct identifier"));
         synchronize();
         return nullptr;
     }
     std::string sname = advance().text;
     custom_types.insert(sname);
     if (!match(TOK_LBRACE)) {
-        reportError(peek().loc(filename), "Expected '{' after struct name", "Open struct body with '{'");
+        reportError(peek().span, "E106",
+                    tr("ожидалась '{' после имени структуры '" + sname + "'",
+                       "expected '{' after struct name"),
+                    tr("Откройте тело структуры скобкой '{'", "Open struct body with '{'"));
         synchronize();
         return nullptr;
     }
@@ -209,7 +305,10 @@ std::unique_ptr<StructDeclAST> GrassParser::parseStruct() {
         }
         AccessLevel m_acc = cur_access;
         bool m_fin = false, m_virt = false, m_stat = false, m_over = false;
+        SourceSpan mod_start = peek().span;
+        bool has_mod = false;
         while (peek().kind == TOK_IDENT && isDeclModifierToken(peek().text)) {
+            has_mod = true;
             std::string mod = advance().text;
             if (mod == "public") m_acc = AccessLevel::Public;
             else if (mod == "private") m_acc = AccessLevel::Private;
@@ -220,15 +319,19 @@ std::unique_ptr<StructDeclAST> GrassParser::parseStruct() {
             else if (mod == "override") m_over = true;
         }
         if (match(TOK_TILDE)) {
-            SourceLocation dloc = peek(-1).loc(filename);
+            SourceSpan dspan = peek(-1).span;
             if (peek().kind != TOK_IDENT) {
-                reportError(peek().loc(filename), "Expected struct name after '~'", "Declare destructor as ~" + sname + "()");
+                reportError(peek().span, "E103",
+                            tr("ожидалось имя структуры после '~'",
+                               "expected struct name after '~'"),
+                            tr("Объявите деструктор как ~" + sname + "()",
+                               "Declare destructor as ~" + sname + "()"));
                 synchronize();
                 continue;
             }
             std::string dname = advance().text;
-            auto dtor = parseFunction("void", 0, "~" + dname);
-            dtor->loc = dloc;
+            auto dtor = parseFunction("void", 0, "~" + dname, dspan);
+            dtor->span = SourceSpan::merge(dspan, dtor->span);
             dtor->is_method = true;
             dtor->is_destructor = true;
             dtor->access = m_acc;
@@ -243,14 +346,17 @@ std::unique_ptr<StructDeclAST> GrassParser::parseStruct() {
             continue;
         }
         if (checkIdent("fn")) {
-            advance();
+            SourceSpan fn_kw_sp = advance().span;
             if (peek().kind != TOK_IDENT) {
-                reportError(peek().loc(filename), "Expected method name after 'fn' in struct", "Provide method identifier");
+                reportError(peek().span, "E103",
+                            tr("ожидалось имя метода после 'fn' в структуре '" + sname + "'",
+                               "expected method name after 'fn' in struct"),
+                            tr("Укажите идентификатор метода", "Provide method identifier"));
                 synchronize();
                 continue;
             }
             std::string fname = advance().text;
-            auto fn = parseFunction("auto", 0, fname);
+            auto fn = parseFunction("auto", 0, fname, has_mod ? mod_start : fn_kw_sp);
             fn->is_method = true;
             fn->is_virtual = m_virt;
             fn->is_final = m_fin;
@@ -261,25 +367,30 @@ std::unique_ptr<StructDeclAST> GrassParser::parseStruct() {
             continue;
         }
         if (peek().kind == TOK_IDENT && (peek(1).kind == TOK_COLON || peek(1).kind == TOK_ASSIGN)) {
-            std::string fname = advance().text;
+            GrassToken ftok = advance();
+            std::string fname = ftok.text;
             advance(); // ':' or '='
             std::string tname;
             int ptr = 0;
-            parseTypeSpec(tname, ptr);
-            fields.emplace_back(tname, fname, ptr, peek(-1).loc(filename), m_acc, m_fin, m_stat);
+            TypeRef tref;
+            parseTypeSpec(tname, ptr, &tref);
+            SourceSpan fspan = SourceSpan::merge(ftok.span, tref.span);
+            fields.emplace_back(tname, fname, ptr, fspan, m_acc, m_fin, m_stat, tref);
             match(TOK_COMMA);
             match(TOK_SEMI);
             continue;
         }
-        if (isTypeName(peek().text) ||
-            (peek().kind == TOK_IDENT && (peek(1).kind == TOK_IDENT || peek(1).kind == TOK_STAR || peek(1).kind == TOK_COLON_COLON))) {
+        if (isTypeStart()) {
+            SourceSpan type_start = has_mod ? mod_start : peek().span;
             std::string tname;
             int ptr = 0;
-            parseTypeSpec(tname, ptr);
+            TypeRef tref;
+            parseTypeSpec(tname, ptr, &tref);
             if (peek().kind == TOK_IDENT) {
-                std::string fname = advance().text;
+                GrassToken ntok = advance();
+                std::string fname = ntok.text;
                 if (check(TOK_LPAREN)) {
-                    auto fn = parseFunction(tname, ptr, fname);
+                    auto fn = parseFunction(tname, ptr, fname, type_start, tref);
                     fn->is_method = true;
                     fn->is_virtual = m_virt;
                     fn->is_final = m_fin;
@@ -288,61 +399,58 @@ std::unique_ptr<StructDeclAST> GrassParser::parseStruct() {
                     fn->access = m_acc;
                     methods.push_back(std::move(fn));
                 } else {
-                    std::string cur_fname = fname;
-                    SourceLocation cur_floc = peek(-1).loc(filename);
-                    int cur_ptr = ptr;
-                    while (true) {
-                        bool has_field_init = false;
-                        if (match(TOK_ASSIGN)) {
-                            has_field_init = true;
-                            parseExpression();
-                        }
-                        fields.emplace_back(tname, cur_fname, cur_ptr, cur_floc, m_acc, m_fin, m_stat, has_field_init);
-                        if (!match(TOK_COMMA)) break;
-                        int item_ptr = 0;
-                        while (match(TOK_STAR)) item_ptr++;
-                        cur_ptr = (item_ptr > 0) ? item_ptr : ptr;
-                        if (peek().kind != TOK_IDENT) {
-                            reportError(peek().loc(filename), "Expected field name after ',' in struct", "Provide valid identifier");
-                            break;
-                        }
-                        cur_floc = peek().loc(filename);
-                        cur_fname = advance().text;
+                    SourceSpan fspan = SourceSpan::merge(type_start, ntok.span);
+                    if (match(TOK_ASSIGN)) {
+                        auto def_expr = parseExpression();
+                        if (def_expr) fspan = SourceSpan::merge(fspan, def_expr->span);
                     }
-                    match(TOK_SEMI);
+                    if (match(TOK_SEMI)) fspan = SourceSpan::merge(fspan, peek(-1).span);
+                    fields.emplace_back(tname, fname, ptr, fspan, m_acc, m_fin, m_stat, tref);
                 }
             } else {
-                reportError(peek().loc(filename), "Expected field or method name in struct", "Provide valid identifier");
+                reportError(peek().span, "E103",
+                            tr("ожидалось имя поля или метода в структуре '" + sname + "'",
+                               "expected field or method name in struct"),
+                            tr("Укажите корректный идентификатор", "Provide valid identifier"));
                 synchronize();
             }
         } else {
-            reportError(peek().loc(filename), "Unexpected token '" + peek().text + "' in struct body", "Declare field or method");
+            reportError(peek().span, "E101",
+                        tr("непредвиденный токен '" + peek().text + "' в теле структуры '" + sname + "'",
+                           "unexpected token '" + peek().text + "' in struct body"),
+                        tr("Объявите поле или метод", "Declare field or method"));
             synchronize();
         }
     }
 
-    if (!match(TOK_RBRACE)) {
-        reportError(peek().loc(filename), "Expected '}' at end of struct definition", "Close struct definition with '}'");
+    SourceSpan end_sp = start_sp;
+    if (match(TOK_RBRACE)) {
+        end_sp = peek(-1).span;
+    } else {
+        reportError(missingTokenSpanAfterPrev(), "E106",
+                    tr("ожидалась '}' в конце определения структуры '" + sname + "'",
+                       "expected '}' at end of struct definition"),
+                    tr("Закройте определение структуры скобкой '}'",
+                       "Close struct definition with '}'"));
     }
-    match(TOK_SEMI);
+    if (match(TOK_SEMI)) end_sp = peek(-1).span;
 
-    return std::make_unique<StructDeclAST>(loc, sname, std::move(fields), std::move(methods));
+    return std::make_unique<StructDeclAST>(SourceSpan::merge(start_sp, end_sp), sname, std::move(fields), std::move(methods), is_packed);
 }
 
-std::unique_ptr<ClassDeclAST> GrassParser::parseClass(bool is_final_prefix) {
-    auto loc = advance().loc(filename);
+std::unique_ptr<ClassDeclAST> GrassParser::parseClass() {
+    SourceSpan start_sp = advance().span;
     if (peek().kind != TOK_IDENT) {
-        reportError(peek().loc(filename), "Expected class name after 'class'", "Provide class name");
+        reportError(peek().span, "E103",
+                    tr("ожидалось имя класса после 'class'",
+                       "expected class name after 'class'"),
+                    tr("Укажите имя класса", "Provide class name"));
         synchronize();
         return nullptr;
     }
     std::string cname = advance().text;
     custom_types.insert(cname);
-    bool is_fin = is_final_prefix;
-    if (checkIdent("final")) {
-        is_fin = true;
-        advance();
-    }
+    if (checkIdent("final")) advance();
     std::string base_class;
     if (match(TOK_COLON)) {
         if (checkIdent("public") || checkIdent("private") || checkIdent("protected")) {
@@ -351,14 +459,22 @@ std::unique_ptr<ClassDeclAST> GrassParser::parseClass(bool is_final_prefix) {
         if (peek().kind == TOK_IDENT) {
             base_class = advance().text;
         } else {
-            reportError(peek().loc(filename), "Expected base class name after ':'", "Provide inherited class name");
+            reportError(peek().span, "E103",
+                        tr("ожидалось имя базового класса после ':'",
+                           "expected base class name after ':'"),
+                        tr("Укажите имя наследуемого класса",
+                           "Provide inherited class name"));
         }
     } else if (checkIdent("extends")) {
         advance();
         if (peek().kind == TOK_IDENT) {
             base_class = advance().text;
         } else {
-            reportError(peek().loc(filename), "Expected base class name after 'extends'", "Provide inherited class name");
+            reportError(peek().span, "E103",
+                        tr("ожидалось имя базового класса после 'extends'",
+                           "expected base class name after 'extends'"),
+                        tr("Укажите имя наследуемого класса",
+                           "Provide inherited class name"));
         }
     }
     if (checkIdent("implements")) {
@@ -370,7 +486,10 @@ std::unique_ptr<ClassDeclAST> GrassParser::parseClass(bool is_final_prefix) {
     }
 
     if (!match(TOK_LBRACE)) {
-        reportError(peek().loc(filename), "Expected '{' after class name", "Open class body with '{'");
+        reportError(peek().span, "E106",
+                    tr("ожидалась '{' после имени класса '" + cname + "'",
+                       "expected '{' after class name"),
+                    tr("Откройте тело класса скобкой '{'", "Open class body with '{'"));
         synchronize();
         return nullptr;
     }
@@ -389,7 +508,10 @@ std::unique_ptr<ClassDeclAST> GrassParser::parseClass(bool is_final_prefix) {
         }
         AccessLevel m_acc = cur_access;
         bool m_fin = false, m_virt = false, m_stat = false, m_over = false;
+        SourceSpan mod_start = peek().span;
+        bool has_mod = false;
         while (peek().kind == TOK_IDENT && isDeclModifierToken(peek().text)) {
+            has_mod = true;
             std::string mod = advance().text;
             if (mod == "public") m_acc = AccessLevel::Public;
             else if (mod == "private") m_acc = AccessLevel::Private;
@@ -400,15 +522,19 @@ std::unique_ptr<ClassDeclAST> GrassParser::parseClass(bool is_final_prefix) {
             else if (mod == "override") m_over = true;
         }
         if (match(TOK_TILDE)) {
-            SourceLocation dloc = peek(-1).loc(filename);
+            SourceSpan dspan = peek(-1).span;
             if (peek().kind != TOK_IDENT) {
-                reportError(peek().loc(filename), "Expected class name after '~'", "Declare destructor as ~" + cname + "()");
+                reportError(peek().span, "E103",
+                            tr("ожидалось имя класса после '~'",
+                               "expected class name after '~'"),
+                            tr("Объявите деструктор как ~" + cname + "()",
+                               "Declare destructor as ~" + cname + "()"));
                 synchronize();
                 continue;
             }
             std::string dname = advance().text;
-            auto dtor = parseFunction("void", 0, "~" + dname);
-            dtor->loc = dloc;
+            auto dtor = parseFunction("void", 0, "~" + dname, dspan);
+            dtor->span = SourceSpan::merge(dspan, dtor->span);
             dtor->is_method = true;
             dtor->is_destructor = true;
             dtor->access = m_acc;
@@ -423,14 +549,17 @@ std::unique_ptr<ClassDeclAST> GrassParser::parseClass(bool is_final_prefix) {
             continue;
         }
         if (checkIdent("fn")) {
-            advance();
+            SourceSpan fn_kw_sp = advance().span;
             if (peek().kind != TOK_IDENT) {
-                reportError(peek().loc(filename), "Expected method name after 'fn' in class", "Provide method identifier");
+                reportError(peek().span, "E103",
+                            tr("ожидалось имя метода после 'fn' в классе '" + cname + "'",
+                               "expected method name after 'fn' in class"),
+                            tr("Укажите идентификатор метода", "Provide method identifier"));
                 synchronize();
                 continue;
             }
             std::string fname = advance().text;
-            auto fn = parseFunction("auto", 0, fname);
+            auto fn = parseFunction("auto", 0, fname, has_mod ? mod_start : fn_kw_sp);
             fn->is_method = true;
             fn->is_virtual = m_virt;
             fn->is_final = m_fin;
@@ -441,25 +570,30 @@ std::unique_ptr<ClassDeclAST> GrassParser::parseClass(bool is_final_prefix) {
             continue;
         }
         if (peek().kind == TOK_IDENT && (peek(1).kind == TOK_COLON || peek(1).kind == TOK_ASSIGN)) {
-            std::string fname = advance().text;
+            GrassToken ftok = advance();
+            std::string fname = ftok.text;
             advance(); // ':' or '='
             std::string tname;
             int ptr = 0;
-            parseTypeSpec(tname, ptr);
-            fields.emplace_back(tname, fname, ptr, peek(-1).loc(filename), m_acc, m_fin, m_stat);
+            TypeRef tref;
+            parseTypeSpec(tname, ptr, &tref);
+            SourceSpan fspan = SourceSpan::merge(ftok.span, tref.span);
+            fields.emplace_back(tname, fname, ptr, fspan, m_acc, m_fin, m_stat, tref);
             match(TOK_COMMA);
             match(TOK_SEMI);
             continue;
         }
-        if (isTypeName(peek().text) ||
-            (peek().kind == TOK_IDENT && (peek(1).kind == TOK_IDENT || peek(1).kind == TOK_STAR || peek(1).kind == TOK_COLON_COLON))) {
+        if (isTypeStart() || isTypeName(peek().text)) {
+            SourceSpan type_start = has_mod ? mod_start : peek().span;
             std::string tname;
             int ptr = 0;
-            parseTypeSpec(tname, ptr);
+            TypeRef tref;
+            parseTypeSpec(tname, ptr, &tref);
             if (peek().kind == TOK_IDENT) {
-                std::string fname = advance().text;
+                GrassToken ntok = advance();
+                std::string fname = ntok.text;
                 if (check(TOK_LPAREN)) {
-                    auto fn = parseFunction(tname, ptr, fname);
+                    auto fn = parseFunction(tname, ptr, fname, type_start, tref);
                     fn->is_method = true;
                     fn->is_virtual = m_virt;
                     fn->is_final = m_fin;
@@ -468,107 +602,131 @@ std::unique_ptr<ClassDeclAST> GrassParser::parseClass(bool is_final_prefix) {
                     fn->access = m_acc;
                     methods.push_back(std::move(fn));
                 } else {
-                    std::string cur_fname = fname;
-                    SourceLocation cur_floc = peek(-1).loc(filename);
-                    int cur_ptr = ptr;
-                    while (true) {
-                        bool has_field_init = false;
-                        if (match(TOK_ASSIGN)) {
-                            has_field_init = true;
-                            parseExpression();
-                        }
-                        fields.emplace_back(tname, cur_fname, cur_ptr, cur_floc, m_acc, m_fin, m_stat, has_field_init);
-                        if (!match(TOK_COMMA)) break;
-                        int item_ptr = 0;
-                        while (match(TOK_STAR)) item_ptr++;
-                        cur_ptr = (item_ptr > 0) ? item_ptr : ptr;
-                        if (peek().kind != TOK_IDENT) {
-                            reportError(peek().loc(filename), "Expected field name after ',' in struct", "Provide valid identifier");
-                            break;
-                        }
-                        cur_floc = peek().loc(filename);
-                        cur_fname = advance().text;
+                    SourceSpan fspan = SourceSpan::merge(type_start, ntok.span);
+                    if (match(TOK_ASSIGN)) {
+                        auto def_expr = parseExpression();
+                        if (def_expr) fspan = SourceSpan::merge(fspan, def_expr->span);
                     }
-                    match(TOK_SEMI);
+                    if (match(TOK_SEMI)) fspan = SourceSpan::merge(fspan, peek(-1).span);
+                    fields.emplace_back(tname, fname, ptr, fspan, m_acc, m_fin, m_stat, tref);
                 }
             } else {
-                reportError(peek().loc(filename), "Expected field or method name in class", "Provide valid identifier");
+                reportError(peek().span, "E103",
+                            tr("ожидалось имя поля или метода в классе '" + cname + "'",
+                               "expected field or method name in class"),
+                            tr("Укажите корректный идентификатор", "Provide valid identifier"));
                 synchronize();
             }
         } else {
-            reportError(peek().loc(filename), "Unexpected token '" + peek().text + "' in class body", "Declare field or method");
+            reportError(peek().span, "E101",
+                        tr("непредвиденный токен '" + peek().text + "' в теле класса '" + cname + "'",
+                           "unexpected token '" + peek().text + "' in class body"),
+                        tr("Объявите поле или метод", "Declare field or method"));
             synchronize();
         }
     }
 
-    if (!match(TOK_RBRACE)) {
-        reportError(peek().loc(filename), "Expected '}' at end of class definition", "Close class definition with '}'");
+    SourceSpan end_sp = start_sp;
+    if (match(TOK_RBRACE)) {
+        end_sp = peek(-1).span;
+    } else {
+        reportError(missingTokenSpanAfterPrev(), "E106",
+                    tr("ожидалась '}' в конце определения класса '" + cname + "'",
+                       "expected '}' at end of class definition"),
+                    tr("Закройте определение класса скобкой '}'",
+                       "Close class definition with '}'"));
     }
-    match(TOK_SEMI);
+    if (match(TOK_SEMI)) end_sp = peek(-1).span;
 
-    return std::make_unique<ClassDeclAST>(loc, cname, base_class, std::move(fields), std::move(methods), is_fin);
+    return std::make_unique<ClassDeclAST>(SourceSpan::merge(start_sp, end_sp), cname, base_class, std::move(fields), std::move(methods));
 }
 
 std::unique_ptr<ModuleDeclAST> GrassParser::parseModule() {
-    auto loc = advance().loc(filename);
+    SourceSpan start_sp = advance().span;
     if (peek().kind != TOK_IDENT) {
-        reportError(peek().loc(filename), "Expected module name after 'module'", "Provide module name");
+        reportError(peek().span, "E103",
+                    tr("ожидалось имя модуля после 'module'",
+                       "expected module name after 'module'"),
+                    tr("Укажите имя модуля", "Provide module name"));
         synchronize();
         return nullptr;
     }
     std::string mname = advance().text;
     if (!match(TOK_LBRACE)) {
-        reportError(peek().loc(filename), "Expected '{' after module name", "Open module body with '{'");
+        reportError(peek().span, "E106",
+                    tr("ожидалась '{' после имени модуля '" + mname + "'",
+                       "expected '{' after module name"),
+                    tr("Откройте тело модуля скобкой '{'", "Open module body with '{'"));
         synchronize();
         return nullptr;
     }
 
-    auto mod = std::make_unique<ModuleDeclAST>(loc, mname);
+    auto mod = std::make_unique<ModuleDeclAST>(start_sp, mname);
 
     while (!check(TOK_RBRACE) && !isAtEnd()) {
         if (match(TOK_SEMI)) continue;
-        bool saw_final = false;
         while (peek().kind == TOK_IDENT && isDeclModifierToken(peek().text) &&
                !checkIdent("struct") && !checkIdent("class") && !checkIdent("enum")) {
-            if (peek().text == "final") saw_final = true;
             advance();
         }
         if (checkIdent("struct")) {
             auto st = parseStruct();
             if (st) mod->structs.push_back(std::move(st));
         } else if (checkIdent("class")) {
-            auto cls = parseClass(saw_final);
+            auto cls = parseClass();
             if (cls) mod->classes.push_back(std::move(cls));
         } else if (checkIdent("enum")) {
             auto en = parseEnum();
             if (en) mod->enums.push_back(std::move(en));
-        } else if (isTypeName(peek().text)) {
+        } else if (isTypeStart()) {
+            SourceSpan type_start = peek().span;
             std::string tname;
             int ptr = 0;
-            parseTypeSpec(tname, ptr);
+            TypeRef tref;
+            parseTypeSpec(tname, ptr, &tref);
             if (peek().kind == TOK_IDENT && peek(1).kind == TOK_LPAREN) {
                 std::string fname = advance().text;
-                mod->functions.push_back(parseFunction(tname, ptr, fname));
+                mod->functions.push_back(parseFunction(tname, ptr, fname, type_start, tref));
             } else {
-                reportError(peek().loc(filename), "Expected function declaration in module", "Only functions, structs, and classes are allowed inside modules");
+                reportError(peek().span, "E101",
+                            tr("ожидалось объявление функции в модуле",
+                               "expected function declaration in module"),
+                            tr("Внутри модуля допускаются только функции, структуры, классы и перечисления",
+                               "Only functions, structs, and classes are allowed inside modules"));
                 synchronize();
             }
         } else {
-            reportError(peek().loc(filename), "Unexpected token in module", "Only declarations allowed inside module");
+            reportError(peek().span, "E101",
+                        tr("непредвиденный токен '" + peek().text + "' в модуле",
+                           "unexpected token in module"),
+                        tr("Внутри модуля допускаются только объявления",
+                           "Only declarations allowed inside module"));
             synchronize();
         }
     }
 
-    if (!match(TOK_RBRACE)) {
-        reportError(peek().loc(filename), "Expected '}' to close module", "Close module definition with '}'");
+    SourceSpan end_sp = start_sp;
+    if (match(TOK_RBRACE)) {
+        end_sp = peek(-1).span;
+    } else {
+        reportError(missingTokenSpanAfterPrev(), "E106",
+                    tr("ожидалась '}' для закрытия модуля '" + mname + "'",
+                       "expected '}' to close module"),
+                    tr("Закройте определение модуля скобкой '}'",
+                       "Close module definition with '}'"));
     }
+    mod->span = SourceSpan::merge(start_sp, end_sp);
     return mod;
 }
 
 std::unique_ptr<NamespaceDeclAST> GrassParser::parseNamespace() {
-    auto loc = advance().loc(filename); // consume 'namespace'
+    SourceSpan start_sp = advance().span; // consume 'namespace'
     if (peek().kind != TOK_IDENT) {
-        reportError(peek().loc(filename), "Expected namespace name after 'namespace'", "Provide namespace identifier");
+        reportError(peek().span, "E103",
+                    tr("ожидалось имя пространства имён после 'namespace'",
+                       "expected namespace name after 'namespace'"),
+                    tr("Укажите идентификатор пространства имён",
+                       "Provide namespace identifier"));
         synchronize();
         return nullptr;
     }
@@ -577,12 +735,19 @@ std::unique_ptr<NamespaceDeclAST> GrassParser::parseNamespace() {
         if (peek().kind == TOK_IDENT) {
             ns_name += "::" + advance().text;
         } else {
-            reportError(peek().loc(filename), "Expected identifier after '::'", "Provide identifier");
+            reportError(peek().span, "E103",
+                        tr("ожидался идентификатор после '::'",
+                           "expected identifier after '::'"),
+                        tr("Укажите идентификатор", "Provide identifier"));
             break;
         }
     }
     if (!match(TOK_LBRACE)) {
-        reportError(peek().loc(filename), "Expected '{' after namespace name", "Open namespace body with '{'");
+        reportError(peek().span, "E106",
+                    tr("ожидалась '{' после имени пространства имён '" + ns_name + "'",
+                       "expected '{' after namespace name"),
+                    tr("Откройте тело пространства имён скобкой '{'",
+                       "Open namespace body with '{'"));
         synchronize();
         return nullptr;
     }
@@ -592,10 +757,66 @@ std::unique_ptr<NamespaceDeclAST> GrassParser::parseNamespace() {
 
     while (!check(TOK_RBRACE) && !isAtEnd()) {
         if (match(TOK_SEMI)) continue;
-        bool saw_final = false;
-        while (peek().kind == TOK_IDENT && isDeclModifierToken(peek().text)) {
-            if (peek().text == "final") saw_final = true;
-            advance();
+        SourceSpan mod_start = peek().span;
+        bool has_mod = false;
+        bool mod_extern_c = false;
+        bool mod_export_c = false;
+        bool mod_packed = false;
+        while (peek().kind == TOK_IDENT) {
+            if (peek().text == "extern") {
+                has_mod = true;
+                advance();
+                if (check(TOK_STRING) && peek().text == "C") {
+                    advance();
+                    mod_extern_c = true;
+                } else {
+                    mod_extern_c = true;
+                }
+            } else if (peek().text == "export") {
+                has_mod = true;
+                advance();
+                if (check(TOK_STRING) && peek().text == "C") {
+                    advance();
+                    mod_export_c = true;
+                }
+            } else if (peek().text == "packed" && peek(1).kind == TOK_IDENT && peek(1).text == "struct") {
+                has_mod = true;
+                advance();
+                mod_packed = true;
+            } else if (isDeclModifierToken(peek().text)) {
+                has_mod = true;
+                advance();
+            } else {
+                break;
+            }
+        }
+        if (mod_extern_c && match(TOK_LBRACE)) {
+            while (!check(TOK_RBRACE) && !isAtEnd()) {
+                if (match(TOK_SEMI)) continue;
+                if (isTypeStart()) {
+                    SourceSpan ts = peek().span;
+                    std::string tn; int pd = 0; TypeRef tr;
+                    parseTypeSpec(tn, pd, &tr);
+                    if (peek().kind == TOK_IDENT && peek(1).kind == TOK_LPAREN) {
+                        std::string fname = advance().text;
+                        auto fn = parseFunction(tn, pd, fname, ts, tr);
+                        if (fn) { fn->is_extern_c = true; decls.push_back(std::move(fn)); }
+                    } else if (peek().kind == TOK_IDENT) {
+                        auto stmt = parseVarDecl(tn, pd, false, ts, tr);
+                        if (stmt && stmt->node_kind == NodeKind::VarDeclStmt) {
+                            static_cast<VarDeclStmtAST*>(stmt.get())->is_extern_c = true;
+                        }
+                        if (stmt) stmts.push_back(std::move(stmt));
+                    } else {
+                        synchronize();
+                    }
+                } else {
+                    synchronize();
+                    if (!check(TOK_RBRACE) && !isAtEnd()) advance();
+                }
+            }
+            match(TOK_RBRACE);
+            continue;
         }
         if (peek().kind == TOK_NAMESPACE || checkIdent("namespace")) {
             auto inner_ns = parseNamespace();
@@ -604,10 +825,10 @@ std::unique_ptr<NamespaceDeclAST> GrassParser::parseNamespace() {
             auto u = parseUsing();
             if (u) decls.push_back(std::move(u));
         } else if (checkIdent("struct")) {
-            auto st = parseStruct();
+            auto st = parseStruct(mod_packed);
             if (st) decls.push_back(std::move(st));
         } else if (checkIdent("class")) {
-            auto cls = parseClass(saw_final);
+            auto cls = parseClass();
             if (cls) decls.push_back(std::move(cls));
         } else if (checkIdent("enum")) {
             auto en = parseEnum();
@@ -616,26 +837,44 @@ std::unique_ptr<NamespaceDeclAST> GrassParser::parseNamespace() {
             auto mod = parseModule();
             if (mod) decls.push_back(std::move(mod));
         } else if (checkIdent("fn")) {
+            SourceSpan fn_sp = has_mod ? mod_start : peek().span;
             advance();
-            std::string fname = advance().text;
-            auto fn = parseFunction("auto", 0, fname);
-            if (fn) decls.push_back(std::move(fn));
+            std::string fname = (peek().kind == TOK_IDENT) ? advance().text : "";
+            auto fn = parseFunction("auto", 0, fname, fn_sp);
+            if (fn) {
+                fn->is_extern_c = mod_extern_c;
+                fn->is_export_c = mod_export_c;
+                decls.push_back(std::move(fn));
+            }
         } else {
             bool is_type = isTypeStart();
             if (is_type) {
+                SourceSpan type_start = has_mod ? mod_start : peek().span;
                 std::string type_name;
                 int ptr_depth = 0;
-                parseTypeSpec(type_name, ptr_depth);
+                TypeRef tref;
+                parseTypeSpec(type_name, ptr_depth, &tref);
 
                 if (peek().kind == TOK_IDENT && peek(1).kind == TOK_LPAREN) {
                     std::string fname = advance().text;
-                    auto fn = parseFunction(type_name, ptr_depth, fname);
-                    if (fn) decls.push_back(std::move(fn));
+                    auto fn = parseFunction(type_name, ptr_depth, fname, type_start, tref);
+                    if (fn) {
+                        fn->is_extern_c = mod_extern_c;
+                        fn->is_export_c = mod_export_c;
+                        decls.push_back(std::move(fn));
+                    }
                 } else if (peek().kind == TOK_IDENT) {
-                    auto stmt = parseVarDecl(type_name, ptr_depth, false, saw_final);
+                    auto stmt = parseVarDecl(type_name, ptr_depth, false, type_start, tref);
+                    if (stmt && stmt->node_kind == NodeKind::VarDeclStmt) {
+                        static_cast<VarDeclStmtAST*>(stmt.get())->is_extern_c = mod_extern_c;
+                    }
                     if (stmt) stmts.push_back(std::move(stmt));
                 } else {
-                    reportError(peek().loc(filename), "Expected identifier after type '" + type_name + "'", "Provide variable or function name");
+                    reportError(peek().span, "E103",
+                                tr("ожидался идентификатор после типа '" + type_name + "'",
+                                   "expected identifier after type '" + type_name + "'"),
+                                tr("Укажите имя переменной или функции",
+                                   "Provide variable or function name"));
                     synchronize();
                 }
             } else {
@@ -645,43 +884,69 @@ std::unique_ptr<NamespaceDeclAST> GrassParser::parseNamespace() {
         }
     }
 
-    if (!match(TOK_RBRACE)) {
-        reportError(peek().loc(filename), "Expected '}' at end of namespace", "Close namespace with '}'");
+    SourceSpan end_sp = start_sp;
+    if (match(TOK_RBRACE)) {
+        end_sp = peek(-1).span;
+    } else {
+        reportError(missingTokenSpanAfterPrev(), "E106",
+                    tr("ожидалась '}' в конце пространства имён '" + ns_name + "'",
+                       "expected '}' at end of namespace"),
+                    tr("Закройте пространство имён скобкой '}'",
+                       "Close namespace with '}'"));
     }
-    match(TOK_SEMI);
+    if (match(TOK_SEMI)) end_sp = peek(-1).span;
 
-    return std::make_unique<NamespaceDeclAST>(loc, ns_name, std::move(decls), std::move(stmts));
+    return std::make_unique<NamespaceDeclAST>(SourceSpan::merge(start_sp, end_sp), ns_name, std::move(decls), std::move(stmts));
 }
 
 std::unique_ptr<UsingDeclAST> GrassParser::parseUsing() {
-    auto loc = advance().loc(filename); // consume 'using'
+    SourceSpan start_sp = advance().span; // consume 'using'
     bool is_ns = false;
     if (peek().kind == TOK_NAMESPACE || checkIdent("namespace")) {
         advance();
         is_ns = true;
     }
     if (peek().kind != TOK_IDENT) {
-        reportError(peek().loc(filename), "Expected identifier after 'using'", "Specify namespace or symbol");
+        reportError(peek().span, "E103",
+                    tr("ожидался идентификатор после 'using'",
+                       "expected identifier after 'using'"),
+                    tr("Укажите пространство имён или символ",
+                       "Specify namespace or symbol"));
         synchronize();
         return nullptr;
     }
-    std::string path = advance().text;
+    GrassToken ptok = advance();
+    SourceSpan end_sp = ptok.span;
+    std::string path = ptok.text;
     while (match(TOK_COLON_COLON)) {
         if (peek().kind == TOK_IDENT) {
-            path += "::" + advance().text;
+            GrassToken part = advance();
+            path += "::" + part.text;
+            end_sp = part.span;
         } else {
-            reportError(peek().loc(filename), "Expected identifier after '::'", "Provide identifier");
+            reportError(peek().span, "E103",
+                        tr("ожидался идентификатор после '::'",
+                           "expected identifier after '::'"),
+                        tr("Укажите идентификатор", "Provide identifier"));
             break;
         }
     }
-    if (!match(TOK_SEMI)) {
-        reportError(peek().loc(filename), "Expected ';' after using declaration", "Terminate with ';'");
+    if (match(TOK_SEMI)) {
+        end_sp = peek(-1).span;
+    } else {
+        reportError(missingTokenSpanAfterPrev(), "E104",
+                    tr("ожидалась точка с запятой ';' после директивы using",
+                       "expected ';' after using declaration"),
+                    tr("Завершите директиву символом ';'", "Terminate with ';'"));
     }
-    return std::make_unique<UsingDeclAST>(loc, path, is_ns);
+    return std::make_unique<UsingDeclAST>(SourceSpan::merge(start_sp, end_sp), path, is_ns);
 }
 
 std::unique_ptr<ProgramAST> GrassParser::parseProgram() {
-    auto program = std::make_unique<ProgramAST>(SourceLocation(filename, 1, 1));
+    uint32_t fid = (!tokens.empty() && tokens[0].span.file_id != 0)
+                       ? tokens[0].span.file_id
+                       : (sm_ && !filename.empty() ? sm_->registerFile(filename) : 0);
+    auto program = std::make_unique<ProgramAST>(SourceSpan(fid, 1, 1, 1));
 
     // Pre-register custom type names so forward references and OOP types parse cleanly
     for (size_t ti = 0; ti + 1 < tokens.size(); ++ti) {
@@ -705,13 +970,20 @@ std::unique_ptr<ProgramAST> GrassParser::parseProgram() {
             continue;
         }
         if (peek().kind == TOK_RBRACE) {
-            reportError(peek().loc(filename), "Unexpected closing brace '}'", "Check matching braces");
+            reportError(peek().span, "E106",
+                        tr("непредвиденная закрывающая фигурная скобка '}'",
+                           "unexpected closing brace '}'"),
+                        tr("Проверьте парность фигурных скобок '{' и '}'",
+                           "Check matching braces"));
             advance();
             continue;
         }
         if (peek().kind == TOK_LIB) {
             std::string lib = advance().text;
             program->included_libs.push_back(lib);
+            if (lib == "!vd++!" || lib == "!VD++!") {
+                program->uses_vdpp = true;
+            }
             if (lib == "!GrassWeb!" || lib == "!GREEN_WWW1!") {
                 while (!isAtEnd()) advance();
                 break;
@@ -724,11 +996,66 @@ std::unique_ptr<ProgramAST> GrassParser::parseProgram() {
             continue;
         }
 
+        size_t before = cur;
         try {
-            bool saw_final = false;
-            while (peek().kind == TOK_IDENT && isDeclModifierToken(peek().text)) {
-                if (peek().text == "final") saw_final = true;
-                advance();
+            SourceSpan mod_start = peek().span;
+            bool has_mod = false;
+            bool mod_extern_c = false;
+            bool mod_export_c = false;
+            bool mod_packed = false;
+            while (peek().kind == TOK_IDENT) {
+                if (peek().text == "extern") {
+                    has_mod = true;
+                    advance();
+                    if (check(TOK_STRING) && peek().text == "C") {
+                        advance();
+                    }
+                    mod_extern_c = true;
+                } else if (peek().text == "export") {
+                    has_mod = true;
+                    advance();
+                    if (check(TOK_STRING) && peek().text == "C") {
+                        advance();
+                        mod_export_c = true;
+                    }
+                } else if (peek().text == "packed" && peek(1).kind == TOK_IDENT && peek(1).text == "struct") {
+                    has_mod = true;
+                    advance();
+                    mod_packed = true;
+                } else if (isDeclModifierToken(peek().text)) {
+                    has_mod = true;
+                    advance();
+                } else {
+                    break;
+                }
+            }
+            if (mod_extern_c && match(TOK_LBRACE)) {
+                while (!check(TOK_RBRACE) && !isAtEnd()) {
+                    if (match(TOK_SEMI)) continue;
+                    if (isTypeStart()) {
+                        SourceSpan ts = peek().span;
+                        std::string tn; int pd = 0; TypeRef tr;
+                        parseTypeSpec(tn, pd, &tr);
+                        if (peek().kind == TOK_IDENT && peek(1).kind == TOK_LPAREN) {
+                            std::string fname = advance().text;
+                            auto fn = parseFunction(tn, pd, fname, ts, tr);
+                            if (fn) { fn->is_extern_c = true; program->declarations.push_back(std::move(fn)); }
+                        } else if (peek().kind == TOK_IDENT) {
+                            auto stmt = parseVarDecl(tn, pd, false, ts, tr);
+                            if (stmt && stmt->node_kind == NodeKind::VarDeclStmt) {
+                                static_cast<VarDeclStmtAST*>(stmt.get())->is_extern_c = true;
+                            }
+                            if (stmt) program->statements.push_back(std::move(stmt));
+                        } else {
+                            synchronize();
+                        }
+                    } else {
+                        synchronize();
+                        if (!check(TOK_RBRACE) && !isAtEnd()) advance();
+                    }
+                }
+                match(TOK_RBRACE);
+                continue;
             }
             if (peek().kind == TOK_NAMESPACE || checkIdent("namespace")) {
                 auto ns = parseNamespace();
@@ -737,10 +1064,10 @@ std::unique_ptr<ProgramAST> GrassParser::parseProgram() {
                 auto u = parseUsing();
                 if (u) program->declarations.push_back(std::move(u));
             } else if (checkIdent("struct")) {
-                auto st = parseStruct();
+                auto st = parseStruct(mod_packed);
                 if (st) program->declarations.push_back(std::move(st));
             } else if (checkIdent("class")) {
-                auto cls = parseClass(saw_final);
+                auto cls = parseClass();
                 if (cls) program->declarations.push_back(std::move(cls));
             } else if (checkIdent("enum")) {
                 auto en = parseEnum();
@@ -749,26 +1076,52 @@ std::unique_ptr<ProgramAST> GrassParser::parseProgram() {
                 auto mod = parseModule();
                 if (mod) program->declarations.push_back(std::move(mod));
             } else if (checkIdent("fn") || checkIdent("fun")) {
+                SourceSpan fn_sp = has_mod ? mod_start : peek().span;
                 advance();
-                std::string fname = advance().text;
-                auto fn = parseFunction("auto", 0, fname);
-                if (fn) program->declarations.push_back(std::move(fn));
+                if (peek().kind != TOK_IDENT) {
+                    reportError(peek().span, "E103",
+                                tr("ожидалось имя функции после 'fn'",
+                                   "expected function name after 'fn'"),
+                                tr("Укажите идентификатор функции", "Provide function identifier"));
+                    synchronize();
+                } else {
+                    std::string fname = advance().text;
+                    auto fn = parseFunction("auto", 0, fname, fn_sp);
+                    if (fn) {
+                        fn->is_extern_c = mod_extern_c;
+                        fn->is_export_c = mod_export_c;
+                        program->declarations.push_back(std::move(fn));
+                    }
+                }
             } else {
                 bool is_type = isTypeStart();
                 if (is_type) {
+                    SourceSpan type_start = has_mod ? mod_start : peek().span;
                     std::string type_name;
                     int ptr_depth = 0;
-                    parseTypeSpec(type_name, ptr_depth);
+                    TypeRef tref;
+                    parseTypeSpec(type_name, ptr_depth, &tref);
 
                     if (peek().kind == TOK_IDENT && peek(1).kind == TOK_LPAREN) {
                         std::string fname = advance().text;
-                        auto fn = parseFunction(type_name, ptr_depth, fname);
-                        if (fn) program->declarations.push_back(std::move(fn));
+                        auto fn = parseFunction(type_name, ptr_depth, fname, type_start, tref);
+                        if (fn) {
+                            fn->is_extern_c = mod_extern_c;
+                            fn->is_export_c = mod_export_c;
+                            program->declarations.push_back(std::move(fn));
+                        }
                     } else if (peek().kind == TOK_IDENT) {
-                        auto stmt = parseVarDecl(type_name, ptr_depth, false, saw_final);
+                        auto stmt = parseVarDecl(type_name, ptr_depth, false, type_start, tref);
+                        if (stmt && stmt->node_kind == NodeKind::VarDeclStmt) {
+                            static_cast<VarDeclStmtAST*>(stmt.get())->is_extern_c = mod_extern_c;
+                        }
                         if (stmt) program->statements.push_back(std::move(stmt));
                     } else {
-                        reportError(peek().loc(filename), "Expected identifier after type '" + type_name + "'", "Provide variable or function name");
+                        reportError(peek().span, "E103",
+                                    tr("ожидался идентификатор после типа '" + type_name + "'",
+                                       "expected identifier after type '" + type_name + "'"),
+                                    tr("Укажите имя переменной или функции",
+                                       "Provide variable or function name"));
                         synchronize();
                     }
                 } else {
@@ -778,6 +1131,9 @@ std::unique_ptr<ProgramAST> GrassParser::parseProgram() {
             }
         } catch (...) {
             synchronize();
+        }
+        if (cur == before && !isAtEnd()) {
+            advance();
         }
     }
 

@@ -1,0 +1,27 @@
+# `!database!` Library — GSE Database Engine (`.gdb` Files, v5.0)
+
+- `!database!` — Required header on the first line of every `.gdb` database file.
+- `db_open(path)` — Opens and loads a `.gdb` database file (e.g. `db_open("storage.gdb")`).
+- `db_save(path)` — Saves all in-memory keys and tables back to disk as `.gdb`.
+- `db_autosave(1/0)` — Enables automatic disk persistence on every key mutation.
+- `db_backup(path)` — Creates a `.bak` backup copy of the database.
+- `db_export_json(path)` — Exports the entire database to standard `.json`.
+- `table(name)` / `end-table` — Defines a named section/table inside the database (e.g. `table(network)` or `table(users)`).
+- `db_set(key, value)` — Inserts or updates a key-value entry.
+- `db_get(key)` — Retrieves a key's value from the database.
+- `db_del(key)` — Deletes a key from the database and clears it from cache.
+- `db_has(key)` — Returns `1` if `key` exists, `0` otherwise.
+- `db_inc(key, amount)` — Increments a numeric key by `amount`.
+- `db_dec(key, amount)` — Decrements a numeric key by `amount`.
+- `db_clear()` — Clears the entire in-memory database.
+- `last_log(auto)` — Captures the current system date/time into `last_log()`.
+- `auth_token_hash(auto)` — Generates a unique 64-bit session hash.
+- `db_hash(str)` — Converts a string or password into a one-way cryptographic hash (`gg_...`).
+- `db_encrypt(key)` — Encrypts a key's value using XOR-HEX encoding.
+- `db_decrypt(key)` — Decrypts a protected key back to plaintext.
+- `user_uuid()` — Returns the profile's unique identifier.
+- `user_role()` — Profile access role (`user`, `moderator`, `admin`, `developer`).
+- `sys_cpu_threads()` — Allocated CPU threads for the task.
+- `sys_window_mode()` — Window mode (`windowed`, `borderless`, `fullscreen`).
+- `net_dns_server()` — Custom DNS server (e.g. `1.1.1.1`).
+- `net_mtu_size()` — Network tunnel MTU size.

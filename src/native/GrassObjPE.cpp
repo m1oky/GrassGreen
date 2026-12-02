@@ -199,9 +199,8 @@ namespace grass::backend {
             "memset", "memcpy", "memmove", "memcmp",
             "strlen", "strcmp", "strncmp", "strcpy", "strncpy", "strcat",
             "sprintf", "snprintf", "fprintf", "fputs",
-            "sin", "cos", "tan", "sqrt", "pow", "floor", "ceil", "fabs", "abs", "round",
-            "atoi", "atof", "atol", "strtoll", "strtoull",
-            "rand", "srand", "time", "system", "remove", "_strdup"
+            "sin", "cos", "tan", "sqrt", "pow", "floor", "ceil", "fabs",
+            "abs", "labs", "llabs", "atoi", "atof", "atol", "strtoll", "strtoull"
         };
         if (crt_syms.find(s) != crt_syms.end()) return "msvcrt.dll";
 
@@ -223,28 +222,27 @@ namespace grass::backend {
             "mouse_poll", "mouse_cursor",
             "get_date", "get_time_str", "memory_usit", "memory_free", "memory_clean",
             "fs_mkdir", "fs_is_dir", "fs_size", "fs_copy", "fs_list", "fs_read", "fs_write", "fs_exists", "fs_remove",
-            "inw", "inl", "outw", "outl", "inb", "outb",
+            "inw", "inl", "ind", "outw", "outl", "outd", "inb", "outb", "io_wait",
+            "alloc_page", "free_page", "mb_fb_addr", "mb_fb_width", "mb_fb_height", "mb_fb_pitch", "mb_fb_bpp", "mb_mem_kb",
+            "cpuid", "lgdt", "lidt", "ltr", "nop", "pause", "rdtsc", "invlpg",
             "memory_barrier", "read_barrier", "write_barrier",
-            "surface", "auto_size_display", "set_text", "get_text", "set_val", "get_val",
+            "surface", "auto_size_display", "set_text", "get_text", "set_val", "set_val_num", "get_val",
             "set_color", "set_bg", "set_visible", "is_checked", "add_item", "clear_list",
             "get_selected", "switch_tab", "fullscreen", "web_start", "web_compile",
-            "grass_native_thread_spawn", "grass_native_thread_id",
-            "clock_ms", "now_ms", "sleep_ms", "timestamp", "start_time", "stop_time", "conclus_time",
-            "discor", "lerp", "int_to_str", "gout_flush", "exists",
-            "contains", "substr", "replace", "streq", "strdup", "stoi", "stod", "to_upper", "to_lower"
+            "vdpp_info", "blur", "blur_passes", "blur_noise", "blur_vibrancy", "blur_tint",
+            "backdrop_blur", "border_radius_app",
+            "obj_pos", "obj_rot", "obj_scale", "obj_color", "obj_visible",
+            "cam_pos", "cam_look", "cam_fov", "light_pos", "light_color", "raycast_hit",
+            "grass_native_thread_spawn", "grass_native_thread_id"
         };
-        if (s.rfind("grass_", 0) == 0 || s.rfind("vec_", 0) == 0 ||
-            s.rfind("str_", 0) == 0 || s.rfind("fs_", 0) == 0 ||
-            s.rfind("time_", 0) == 0 || s.rfind("mutex_", 0) == 0 ||
-            s.rfind("thread_", 0) == 0 || s.rfind("ffi_", 0) == 0 ||
-            s.rfind("memory_", 0) == 0 || s.rfind("mem_", 0) == 0 ||
-            s.rfind("g2d_", 0) == 0 || s.rfind("gfx_", 0) == 0 ||
+        if (s.rfind("g2d_", 0) == 0 || s.rfind("gfx_", 0) == 0 ||
             s.rfind("g3d_", 0) == 0 || s.rfind("phys_", 0) == 0 ||
             s.rfind("v3_", 0) == 0 || s.rfind("m4_", 0) == 0 ||
             s.rfind("hw_", 0) == 0 || s.rfind("json_", 0) == 0 ||
             s.rfind("proc_", 0) == 0 || s.rfind("tg_", 0) == 0 ||
             s.rfind("lang_", 0) == 0 || s.rfind("gui_", 0) == 0 ||
-            s.rfind("mmio_", 0) == 0 || vm_dll_syms.find(s) != vm_dll_syms.end()) {
+            s.rfind("mmio_", 0) == 0 || s.rfind("grass_display_", 0) == 0 ||
+            vm_dll_syms.find(s) != vm_dll_syms.end()) {
             return "grassvm.dll";
         }
 

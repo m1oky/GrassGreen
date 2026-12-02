@@ -37,13 +37,13 @@ namespace grass::native {
         return class_name + "_" + method_name;
     }
 
-    void GrassNativeOOP::begin_struct(const std::string& name) {
+    void GrassNativeOOP::begin_struct(const std::string& name, bool is_packed) {
         is_building_ = true;
         current_class_ = OOPClassDef{};
         current_class_.name = name;
         current_class_.is_class = false;
+        current_class_.is_packed = is_packed;
         current_class_.has_vtable = false;
-        current_class_.ir_struct_type = module_.context.get_struct_type(name, {}, {});
     }
 
     void GrassNativeOOP::begin_class(const std::string& name, const std::string& base_class) {
@@ -52,7 +52,6 @@ namespace grass::native {
         current_class_.name = name;
         current_class_.base_name = base_class;
         current_class_.is_class = true;
-        current_class_.ir_struct_type = module_.context.get_struct_type(name, {}, {});
 
         if (!base_class.empty()) {
             auto b_it = classes_.find(base_class);
@@ -87,8 +86,13 @@ namespace grass::native {
         OOPField f;
         f.name = field_name;
         f.type = field_type;
-        f.alignment = memory_->get_type_alignment(field_type);
-        f.size = memory_->get_type_size(field_type);
+        if (field_type && field_type->is_pointer() && module_.arch == backend::TargetArch::X86_32) {
+            f.alignment = current_class_.is_packed ? 1 : 4;
+            f.size = 4;
+        } else {
+            f.alignment = current_class_.is_packed ? 1 : memory_->get_type_alignment(field_type);
+            f.size = memory_->get_type_size(field_type);
+        }
         f.is_inherited = false;
         current_class_.field_indices[field_name] = current_class_.fields.size();
         current_class_.fields.push_back(f);
@@ -99,8 +103,7 @@ namespace grass::native {
                                     const std::vector<ir::IRType*>& param_types,
                                     const std::vector<std::string>& param_names,
                                     bool is_virtual,
-                                    bool is_override,
-                                    bool is_static) {
+                                    bool is_override) {
         if (!is_building_) return;
         OOPMethod m;
         m.name = method_name;
@@ -108,8 +111,7 @@ namespace grass::native {
         m.return_type = return_type ? return_type : module_.context.get_void_type();
         m.param_types = param_types;
         m.param_names = param_names;
-        m.is_static = is_static;
-        m.is_virtual = is_static ? false : (is_virtual || is_override);
+        m.is_virtual = is_virtual || is_override;
         m.is_override = is_override;
 
         if (m.is_virtual) {
@@ -185,26 +187,30 @@ namespace grass::native {
             }
         }
 
-        // Calculate layout offsets taking alignment into account
+        // Calculate layout offsets taking alignment (or packed = 1) into account
         uint64_t cur_offset = 0;
         uint64_t max_align = 1;
 
         for (auto& f : current_class_.fields) {
-            uint64_t a = f.alignment > 0 ? f.alignment : memory_->get_type_alignment(f.type);
+            uint64_t a = current_class_.is_packed ? 1 : (f.alignment > 0 ? f.alignment : memory_->get_type_alignment(f.type));
             uint64_t sz = f.size > 0 ? f.size : memory_->get_type_size(f.type);
-            if (a > max_align) max_align = a;
+            if (!current_class_.is_packed && a > max_align) max_align = a;
 
-            cur_offset = (cur_offset + a - 1) & ~(a - 1);
+            if (!current_class_.is_packed && a > 1) {
+                cur_offset = (cur_offset + a - 1) & ~(a - 1);
+            }
             f.offset = cur_offset;
             f.size = sz;
             f.alignment = a;
             cur_offset += sz;
         }
 
-        uint64_t total = (cur_offset + max_align - 1) & ~(max_align - 1);
-        if (total == 0) total = max_align;
+        uint64_t total = current_class_.is_packed
+            ? cur_offset
+            : ((cur_offset + max_align - 1) & ~(max_align - 1));
+        if (total == 0) total = current_class_.is_packed ? 0 : max_align;
         current_class_.total_size = total;
-        current_class_.alignment = max_align;
+        current_class_.alignment = current_class_.is_packed ? 1 : max_align;
 
         // Check transitive destructor requirement from base class or struct fields
         if (!current_class_.has_destructor && !current_class_.base_name.empty()) {
@@ -234,28 +240,18 @@ namespace grass::native {
             current_class_.methods.push_back(m);
         }
 
-        // Populate IR struct type (reusing forward-declared struct type if present)
-        ir::IRType* st = current_class_.ir_struct_type;
-        if (!st) {
-            std::vector<ir::IRType*> f_types;
-            std::vector<std::string> f_names;
-            for (const auto& f : current_class_.fields) {
-                f_types.push_back(f.type);
-                f_names.push_back(f.name);
-            }
-            st = module_.context.get_struct_type(current_class_.name, f_types, f_names);
-        } else {
-            st->struct_fields.clear();
-            for (const auto& f : current_class_.fields) {
-                ir::StructField sf;
-                sf.name = f.name;
-                sf.type = f.type;
-                sf.offset = f.offset;
-                st->struct_fields.push_back(sf);
-            }
+        // Build IR struct type
+        std::vector<ir::IRType*> f_types;
+        std::vector<std::string> f_names;
+        for (const auto& f : current_class_.fields) {
+            f_types.push_back(f.type);
+            f_names.push_back(f.name);
         }
+
+        ir::IRType* st = module_.context.get_struct_type(current_class_.name, f_types, f_names, current_class_.is_packed);
         st->cached_size = total;
-        st->cached_align = max_align;
+        st->cached_align = current_class_.alignment;
+        st->is_packed = current_class_.is_packed;
         for (size_t i = 0; i < current_class_.fields.size(); ++i) {
             if (i < st->struct_fields.size()) {
                 st->struct_fields[i].offset = current_class_.fields[i].offset;
@@ -269,9 +265,6 @@ namespace grass::native {
     }
 
     const OOPClassDef* GrassNativeOOP::get_class(const std::string& name) const {
-        if (is_building_ && current_class_.name == name) {
-            return &current_class_;
-        }
         auto it = classes_.find(name);
         if (it != classes_.end()) {
             return &it->second;
@@ -280,7 +273,7 @@ namespace grass::native {
     }
 
     bool GrassNativeOOP::has_class(const std::string& name) const {
-        return (is_building_ && current_class_.name == name) || classes_.find(name) != classes_.end();
+        return classes_.find(name) != classes_.end();
     }
 
     ir::ValueId GrassNativeOOP::emit_field_gep(ir::IRBuilder& builder,
@@ -333,10 +326,8 @@ namespace grass::native {
         if (!md) return nullptr;
 
         ir::IRFunction* fn = module_.create_function(md->mangled_name, md->return_type);
-        if (!md->is_static) {
-            ir::IRType* this_type = module_.context.get_ptr_type(cd->ir_struct_type);
-            fn->add_argument("this", this_type);
-        }
+        ir::IRType* this_type = module_.context.get_ptr_type(cd->ir_struct_type);
+        fn->add_argument("this", this_type);
 
         for (size_t i = 0; i < md->param_types.size(); ++i) {
             std::string pname = (i < md->param_names.size() && !md->param_names[i].empty())
@@ -357,10 +348,6 @@ namespace grass::native {
         if (!cd) return ir::kInvalidValueId;
         const OOPMethod* md = cd->find_method(method_name);
         if (!md) return ir::kInvalidValueId;
-
-        if (md->is_static) {
-            return builder.create_call(md->mangled_name, md->return_type, user_args, name);
-        }
 
         if (md->is_virtual) {
             return emit_call_virtual(builder, instance_ptr, class_name, method_name, user_args, name);

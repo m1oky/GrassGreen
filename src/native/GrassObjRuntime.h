@@ -20,6 +20,12 @@ namespace grass::backend {
         void append_function(const std::string& name,
                              const std::vector<uint8_t>& code,
                              const std::vector<RelocEntry>& rels);
+        bool is_extern_c_declared(const std::string& name) const {
+            for (const auto& s : unit.symbols) {
+                if (s.is_external && s.is_extern_c && s.name == name) return true;
+            }
+            return false;
+        }
     };
 
     void inject_win64_rt_io(Win64RuntimeCtx& ctx);

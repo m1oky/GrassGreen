@@ -20,6 +20,7 @@
 #include "runtime/GrassFsys.h"
 #include "runtime/GrassTg.h"
 #include "media/Grass2DGraphics.h"
+#include "media/GrassDisplay.h"
 #include "media/GrassMath3D.h"
 #include "media/GrassGfx3D.h"
 #include "media/GrassPhysics.h"
@@ -47,6 +48,114 @@
 using namespace std;
 
 bool GrassVM::callBuiltinMedia(const std::string& fn, uint8_t argc, std::vector<GrassValue>& args) {
+                    auto extractDispPtr = [](const GrassValue& v) -> void* {
+                        if (v.is_ptr()) {
+                            GrassVMPtr* p = v.asPtr();
+                            if (!p) return nullptr;
+                            if (p->raw) return reinterpret_cast<void*>(p->raw + p->raw_off);
+                            if (p->struct_inst && p->struct_inst->data) return reinterpret_cast<void*>(p->struct_inst->data);
+                            return nullptr;
+                        }
+                        if (v.is_num()) {
+                            double d = v.toNumber();
+                            if (d <= 0.0) return nullptr;
+                            return reinterpret_cast<void*>(static_cast<uintptr_t>(static_cast<uint64_t>(d)));
+                        }
+                        return nullptr;
+                    };
+
+                    // ===== БИБЛИОТЕКА !display! =====
+                    if (fn.rfind("display.", 0) == 0) {
+                        if (fn == "display.init" && argc >= 2) {
+                            int32_t w = (int32_t)args[0].toNumber();
+                            int32_t h = (int32_t)args[1].toNumber();
+                            std::string title = (argc >= 3) ? args[2].toString() : "GrassGreen Display";
+                            push(GrassValue::Bool(GrassDisplay::init(w, h, title.c_str())));
+                        }
+                        else if (fn == "display.attach" && argc >= 4) {
+                            void* lfb = extractDispPtr(args[0]);
+                            void* backbuf = extractDispPtr(args[1]);
+                            int32_t w = (int32_t)args[2].toNumber();
+                            int32_t h = (int32_t)args[3].toNumber();
+                            int32_t pitch = (argc >= 5) ? (int32_t)args[4].toNumber() : 0;
+                            push(GrassValue::Bool(GrassDisplay::attach(lfb, backbuf, w, h, pitch)));
+                        }
+                        else if (fn == "display.width") {
+                            push(GrassValue::Num((double)GrassDisplay::width()));
+                        }
+                        else if (fn == "display.height") {
+                            push(GrassValue::Num((double)GrassDisplay::height()));
+                        }
+                        else if (fn == "display.rgb" && argc >= 3) {
+                            uint32_t c = GrassDisplay::rgb((int32_t)args[0].toNumber(), (int32_t)args[1].toNumber(), (int32_t)args[2].toNumber());
+                            push(GrassValue::Num((double)c));
+                        }
+                        else if (fn == "display.rgba" && argc >= 4) {
+                            uint32_t c = GrassDisplay::rgba((int32_t)args[0].toNumber(), (int32_t)args[1].toNumber(), (int32_t)args[2].toNumber(), (int32_t)args[3].toNumber());
+                            push(GrassValue::Num((double)c));
+                        }
+                        else if (fn == "display.clear" && argc >= 1) {
+                            GrassDisplay::clear((uint32_t)(uint64_t)args[0].toNumber());
+                            push(GrassValue::Num(0.0));
+                        }
+                        else if (fn == "display.pixel" && argc >= 3) {
+                            GrassDisplay::pixel((int32_t)args[0].toNumber(), (int32_t)args[1].toNumber(), (uint32_t)(uint64_t)args[2].toNumber());
+                            push(GrassValue::Num(0.0));
+                        }
+                        else if (fn == "display.get_pixel" && argc >= 2) {
+                            uint32_t c = GrassDisplay::get_pixel((int32_t)args[0].toNumber(), (int32_t)args[1].toNumber());
+                            push(GrassValue::Num((double)c));
+                        }
+                        else if (fn == "display.rect" && argc >= 5) {
+                            GrassDisplay::rect((int32_t)args[0].toNumber(), (int32_t)args[1].toNumber(), (int32_t)args[2].toNumber(), (int32_t)args[3].toNumber(), (uint32_t)(uint64_t)args[4].toNumber());
+                            push(GrassValue::Num(0.0));
+                        }
+                        else if (fn == "display.box" && argc >= 5) {
+                            GrassDisplay::box((int32_t)args[0].toNumber(), (int32_t)args[1].toNumber(), (int32_t)args[2].toNumber(), (int32_t)args[3].toNumber(), (uint32_t)(uint64_t)args[4].toNumber());
+                            push(GrassValue::Num(0.0));
+                        }
+                        else if (fn == "display.line" && argc >= 5) {
+                            GrassDisplay::line((int32_t)args[0].toNumber(), (int32_t)args[1].toNumber(), (int32_t)args[2].toNumber(), (int32_t)args[3].toNumber(), (uint32_t)(uint64_t)args[4].toNumber());
+                            push(GrassValue::Num(0.0));
+                        }
+                        else if (fn == "display.text" && argc >= 4) {
+                            std::string s = args[2].toString();
+                            GrassDisplay::text((int32_t)args[0].toNumber(), (int32_t)args[1].toNumber(), s.c_str(), (uint32_t)(uint64_t)args[3].toNumber());
+                            push(GrassValue::Num(0.0));
+                        }
+                        else if (fn == "display.blit" && argc >= 5) {
+                            void* src = extractDispPtr(args[0]);
+                            push(GrassValue::Bool(GrassDisplay::blit(src, (int32_t)args[1].toNumber(), (int32_t)args[2].toNumber(), (int32_t)args[3].toNumber(), (int32_t)args[4].toNumber())));
+                        }
+                        else if (fn == "display.grab" && argc >= 5) {
+                            void* dst = extractDispPtr(args[0]);
+                            push(GrassValue::Bool(GrassDisplay::grab(dst, (int32_t)args[1].toNumber(), (int32_t)args[2].toNumber(), (int32_t)args[3].toNumber(), (int32_t)args[4].toNumber())));
+                        }
+                        else if (fn == "display.copy" && argc >= 6) {
+                            GrassDisplay::copy((int32_t)args[0].toNumber(), (int32_t)args[1].toNumber(), (int32_t)args[2].toNumber(), (int32_t)args[3].toNumber(), (int32_t)args[4].toNumber(), (int32_t)args[5].toNumber());
+                            push(GrassValue::Num(0.0));
+                        }
+                        else if (fn == "display.show") {
+                            GrassDisplay::show();
+                            push(GrassValue::Num(0.0));
+                        }
+                        else if (fn == "display.show_rect" && argc >= 4) {
+                            GrassDisplay::show_rect((int32_t)args[0].toNumber(), (int32_t)args[1].toNumber(), (int32_t)args[2].toNumber(), (int32_t)args[3].toNumber());
+                            push(GrassValue::Num(0.0));
+                        }
+                        else if (fn == "display.open") {
+                            push(GrassValue::Bool(GrassDisplay::is_open()));
+                        }
+                        else if (fn == "display.close") {
+                            GrassDisplay::close();
+                            push(GrassValue::Num(0.0));
+                        }
+                        else {
+                            return false;
+                        }
+                        return true;
+                    }
+
                     // ===== БИБЛИОТЕКА !2DGraphics! =====
                     if (fn == "gfx_init" && argc >= 3) {
                         std::string title = args[0].toString();
@@ -825,6 +934,39 @@ bool GrassVM::callBuiltinMedia(const std::string& fn, uint8_t argc, std::vector<
                         GrassGUI::exec_command(args[0].toString());
                         push(GrassValue::Num(1.0));
                     }
+                    else if (fn == "gui_set_renderer" && argc >= 1) {
+                        GrassGUI::set_renderer_kind(args[0].toString());
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "vdpp_info") {
+                        push(GrassValue::Str(GrassGUI::get_active_renderer_name()));
+                    }
+                    else if (fn == "blur" && argc >= 1) {
+                        GrassGUI::set_window_blur((float)args[0].toNumber());
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "blur_passes" && argc >= 1) {
+                        GrassGUI::set_window_blur_passes((int)args[0].toNumber());
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "blur_noise" && argc >= 1) {
+                        GrassGUI::set_window_blur_noise((float)args[0].toNumber());
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "blur_vibrancy" && argc >= 1) {
+                        GrassGUI::set_window_blur_vibrancy((float)args[0].toNumber());
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "blur_tint" && argc >= 1) {
+                        std::string arg_str = args[0].toString();
+                        if (argc >= 2) arg_str += ", " + args[1].toString();
+                        GrassGUI::set_window_blur_tint(arg_str);
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "backdrop_blur" && argc >= 1) {
+                        GrassGUI::exec_command("backdrop-blur(" + args[0].toString() + ")");
+                        push(GrassValue::Num(1.0));
+                    }
                     else if (fn == "gui_get" && argc >= 1) { push(GrassValue::Str(GrassGUI::get_input_value(args[0].toString()))); }
                     else if (fn == "gui_set" && argc >= 2) { GrassGUI::set_variable(args[0].toString(), args[1].toString()); push(GrassValue::Num(1.0)); }
                     else if (fn == "gui_show") {
@@ -884,6 +1026,55 @@ bool GrassVM::callBuiltinMedia(const std::string& fn, uint8_t argc, std::vector<
                     }
                     else if (fn == "get_selected" && argc >= 1) {
                         push(GrassValue::Str(GrassGUI::get_list_selected(args[0].toString())));
+                    }
+                    else if (fn == "gui_mouse_x") {
+                        push(GrassValue::Num((double)GrassGUI::mouse_x()));
+                    }
+                    else if (fn == "gui_mouse_y") {
+                        push(GrassValue::Num((double)GrassGUI::mouse_y()));
+                    }
+                    else if (fn == "obj_pos" && argc >= 4) {
+                        GrassGUI::obj_pos(args[0].toString(), args[1].toNumber(), args[2].toNumber(), args[3].toNumber());
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "obj_rot" && argc >= 4) {
+                        GrassGUI::obj_rot(args[0].toString(), args[1].toNumber(), args[2].toNumber(), args[3].toNumber());
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "obj_scale" && argc >= 4) {
+                        GrassGUI::obj_scale(args[0].toString(), args[1].toNumber(), args[2].toNumber(), args[3].toNumber());
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "obj_color" && argc >= 2) {
+                        GrassGUI::obj_color(args[0].toString(), args[1].toString());
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "obj_visible" && argc >= 2) {
+                        GrassGUI::obj_visible(args[0].toString(), args[1].toNumber() != 0.0 || args[1].toString() == "true");
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "cam_pos" && argc >= 3) {
+                        GrassGUI::cam_pos(args[0].toNumber(), args[1].toNumber(), args[2].toNumber());
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "cam_look" && argc >= 3) {
+                        GrassGUI::cam_look(args[0].toNumber(), args[1].toNumber(), args[2].toNumber());
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "cam_fov" && argc >= 1) {
+                        GrassGUI::cam_fov(args[0].toNumber());
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "light_pos" && argc >= 4) {
+                        GrassGUI::light_pos(args[0].toString(), args[1].toNumber(), args[2].toNumber(), args[3].toNumber());
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "light_color" && argc >= 2) {
+                        GrassGUI::light_color(args[0].toString(), args[1].toString());
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "raycast_hit" && argc >= 3) {
+                        push(GrassValue::Str(GrassGUI::raycast_hit(args[0].toString(), args[1].toNumber(), args[2].toNumber())));
                     }
                     else if (fn == "on_timer" && argc >= 2) {
                         GrassGUI::add_timer((int)args[0].toNumber(), (uint32_t)args[1].toNumber());

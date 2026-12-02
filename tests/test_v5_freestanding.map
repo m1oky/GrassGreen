@@ -1,0 +1,33 @@
+================================================================================
+                      RQWos Flat Binary Link Map
+================================================================================
+Base Load Address: 0x0000000000100000
+
+--- Section Allocation ---
+Name        Start Address       End Address         Size (hex)    Size (dec)  Align
+--------------------------------------------------------------------------------
+.text       0x0000000000100000  0x0000000000100368  0x00000368         872      16
+.rodata     0x0000000000100370  0x0000000000100B35  0x000007C5        1989      16
+.data       0x0000000000100B40  0x0000000000100B48  0x00000008           8      16
+.bss        0x0000000000100B50  0x0000000000200B60  0x00100010     1048592      16
+
+--- Symbol Table ---
+Symbol Name                     Virtual Address     Section     Size      Binding
+--------------------------------------------------------------------------------
+__grass_g_0_g_mmio_shadow       0x0000000000100B40  .data       8         LOCAL
+kernel_cli_nop                  0x0000000000100000  .text       55        GLOBAL
+kernel_main                     0x0000000000100037  .text       739       GLOBAL
+__grass_fs_heap_cur             0x0000000000100B50  .bss        8         LOCAL
+__grass_fs_heap_pool            0x0000000000100B60  .bss        1048576   LOCAL
+grass_alloc                     0x000000000010031A  .text       77        GLOBAL
+grass_free                      0x0000000000100367  .text       1         GLOBAL
+__grass_debug_table             0x0000000000100370  .rodata     1989      GLOBAL
+
+--- Relocation Resolution Record ---
+Section   Offset    Site Address        Target Symbol           Type      Addend    Value Resolved
+--------------------------------------------------------------------------------
+.text     0x0001FA  0x00000000001001FA  grass_alloc             Rel32     -4        0x11C
+.text     0x0002B6  0x00000000001002B6  grass_free              Rel32     -4        0xAD
+.text     0x000336  0x0000000000100336  __grass_fs_heap_cur     Rel32     -4        0x816
+.text     0x000359  0x0000000000100359  __grass_fs_heap_pool    Rel32     -4        0x803
+================================================================================

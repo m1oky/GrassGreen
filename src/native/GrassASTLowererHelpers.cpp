@@ -62,8 +62,7 @@ namespace grass::codegen {
     GrassToken ASTLowerer::advance() {
         if (pos_ < tokens_.size()) {
             const auto& tok = tokens_[pos_++];
-            const std::string& fname = tok.file.empty() ? source_path_ : tok.file;
-            builder_.set_current_loc(ir::SourceLocation(fname, tok.line, tok.col));
+            builder_.set_current_loc(ir::SourceLocation(source_path_, tok.span.line, tok.span.col_start));
             return tok;
         }
         return tokens_.back();
@@ -85,48 +84,14 @@ namespace grass::codegen {
         return false;
     }
 
-    void ASTLowerer::record_error_loc(const GrassToken& tok) const {
-        last_error_file_ = tok.file.empty() ? source_path_ : tok.file;
-        last_error_line_ = tok.line;
-    }
-
     bool ASTLowerer::consume(GrassTokenKind kind, const std::string& err_msg, std::string& error) {
         if (match(kind)) return true;
-        record_error_loc(peek());
-        error = err_msg;
+        error = "Line " + std::to_string(peek().span.line) + ": " + err_msg;
         return false;
     }
 
     void ASTLowerer::push_scope() {
         scopes_.emplace_back();
-    }
-
-    const ASTLowerer::VarBinding* ASTLowerer::lookup_static_field(const std::string& cls_name, const std::string& field_name) const {
-        std::string c = cls_name;
-        for (int depth = 0; !c.empty() && depth < 16; ++depth) {
-            auto sit = static_fields_.find(c);
-            if (sit != static_fields_.end()) {
-                auto fit = sit->second.find(field_name);
-                if (fit != sit->second.end()) return &fit->second;
-            }
-            auto bit = class_base_names_.find(c);
-            c = (bit != class_base_names_.end()) ? bit->second : "";
-        }
-        return nullptr;
-    }
-
-    ASTLowerer::VarBinding* ASTLowerer::lookup_static_field_mut(const std::string& cls_name, const std::string& field_name) {
-        std::string c = cls_name;
-        for (int depth = 0; !c.empty() && depth < 16; ++depth) {
-            auto sit = static_fields_.find(c);
-            if (sit != static_fields_.end()) {
-                auto fit = sit->second.find(field_name);
-                if (fit != sit->second.end()) return &fit->second;
-            }
-            auto bit = class_base_names_.find(c);
-            c = (bit != class_base_names_.end()) ? bit->second : "";
-        }
-        return nullptr;
     }
 
     void ASTLowerer::emit_var_dtor(const VarBinding& b) {
@@ -357,13 +322,32 @@ namespace grass::codegen {
     void ASTLowerer::emit_zero_struct(ir::ValueId struct_alloca, ir::IRType* st_type) {
         if (!struct_alloca || !st_type || !st_type->is_struct()) return;
         uint64_t total_sz = st_type->size();
-        uint64_t qwords = (total_sz + 7) / 8;
+        uint64_t offset = 0;
+        ir::IRType* i8_ptr_t = ctx_.get_ptr_type(ctx_.get_i8_type());
         ir::IRType* i64_ptr_t = ctx_.get_ptr_type(ctx_.get_i64_type());
-        ir::ValueId base_p = builder_.create_bitcast(struct_alloca, i64_ptr_t, "zinit_ptr");
+        ir::ValueId base_i8 = builder_.create_bitcast(struct_alloca, i8_ptr_t, "zinit_i8");
         ir::ValueId zero64 = builder_.create_const_i64(0);
-        for (uint64_t i = 0; i < qwords; ++i) {
-            ir::ValueId slot_p = (i == 0) ? base_p : builder_.create_gep(base_p, { builder_.create_const_i64(static_cast<int64_t>(i)) }, ctx_.get_i64_type());
-            builder_.create_store(zero64, slot_p);
+        while (offset + 8 <= total_sz) {
+            ir::ValueId p = (offset == 0) ? base_i8 : builder_.create_gep(base_i8, { builder_.create_const_i64(static_cast<int64_t>(offset)) }, ctx_.get_i8_type());
+            ir::ValueId p64 = builder_.create_bitcast(p, i64_ptr_t);
+            builder_.create_store(zero64, p64);
+            offset += 8;
+        }
+        if (offset + 4 <= total_sz) {
+            ir::ValueId p = (offset == 0) ? base_i8 : builder_.create_gep(base_i8, { builder_.create_const_i64(static_cast<int64_t>(offset)) }, ctx_.get_i8_type());
+            ir::ValueId p32 = builder_.create_bitcast(p, ctx_.get_ptr_type(ctx_.get_i32_type()));
+            builder_.create_store(builder_.create_const_i32(0), p32);
+            offset += 4;
+        }
+        if (offset + 2 <= total_sz) {
+            ir::ValueId p = (offset == 0) ? base_i8 : builder_.create_gep(base_i8, { builder_.create_const_i64(static_cast<int64_t>(offset)) }, ctx_.get_i8_type());
+            ir::ValueId p16 = builder_.create_bitcast(p, ctx_.get_ptr_type(ctx_.get_i16_type()));
+            builder_.create_store(builder_.create_const_i16(0), p16);
+            offset += 2;
+        }
+        if (offset + 1 <= total_sz) {
+            ir::ValueId p = (offset == 0) ? base_i8 : builder_.create_gep(base_i8, { builder_.create_const_i64(static_cast<int64_t>(offset)) }, ctx_.get_i8_type());
+            builder_.create_store(builder_.create_const_i8(0), p);
         }
     }
 
@@ -605,17 +589,28 @@ namespace grass::codegen {
     void ASTLowerer::emit_copy_struct(ir::ValueId dst_ptr, ir::ValueId src_ptr, ir::IRType* st_type) {
         if (!dst_ptr || !src_ptr || !st_type || !st_type->is_struct()) return;
         uint64_t total_sz = st_type->size();
-        uint64_t qwords = (total_sz + 7) / 8;
+        uint64_t offset = 0;
+        ir::IRType* i8_ptr_t = ctx_.get_ptr_type(ctx_.get_i8_type());
         ir::IRType* i64_ptr_t = ctx_.get_ptr_type(ctx_.get_i64_type());
-        ir::ValueId dst_p = builder_.create_bitcast(dst_ptr, i64_ptr_t, "copy_dst");
-        ir::ValueId src_p = builder_.create_bitcast(src_ptr, i64_ptr_t, "copy_src");
-        for (uint64_t i = 0; i < qwords; ++i) {
-            ir::ValueId idx = builder_.create_const_i64(static_cast<int64_t>(i));
-            ir::ValueId s_elem = (i == 0) ? src_p : builder_.create_gep(src_p, { idx }, ctx_.get_i64_type());
-            ir::ValueId d_elem = (i == 0) ? dst_p : builder_.create_gep(dst_p, { idx }, ctx_.get_i64_type());
-            ir::ValueId v = builder_.create_load(s_elem, "copy_qw");
-            builder_.create_store(v, d_elem);
-        }
+        ir::ValueId dst_i8 = builder_.create_bitcast(dst_ptr, i8_ptr_t, "copy_dst");
+        ir::ValueId src_i8 = builder_.create_bitcast(src_ptr, i8_ptr_t, "copy_src");
+        auto copy_chunk = [&](uint64_t chunk_sz, ir::IRType* elem_t) {
+            ir::ValueId off_v = builder_.create_const_i64(static_cast<int64_t>(offset));
+            ir::ValueId sp = (offset == 0) ? src_i8 : builder_.create_gep(src_i8, { off_v }, ctx_.get_i8_type());
+            ir::ValueId dp = (offset == 0) ? dst_i8 : builder_.create_gep(dst_i8, { off_v }, ctx_.get_i8_type());
+            if (elem_t != ctx_.get_i8_type()) {
+                ir::IRType* pt = (elem_t == ctx_.get_i64_type()) ? i64_ptr_t : ctx_.get_ptr_type(elem_t);
+                sp = builder_.create_bitcast(sp, pt);
+                dp = builder_.create_bitcast(dp, pt);
+            }
+            ir::ValueId v = builder_.create_load(sp, "copy_v");
+            builder_.create_store(v, dp);
+            offset += chunk_sz;
+        };
+        while (offset + 8 <= total_sz) copy_chunk(8, ctx_.get_i64_type());
+        if (offset + 4 <= total_sz) copy_chunk(4, ctx_.get_i32_type());
+        if (offset + 2 <= total_sz) copy_chunk(2, ctx_.get_i16_type());
+        if (offset + 1 <= total_sz) copy_chunk(1, ctx_.get_i8_type());
     }
 
     std::string ASTLowerer::add_rodata_string(const std::string& str) {
@@ -712,37 +707,45 @@ namespace grass::codegen {
         }
     }
 
-    ir::ValueId ASTLowerer::emit_inc_dec_addr(ir::ValueId addr, ir::IRType* val_type,
-                                              bool is_inc, bool is_prefix,
-                                              const std::string& name, ir::ValueId preloaded) {
-        if (!addr) return 0;
-        ir::ValueId cur = preloaded ? preloaded : builder_.create_load(addr, name);
-        ir::IRType* t = val_type;
-        if (!t && builder_.get_function() && builder_.get_function()->has_value(cur)) {
-            t = builder_.get_function()->get_value(cur).type;
+    void ASTLowerer::mark_inst_volatile(ir::IRInst* inst) {
+        if (inst) inst->is_volatile = true;
+    }
+
+    void ASTLowerer::mark_value_volatile(ir::ValueId vid) {
+        if (vid != ir::kInvalidValueId) {
+            volatile_values_.insert(vid);
         }
-        ir::ValueId next = 0;
-        if (t && t->is_floating_point()) {
-            ir::ValueId one = builder_.create_const_f64(1.0);
-            next = is_inc ? builder_.create_fadd(cur, one) : builder_.create_fsub(cur, one);
-        } else if (t && t->is_pointer()) {
-            uint64_t elem_sz = 8;
-            if (t->element_type) {
-                elem_sz = t->element_type->size();
-                if (elem_sz == 0) elem_sz = 1;
+    }
+
+    bool ASTLowerer::is_volatile_ptr(ir::ValueId ptr_val) const {
+        return ptr_val != ir::kInvalidValueId && volatile_values_.count(ptr_val) > 0;
+    }
+
+    void ASTLowerer::propagate_volatile_ptr(ir::ValueId dst_val, ir::ValueId src_ptr) {
+        if (dst_val != ir::kInvalidValueId && is_volatile_ptr(src_ptr)) {
+            volatile_values_.insert(dst_val);
+        }
+    }
+
+    ir::ValueId ASTLowerer::emit_load_maybe_volatile(ir::ValueId ptr, bool is_vol, const std::string& name) {
+        ir::ValueId v = builder_.create_load(ptr, name);
+        if (is_vol || is_volatile_ptr(ptr)) {
+            if (auto* fn = builder_.get_function()) {
+                if (fn->has_value(v) && fn->get_value(v).def_inst) {
+                    fn->get_value(v).def_inst->is_volatile = true;
+                }
             }
-            ir::IRType* i64_t = ctx_.get_i64_type();
-            ir::ValueId cur_i64 = coerce_type(cur, i64_t);
-            ir::ValueId step = builder_.create_const_int(i64_t, elem_sz);
-            ir::ValueId next_i64 = is_inc ? builder_.create_add(cur_i64, step) : builder_.create_sub(cur_i64, step);
-            next = builder_.create_inttoptr(next_i64, t);
-        } else {
-            ir::IRType* int_t = t ? t : ctx_.get_i64_type();
-            ir::ValueId one = builder_.create_const_int(int_t, 1);
-            next = is_inc ? builder_.create_add(cur, one) : builder_.create_sub(cur, one);
+            if (is_vol) volatile_values_.insert(v);
         }
-        builder_.create_store(next, addr);
-        return is_prefix ? next : cur;
+        return v;
+    }
+
+    ir::IRInst* ASTLowerer::emit_store_maybe_volatile(ir::ValueId val, ir::ValueId ptr, bool is_vol) {
+        ir::IRInst* st = builder_.create_store(val, ptr);
+        if (st && (is_vol || is_volatile_ptr(ptr))) {
+            st->is_volatile = true;
+        }
+        return st;
     }
 
     ASTLowerer::ASTLowerer(const std::vector<GrassToken>& tokens,

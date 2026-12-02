@@ -85,6 +85,7 @@ namespace grass::ir {
         std::vector<StructField> struct_fields;
         uint64_t cached_size = 0;
         uint64_t cached_align = 1;
+        bool is_packed = false;
 
         bool is_void() const { return kind == TypeKind::Void; }
         bool is_bool() const { return kind == TypeKind::I1; }
@@ -145,7 +146,8 @@ namespace grass::ir {
         IRType* get_vec_type(IRType* elem, uint64_t lanes);
         IRType* get_struct_type(const std::string& name,
                                 const std::vector<IRType*>& field_types,
-                                const std::vector<std::string>& field_names = {});
+                                const std::vector<std::string>& field_names = {},
+                                bool is_packed = false);
     };
 
     // 2. Opcodes & Instructions
@@ -207,6 +209,7 @@ namespace grass::ir {
         Branch,
         Call,
         Ret,
+        InlineAsm,
 
         // SIMD Vector Operations
         VecZero,
@@ -270,6 +273,9 @@ namespace grass::ir {
 
         std::string callee_name;
         bool is_indirect_call = false;
+        bool is_volatile = false;
+        std::string asm_text;
+        std::vector<uint8_t> asm_bytes;
 
         std::vector<PhiIncoming> phi_incoming;
 
@@ -349,6 +355,10 @@ namespace grass::ir {
         std::vector<std::unique_ptr<BasicBlock>> blocks;
         IRModule* parent = nullptr;
         bool is_declaration = false;
+        bool is_extern_c = false;
+        bool is_export_c = false;
+        bool is_variadic = false;
+        bool is_weak = false;
 
         std::unordered_map<ValueId, IRValue> values;
         ValueId next_value_id = 1;
@@ -386,6 +396,8 @@ namespace grass::ir {
         std::vector<std::unique_ptr<IRFunction>> functions;
         std::unordered_map<std::string, uint64_t> data_globals;
         uint64_t data_globals_size = 0;
+        std::unordered_set<std::string> extern_globals;
+        std::unordered_set<std::string> weak_symbols;
 
         explicit IRModule(std::string name = "module");
 
@@ -501,6 +513,7 @@ namespace grass::ir {
         ValueId create_indirect_call(ValueId func_ptr, IRType* ret_type, const std::vector<ValueId>& args, const std::string& name = "");
         IRInst* create_ret(ValueId val);
         IRInst* create_ret_void();
+        IRInst* create_inline_asm(const std::string& text, std::vector<uint8_t> bytes);
 
         // SIMD Vector Operations
         ValueId create_vec_zero(IRType* vec_type, const std::string& name = "");

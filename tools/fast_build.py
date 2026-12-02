@@ -10,6 +10,7 @@ SRCS = [
     "src/cli/GrassInstaller.cpp",
     "src/cli/GrassPacker.cpp",
     "src/cli/GrassDiag.cpp",
+    "src/frontend/GrassDiagnostic.cpp",
     "src/frontend/GrassLexer.cpp",
     "src/frontend/GrassSyntax.cpp",
     "src/frontend/GrassBytecodeExpr.cpp",
@@ -92,8 +93,10 @@ SRCS = [
     "src/runtime/GrassTg.cpp",
     "src/runtime/GrassHardware.cpp",
     "src/media/Grass2DGraphics.cpp",
+    "src/media/GrassDisplay.cpp",
     "src/media/GrassGfx3D.cpp",
     "src/media/gui_engine.cpp",
+    "src/media/GrassGpuBackend.cpp",
     "src/media/GrassAudio.cpp",
     "src/media/GrassPhysics.cpp",
     "src/media/CoreMath.cpp",
@@ -103,7 +106,8 @@ SRCS = [
 
 LIBS = [
     "-lgdiplus", "-lgdi32", "-lcomctl32", "-lwinmm", "-lws2_32",
-    "-lwininet", "-lurlmon", "-lpsapi", "-liphlpapi", "-ldxgi", "-lpdh"
+    "-lwininet", "-lurlmon", "-lpsapi", "-liphlpapi",
+    "-ld3d11", "-ldxgi", "-ld3dcompiler", "-ldcomp", "-lpdh"
 ]
 
 OBJ_DIR = "obj"
@@ -206,11 +210,13 @@ def main():
     vm_srcs = [
         "src/vm/grassvm_capi.cpp",
         "src/media/Grass2DGraphics.cpp",
+        "src/media/GrassDisplay.cpp",
         "src/media/GrassGfx3D.cpp",
         "src/media/GrassPhysics.cpp",
         "src/media/GrassMath3D.cpp",
         "src/media/GrassAudio.cpp",
         "src/media/gui_engine.cpp",
+        "src/media/GrassGpuBackend.cpp",
         "src/runtime/GrassJson.cpp",
         "src/runtime/GrassSys.cpp",
         "src/runtime/GrassProc.cpp",

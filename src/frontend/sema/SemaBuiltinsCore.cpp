@@ -8,7 +8,7 @@ void GrassSema::registerBuiltinsCore() {
         FunctionSymbol sym;
         sym.name = name;
         sym.return_type = ret;
-        sym.loc = SourceLocation("<builtin>", 0, 0);
+        sym.span = SourceSpan();
         sym.is_builtin = true;
         sym.has_body = true;
         sym.is_variadic = is_variadic;

@@ -21,7 +21,40 @@ namespace GrassOptimizer {
         std::vector<uint8_t> raw_payload;
         bool is_jump_target = false;
         bool is_dead = false;
+        bool has_ui_cb = false;
+        uint32_t ui_cb_orig_ip = 0;
+        std::string ui_cb_prefix;
+        std::string ui_cb_suffix;
     };
+
+    static bool parseUiCmdCallback(const std::string& cmd, size_t& num_pos, size_t& num_len, uint32_t& out_ip) {
+        bool is_cb = (cmd.rfind("on_click_callback(", 0) == 0 ||
+                      cmd.rfind("on_click_ip(", 0) == 0 ||
+                      cmd.rfind("on_change_callback(", 0) == 0 ||
+                      cmd.rfind("on_change_ip(", 0) == 0);
+        bool is_every = (cmd.rfind("every(", 0) == 0);
+        if (!is_cb && !is_every) return false;
+        size_t close_p = cmd.rfind(')');
+        if (close_p == std::string::npos) return false;
+        size_t start = is_every ? cmd.rfind(',') : cmd.find('(');
+        if (start == std::string::npos || start >= close_p) return false;
+        start++;
+        while (start < close_p && cmd[start] == ' ') start++;
+        size_t end = close_p;
+        while (end > start && cmd[end - 1] == ' ') end--;
+        if (start >= end) return false;
+        for (size_t k = start; k < end; ++k) {
+            if (cmd[k] < '0' || cmd[k] > '9') return false;
+        }
+        try {
+            out_ip = (uint32_t)std::stoul(cmd.substr(start, end - start));
+            num_pos = start;
+            num_len = end - start;
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
 
     static inline uint32_t readU32At(const std::vector<uint8_t>& code, size_t& ip) {
         if (ip + 4 > code.size()) { ip = code.size(); return 0; }
@@ -97,13 +130,8 @@ namespace GrassOptimizer {
                 case OP_ARRAY_POP:
                 case OP_DEREF:
                 case OP_STORE_DEREF:
-                case OP_TO_CHAR:
                 case OP_PARAM_PROLOGUE:
                 case OP_PARAM_EPILOGUE:
-                    break;
-
-                case OP_CONST_CHAR:
-                    if (ip < code.size()) inst.u8_val = code[ip++];
                     break;
 
                 case OP_CONST_NUM:
@@ -143,6 +171,19 @@ namespace GrassOptimizer {
                 case OP_ASK:
                 case OP_START_WEB:
                 case OP_UI_CMD:
+                    inst.str_val = readStringAt(code, ip);
+                    {
+                        size_t np = 0, nl = 0;
+                        uint32_t cb_ip = 0;
+                        if (parseUiCmdCallback(inst.str_val, np, nl, cb_ip)) {
+                            jump_targets.insert(cb_ip);
+                            inst.has_ui_cb = true;
+                            inst.ui_cb_orig_ip = cb_ip;
+                            inst.ui_cb_prefix = inst.str_val.substr(0, np);
+                            inst.ui_cb_suffix = inst.str_val.substr(np + nl);
+                        }
+                    }
+                    break;
                 case OP_NEW_STRUCT:
                 case OP_GET_FIELD:
                 case OP_SET_FIELD:
@@ -352,68 +393,81 @@ namespace GrassOptimizer {
         }
 
         // ── Пасс 5: Релокация переходов и сборка выходного байт-кода ──
-        // 1. Предварительный расчёт новых смещений
+        // 1. Предварительный расчёт новых смещений (с неподвижной точкой для OP_UI_CMD callback IP)
         std::unordered_map<size_t, uint32_t> orig_to_new_offset;
         size_t current_offset = 0;
 
-        for (const auto& inst : instrs) {
-            orig_to_new_offset[inst.orig_ip] = (uint32_t)current_offset;
-            current_offset += 1; // Код операции
-            switch (inst.op) {
-                case OP_CONST_NUM:
-                case OP_ADD_CONST:
-                case OP_SUB_CONST:
-                case OP_MUL_CONST:
-                case OP_DIV_CONST:
-                    current_offset += 8;
-                    break;
-                case OP_JMP:
-                case OP_JMP_IF_FALSE:
-                case OP_CALL_FUNC:
-                case OP_JUMP:
-                case OP_CALL_USER:
-                case OP_NEW_ARRAY:
-                    current_offset += 4;
-                    break;
-                case OP_THREAD_SPAWN:
-                case OP_ASYNC_SPAWN:
-                    current_offset += 4 + 1;
-                    break;
-                case OP_CONST_CHAR:
-                    current_offset += 1;
-                    break;
-                case OP_CONST_STR:
-                case OP_LOAD_VAR:
-                case OP_STORE_VAR:
-                case OP_DEF_VAR:
-                case OP_INC_VAR:
-                case OP_DEC_VAR:
-                case OP_ASK:
-                case OP_START_WEB:
-                case OP_UI_CMD:
-                case OP_NEW_STRUCT:
-                case OP_GET_FIELD:
-                case OP_SET_FIELD:
-                case OP_ADDR_VAR:
-                case OP_ADDR_INDEX:
-                case OP_ADDR_FIELD:
-                    current_offset += 4 + inst.str_val.size();
-                    break;
-                case OP_CALL_BUILTIN:
-                    current_offset += 4 + inst.str_val.size() + 1;
-                    break;
-                case OP_UI_INIT:
-                    current_offset += 4 + inst.str_val.size() + 4 + inst.raw_payload.size();
-                    break;
-                case OP_UI_ADD_ELEM:
-                    current_offset += inst.raw_payload.size();
-                    break;
-                default:
-                    break;
+        for (int reloc_iter = 0; reloc_iter < 6; ++reloc_iter) {
+            orig_to_new_offset.clear();
+            current_offset = 0;
+
+            for (const auto& inst : instrs) {
+                orig_to_new_offset[inst.orig_ip] = (uint32_t)current_offset;
+                current_offset += 1; // Код операции
+                switch (inst.op) {
+                    case OP_CONST_NUM:
+                    case OP_ADD_CONST:
+                    case OP_SUB_CONST:
+                    case OP_MUL_CONST:
+                    case OP_DIV_CONST:
+                        current_offset += 8;
+                        break;
+                    case OP_JMP:
+                    case OP_JMP_IF_FALSE:
+                    case OP_CALL_FUNC:
+                    case OP_JUMP:
+                    case OP_CALL_USER:
+                    case OP_NEW_ARRAY:
+                        current_offset += 4;
+                        break;
+                    case OP_THREAD_SPAWN:
+                    case OP_ASYNC_SPAWN:
+                        current_offset += 4 + 1;
+                        break;
+                    case OP_CONST_STR:
+                    case OP_LOAD_VAR:
+                    case OP_STORE_VAR:
+                    case OP_DEF_VAR:
+                    case OP_INC_VAR:
+                    case OP_DEC_VAR:
+                    case OP_ASK:
+                    case OP_START_WEB:
+                    case OP_UI_CMD:
+                    case OP_NEW_STRUCT:
+                    case OP_GET_FIELD:
+                    case OP_SET_FIELD:
+                    case OP_ADDR_VAR:
+                    case OP_ADDR_INDEX:
+                    case OP_ADDR_FIELD:
+                        current_offset += 4 + inst.str_val.size();
+                        break;
+                    case OP_CALL_BUILTIN:
+                        current_offset += 4 + inst.str_val.size() + 1;
+                        break;
+                    case OP_UI_INIT:
+                        current_offset += 4 + inst.str_val.size() + 4 + inst.raw_payload.size();
+                        break;
+                    case OP_UI_ADD_ELEM:
+                        current_offset += inst.raw_payload.size();
+                        break;
+                    default:
+                        break;
+                }
             }
+            orig_to_new_offset[bytecode.size()] = (uint32_t)current_offset;
+
+            bool ui_len_changed = false;
+            for (auto& inst : instrs) {
+                if (inst.has_ui_cb && orig_to_new_offset.count(inst.ui_cb_orig_ip)) {
+                    std::string updated = inst.ui_cb_prefix +
+                                          std::to_string(orig_to_new_offset[inst.ui_cb_orig_ip]) +
+                                          inst.ui_cb_suffix;
+                    if (updated.size() != inst.str_val.size()) ui_len_changed = true;
+                    inst.str_val = std::move(updated);
+                }
+            }
+            if (!ui_len_changed) break;
         }
-        // Метка конца файла для переходов за пределы инструкций
-        orig_to_new_offset[bytecode.size()] = (uint32_t)current_offset;
 
         // 2. Генерация финального оптимизированного байт-кода
         std::vector<uint8_t> result;
@@ -475,10 +529,6 @@ namespace GrassOptimizer {
 
                 case OP_NEW_ARRAY:
                     emitU32(inst.u32_val);
-                    break;
-
-                case OP_CONST_CHAR:
-                    result.push_back(inst.u8_val);
                     break;
 
                 case OP_CONST_STR:

@@ -203,20 +203,22 @@ namespace grass::ir {
 
     IRType* IRContext::get_struct_type(const std::string& name,
                                        const std::vector<IRType*>& field_types,
-                                       const std::vector<std::string>& field_names) {
+                                       const std::vector<std::string>& field_names,
+                                       bool is_packed) {
         auto t = std::make_unique<IRType>();
         t->kind = TypeKind::Struct;
         t->struct_name = name;
+        t->is_packed = is_packed;
 
         uint64_t current_offset = 0;
         uint64_t max_align = 1;
 
         for (size_t i = 0; i < field_types.size(); ++i) {
             IRType* ft = field_types[i];
-            uint64_t field_align = ft ? ft->alignment() : 1;
-            if (field_align > max_align) max_align = field_align;
+            uint64_t field_align = is_packed ? 1 : (ft ? ft->alignment() : 1);
+            if (!is_packed && field_align > max_align) max_align = field_align;
 
-            if (field_align > 0 && (current_offset % field_align) != 0) {
+            if (!is_packed && field_align > 0 && (current_offset % field_align) != 0) {
                 current_offset += field_align - (current_offset % field_align);
             }
 
@@ -229,12 +231,12 @@ namespace grass::ir {
             current_offset += ft ? ft->size() : 0;
         }
 
-        if (max_align > 0 && (current_offset % max_align) != 0) {
+        if (!is_packed && max_align > 0 && (current_offset % max_align) != 0) {
             current_offset += max_align - (current_offset % max_align);
         }
 
         t->cached_size = current_offset;
-        t->cached_align = max_align;
+        t->cached_align = is_packed ? 1 : max_align;
 
         IRType* raw = t.get();
         types_storage_.push_back(std::move(t));
@@ -291,6 +293,7 @@ namespace grass::ir {
             case IROp::Branch:        return "br";
             case IROp::Call:          return "call";
             case IROp::Ret:           return "ret";
+            case IROp::InlineAsm:     return "asm";
             case IROp::VecZero:       return "vec_zero";
             case IROp::VecSplat:      return "vec_splat";
             case IROp::VecLoad:       return "vec_load";
@@ -403,13 +406,14 @@ namespace grass::ir {
     bool IRInst::is_memory() const {
         return op == IROp::Alloca || op == IROp::Load || op == IROp::Store ||
                op == IROp::GetElementPtr || op == IROp::MemCpy || op == IROp::MemSet ||
-               op == IROp::VecLoad || op == IROp::VecStore;
+               op == IROp::VecLoad || op == IROp::VecStore || op == IROp::InlineAsm;
     }
 
     bool IRInst::has_side_effects() const {
+        if (is_volatile) return true;
         return op == IROp::Store || op == IROp::Call || op == IROp::Jump ||
                op == IROp::Branch || op == IROp::Ret || op == IROp::MemCpy ||
-               op == IROp::MemSet || op == IROp::VecStore;
+               op == IROp::MemSet || op == IROp::VecStore || op == IROp::InlineAsm;
     }
 
     bool IRInst::is_commutative() const {
@@ -549,14 +553,17 @@ namespace grass::ir {
                 if (alloca_align > 0) ss << ", align " << alloca_align;
                 break;
             case IROp::Load:
-                ss << "load " << (type ? type->to_string() : "");
+                ss << (is_volatile ? "load volatile " : "load ") << (type ? type->to_string() : "");
                 if (!operands.empty()) ss << ", ptr %" << operands[0];
                 break;
             case IROp::Store:
-                ss << "store ";
+                ss << (is_volatile ? "store volatile " : "store ");
                 if (operands.size() >= 2) {
                     ss << "%" << operands[0] << ", ptr %" << operands[1];
                 }
+                break;
+            case IROp::InlineAsm:
+                ss << "asm \"" << asm_text << "\"";
                 break;
             case IROp::GetElementPtr:
                 ss << "gep ";

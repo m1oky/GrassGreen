@@ -538,25 +538,29 @@ bool GrassVM::callBuiltinLowLevel(const std::string& fn, uint8_t argc, std::vect
                         GrassMMIO::write64((uint64_t)args[0].toNumber(), (uint64_t)args[1].toNumber());
                         push(GrassValue::Num(1.0));
                     }
-                    else if ((fn == "io_in8" || fn == "inb") && argc >= 1) {
+                    else if ((fn == "io_in8" || fn == "inb" || fn == "port_in8") && argc >= 1) {
                         push(GrassValue::Num((double)GrassMMIO::in8((uint16_t)args[0].toNumber())));
                     }
-                    else if ((fn == "io_in16" || fn == "inw") && argc >= 1) {
+                    else if ((fn == "io_in16" || fn == "inw" || fn == "port_in16") && argc >= 1) {
                         push(GrassValue::Num((double)GrassMMIO::in16((uint16_t)args[0].toNumber())));
                     }
-                    else if ((fn == "io_in32" || fn == "inl") && argc >= 1) {
+                    else if ((fn == "io_in32" || fn == "inl" || fn == "ind" || fn == "port_in32") && argc >= 1) {
                         push(GrassValue::Num((double)GrassMMIO::in32((uint16_t)args[0].toNumber())));
                     }
-                    else if ((fn == "io_out8" || fn == "outb") && argc >= 2) {
+                    else if ((fn == "io_out8" || fn == "outb" || fn == "port_out8") && argc >= 2) {
                         GrassMMIO::out8((uint16_t)args[0].toNumber(), (uint8_t)args[1].toNumber());
                         push(GrassValue::Num(1.0));
                     }
-                    else if ((fn == "io_out16" || fn == "outw") && argc >= 2) {
+                    else if ((fn == "io_out16" || fn == "outw" || fn == "port_out16") && argc >= 2) {
                         GrassMMIO::out16((uint16_t)args[0].toNumber(), (uint16_t)args[1].toNumber());
                         push(GrassValue::Num(1.0));
                     }
-                    else if ((fn == "io_out32" || fn == "outl") && argc >= 2) {
+                    else if ((fn == "io_out32" || fn == "outl" || fn == "outd" || fn == "port_out32") && argc >= 2) {
                         GrassMMIO::out32((uint16_t)args[0].toNumber(), (uint32_t)args[1].toNumber());
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "io_wait") {
+                        GrassASM::out8(0x80, 0);
                         push(GrassValue::Num(1.0));
                     }
                     else if (fn == "memory_barrier") {
@@ -572,15 +576,15 @@ bool GrassVM::callBuiltinLowLevel(const std::string& fn, uint8_t argc, std::vect
                         push(GrassValue::Num(1.0));
                     }
                     // ── БИБЛИОТЕКА !asm! ──
-                    else if (fn == "cli") {
+                    else if (fn == "cli" || fn == "cpu_cli") {
                         GrassASM::cli();
                         push(GrassValue::Num(1.0));
                     }
-                    else if (fn == "sti") {
+                    else if (fn == "sti" || fn == "cpu_sti") {
                         GrassASM::sti();
                         push(GrassValue::Num(1.0));
                     }
-                    else if (fn == "hlt") {
+                    else if (fn == "hlt" || fn == "cpu_hlt" || fn == "cpu_halt") {
                         GrassASM::hlt();
                         push(GrassValue::Num(1.0));
                     }
@@ -666,6 +670,81 @@ bool GrassVM::callBuiltinLowLevel(const std::string& fn, uint8_t argc, std::vect
                     }
                     else if (fn == "cpuid_edx" && argc >= 1) {
                         push(GrassValue::Num((double)GrassASM::cpuid_edx((uint32_t)args[0].toNumber())));
+                    }
+                    else if (fn == "cpuid" && argc >= 3) {
+                        uint32_t leaf = (uint32_t)args[0].toNumber();
+                        uint32_t subleaf = (uint32_t)args[1].toNumber();
+                        uint32_t regs[4] = {0, 0, 0, 0};
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+                        __asm__ volatile("cpuid"
+                                         : "=a"(regs[0]), "=b"(regs[1]), "=c"(regs[2]), "=d"(regs[3])
+                                         : "a"(leaf), "c"(subleaf));
+#elif defined(_MSC_VER)
+                        int info[4]; __cpuidex(info, (int)leaf, (int)subleaf);
+                        regs[0] = (uint32_t)info[0]; regs[1] = (uint32_t)info[1];
+                        regs[2] = (uint32_t)info[2]; regs[3] = (uint32_t)info[3];
+#endif
+                        void* out_ptr = nullptr;
+                        if (args[2].is_ptr()) {
+                            GrassVMPtr* p = args[2].asPtr();
+                            if (p && p->raw) out_ptr = reinterpret_cast<void*>(p->raw + p->raw_off);
+                            else if (p && p->struct_inst && p->struct_inst->data) out_ptr = reinterpret_cast<void*>(p->struct_inst->data);
+                        } else if (args[2].is_num()) {
+                            uintptr_t a = static_cast<uintptr_t>(static_cast<uint64_t>(args[2].toNumber()));
+                            if (a) out_ptr = reinterpret_cast<void*>(a);
+                        }
+                        if (out_ptr) std::memcpy(out_ptr, regs, sizeof(regs));
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if ((fn == "lgdt" || fn == "lidt" || fn == "ltr") && argc >= 1) {
+                        // Ring-3 VM simulation of descriptor/task table load
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "mb_fb_addr") {
+                        push(GrassValue::Num((double)0xE0000000ULL));
+                    }
+                    else if (fn == "mb_fb_width") {
+                        push(GrassValue::Num(1024.0));
+                    }
+                    else if (fn == "mb_fb_height") {
+                        push(GrassValue::Num(768.0));
+                    }
+                    else if (fn == "mb_fb_pitch") {
+                        push(GrassValue::Num(4096.0));
+                    }
+                    else if (fn == "mb_fb_bpp") {
+                        push(GrassValue::Num(32.0));
+                    }
+                    else if (fn == "mb_mem_kb") {
+                        uint64_t mb = GrassHardware::ram_total_mb();
+                        if (mb == 0) mb = 128;
+                        push(GrassValue::Num((double)(mb * 1024ULL)));
+                    }
+                    else if (fn == "alloc_page") {
+                        void* pg = nullptr;
+#if defined(_WIN32)
+                        pg = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+#else
+                        if (posix_memalign(&pg, 4096, 4096) != 0) pg = nullptr;
+                        if (pg) std::memset(pg, 0, 4096);
+#endif
+                        push(GrassValue::Num((double)(uintptr_t)pg));
+                    }
+                    else if (fn == "free_page" && argc >= 1) {
+                        uintptr_t addr = 0;
+                        if (args[0].is_ptr() && args[0].asPtr()) {
+                            addr = reinterpret_cast<uintptr_t>(args[0].asPtr()->raw + args[0].asPtr()->raw_off);
+                        } else {
+                            addr = static_cast<uintptr_t>(static_cast<uint64_t>(args[0].toNumber()));
+                        }
+                        if (addr && (addr & 0xFFFULL) == 0) {
+#if defined(_WIN32)
+                            VirtualFree(reinterpret_cast<void*>(addr), 0, MEM_RELEASE);
+#else
+                            std::free(reinterpret_cast<void*>(addr));
+#endif
+                        }
+                        push(GrassValue::Num(1.0));
                     }
                     else if (fn == "asm_run" && argc >= 1) {
                         push(GrassASM::run(args[0].toString()));

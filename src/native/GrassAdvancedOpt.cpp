@@ -253,6 +253,9 @@ namespace grass::opt {
                     cloned->fcmp_cond = c_inst->fcmp_cond;
                     cloned->callee_name = c_inst->callee_name;
                     cloned->is_indirect_call = c_inst->is_indirect_call;
+                    cloned->is_volatile = c_inst->is_volatile;
+                    cloned->asm_text = c_inst->asm_text;
+                    cloned->asm_bytes = c_inst->asm_bytes;
                     cloned->allocated_type = c_inst->allocated_type;
                     cloned->alloca_count = c_inst->alloca_count;
                     cloned->alloca_align = c_inst->alloca_align;
@@ -544,7 +547,8 @@ namespace grass::opt {
             std::unordered_set<ir::ValueId> written_vec_bases;
             for (ir::BasicBlock* bb : loop.blocks) {
                 for (const auto& inst : bb->instructions) {
-                    if (inst->op == ir::IROp::Call || inst->op == ir::IROp::MemCpy || inst->op == ir::IROp::MemSet) {
+                    if (inst->op == ir::IROp::Call || inst->op == ir::IROp::MemCpy ||
+                        inst->op == ir::IROp::MemSet || inst->op == ir::IROp::InlineAsm || inst->is_volatile) {
                         loop_has_calls = true;
                         break;
                     }

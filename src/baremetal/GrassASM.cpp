@@ -386,6 +386,16 @@ namespace GrassASM {
                 out_bytes.push_back(0xFD);
             } else if (op == "ret") {
                 out_bytes.push_back(0xC3);
+            } else if (op == "iret") {
+                out_bytes.push_back(0xCF);
+            } else if (op == "iretq") {
+                out_bytes.push_back(0x48); out_bytes.push_back(0xCF);
+            } else if (op == "mfence") {
+                out_bytes.push_back(0x0F); out_bytes.push_back(0xAE); out_bytes.push_back(0xF0);
+            } else if (op == "lfence") {
+                out_bytes.push_back(0x0F); out_bytes.push_back(0xAE); out_bytes.push_back(0xE8);
+            } else if (op == "sfence") {
+                out_bytes.push_back(0x0F); out_bytes.push_back(0xAE); out_bytes.push_back(0xF8);
             } else if (op == "syscall") {
                 out_bytes.push_back(0x0F); out_bytes.push_back(0x05);
             } else if (op == "sysret") {

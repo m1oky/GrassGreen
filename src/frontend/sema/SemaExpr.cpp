@@ -42,7 +42,6 @@ SemaType GrassSema::checkLiteralExpr(const LiteralExprAST* lit) {
     switch (lit->lit_kind) {
         case LiteralKind::Int: return SemaType::Int();
         case LiteralKind::Float: return SemaType::Float();
-        case LiteralKind::Char: return SemaType::Char();
         case LiteralKind::String: return SemaType::String();
         case LiteralKind::Bool: return SemaType::Bool();
         case LiteralKind::Nil: return SemaType(SemaTypeKind::Pointer, "void", 1);
@@ -74,30 +73,15 @@ SemaType GrassSema::checkVariableExpr(const VariableExprAST* var) {
             if (es->values.count(entry)) {
                 return SemaType::Int();
             }
-            reportError(var->loc, "Enum '" + prefix + "' has no enumerator named '" + entry + "'.", "Check enum member name");
+            std::vector<std::string> enum_cands;
+            for (const auto& kv : es->values) enum_cands.push_back(kv.first);
+            reportError(var->span, "E210",
+                        tr("в перечислении '" + prefix + "' отсутствует константа '" + entry + "'",
+                           "Enum '" + prefix + "' has no enumerator named '" + entry + "'."),
+                        hintWithTypo(entry, enum_cands,
+                                     "Проверьте имя константы перечисления",
+                                     "Check enum member name"));
             return SemaType::Int();
-        }
-        if (const StructSymbol* st = findStruct(prefix)) {
-            for (const StructSymbol* cur = st; cur != nullptr;
-                 cur = cur->base_class.empty() ? nullptr : findStruct(cur->base_class)) {
-                auto fit = cur->fields.find(entry);
-                if (fit != cur->fields.end()) {
-                    if (!cur->static_fields.count(entry)) {
-                        reportError(var->loc, "Invalid use of non-static field '" + var->name + "'.");
-                    }
-                    auto acc_it = cur->field_access.find(entry);
-                    if (acc_it != cur->field_access.end()) {
-                        if (acc_it->second == AccessLevel::Private && (!current_struct_ || current_struct_->name != cur->name)) {
-                            reportError(var->loc, "Static field '" + entry + "' of '" + cur->name + "' is private.");
-                        } else if (acc_it->second == AccessLevel::Protected && (!current_struct_ || (current_struct_->name != cur->name && current_struct_->base_class != cur->name))) {
-                            reportError(var->loc, "Static field '" + entry + "' of '" + cur->name + "' is protected.");
-                        }
-                    }
-                    return fit->second;
-                }
-            }
-            reportError(var->loc, "Class/Struct '" + prefix + "' has no static field named '" + entry + "'.");
-            return SemaType::Unknown();
         }
     }
 
@@ -107,12 +91,7 @@ SemaType GrassSema::checkVariableExpr(const VariableExprAST* var) {
         for (const StructSymbol* cur = current_struct_; cur != nullptr;
              cur = cur->base_class.empty() ? nullptr : findStruct(cur->base_class)) {
             auto fit = cur->fields.find(var->name);
-            if (fit != cur->fields.end()) {
-                if (current_function_ && current_function_->is_static && !cur->static_fields.count(var->name)) {
-                    reportError(var->loc, "Cannot access non-static field '" + var->name + "' from static method.");
-                }
-                return fit->second;
-            }
+            if (fit != cur->fields.end()) return fit->second;
         }
         // Check unscoped enums
         for (const auto& kv : enums_) {
@@ -124,7 +103,12 @@ SemaType GrassSema::checkVariableExpr(const VariableExprAST* var) {
         if (functions_.count(var->name)) {
             return SemaType::Ptr(SemaType::Void());
         }
-        reportError(var->loc, "Undeclared variable '" + var->name + "'.", "Declare variable with type before using it");
+        reportError(var->span, "E201",
+                    tr("необъявленная переменная '" + var->name + "'",
+                       "Undeclared variable '" + var->name + "'."),
+                    hintWithTypo(var->name, collectVisibleVarCandidates(),
+                                 "Объявите переменную перед использованием",
+                                 "Declare variable with type before using it"));
         return SemaType::Unknown();
     }
     return sym->type;
@@ -146,16 +130,21 @@ SemaType GrassSema::checkBinaryExpr(const BinaryExprAST* bin) {
                 return SemaType::Int();
             }
             if (lhs.is_any() || rhs.is_any() || (!strict_mode_ && (lhs.is_unknown() || rhs.is_unknown()))) return SemaType::Any();
-            reportError(bin->loc,
-                "Invalid operands to binary operator '+': '" + lhs.toString() + "' and '" + rhs.toString() + "'.",
-                "Operands must be numeric or strings for concatenation");
+            reportError(bin->span, "E204",
+                        tr("недопустимые операнды для бинарного оператора '+': '" + lhs.toString() + "' и '" + rhs.toString() + "'",
+                           "Invalid operands to binary operator '+': '" + lhs.toString() + "' and '" + rhs.toString() + "'."),
+                        tr("Операнды должны быть числовыми или строками для конкатенации",
+                           "Operands must be numeric or strings for concatenation"));
             return SemaType::Unknown();
 
         case TOK_MINUS:
             if (lhs.is_pointer() && rhs.is_integral()) return lhs;
             if (lhs.is_pointer() && rhs.is_pointer()) {
                 if (strict_mode_ && !lhs.equals(rhs) && lhs.name != "void" && rhs.name != "void") {
-                    reportError(bin->loc, "Cannot subtract pointers of different types: '" + lhs.toString() + "' and '" + rhs.toString() + "'.");
+                    reportError(bin->span, "E204",
+                                tr("нельзя вычитать указатели разных типов: '" + lhs.toString() + "' и '" + rhs.toString() + "'",
+                                   "Cannot subtract pointers of different types: '" + lhs.toString() + "' and '" + rhs.toString() + "'."),
+                                tr("Приведите указатели к совместимому типу", "Cast pointers to compatible types"));
                 }
                 return SemaType::Int();
             }
@@ -165,16 +154,21 @@ SemaType GrassSema::checkBinaryExpr(const BinaryExprAST* bin) {
                 return SemaType::Int();
             }
             if (lhs.is_any() || rhs.is_any() || (!strict_mode_ && (lhs.is_unknown() || rhs.is_unknown()))) return SemaType::Any();
-            reportError(bin->loc,
-                "Invalid operands to binary operator '-': '" + lhs.toString() + "' and '" + rhs.toString() + "'.",
-                "Operands of arithmetic operations must be numeric");
+            reportError(bin->span, "E204",
+                        tr("недопустимые операнды для бинарного оператора '-': '" + lhs.toString() + "' и '" + rhs.toString() + "'",
+                           "Invalid operands to binary operator '-': '" + lhs.toString() + "' and '" + rhs.toString() + "'."),
+                        tr("Операнды арифметических операций должны быть числовыми",
+                           "Operands of arithmetic operations must be numeric"));
             return SemaType::Unknown();
 
         case TOK_STAR:
         case TOK_SLASH:
         case TOK_MOD:
             if (strict_mode_ && (lhs.is_pointer() || rhs.is_pointer())) {
-                reportError(bin->loc, "Cannot perform multiplication/division on pointer types: '" + lhs.toString() + "' and '" + rhs.toString() + "'.");
+                reportError(bin->span, "E204",
+                            tr("нельзя выполнять умножение или деление с указателями: '" + lhs.toString() + "' и '" + rhs.toString() + "'",
+                               "Cannot perform multiplication/division on pointer types: '" + lhs.toString() + "' and '" + rhs.toString() + "'."),
+                            tr("Используйте числовые значения вместо указателей", "Use numeric values instead of pointers"));
                 return SemaType::Unknown();
             }
             if (lhs.kind == SemaTypeKind::Int && rhs.kind == SemaTypeKind::Int) return SemaType::Int();
@@ -184,9 +178,11 @@ SemaType GrassSema::checkBinaryExpr(const BinaryExprAST* bin) {
                 return SemaType::Int();
             }
             if (lhs.is_any() || rhs.is_any() || (!strict_mode_ && (lhs.is_unknown() || rhs.is_unknown()))) return SemaType::Any();
-            reportError(bin->loc,
-                "Invalid operands to binary operator '" + bin->op_str + "': '" + lhs.toString() + "' and '" + rhs.toString() + "'.",
-                "Operands of arithmetic operations must be numeric");
+            reportError(bin->span, "E204",
+                        tr("недопустимые операнды для бинарного оператора '" + bin->op_str + "': '" + lhs.toString() + "' и '" + rhs.toString() + "'",
+                           "Invalid operands to binary operator '" + bin->op_str + "': '" + lhs.toString() + "' and '" + rhs.toString() + "'."),
+                        tr("Операнды арифметических операций должны быть числовыми",
+                           "Operands of arithmetic operations must be numeric"));
             return SemaType::Unknown();
 
         case TOK_AMP:
@@ -196,9 +192,11 @@ SemaType GrassSema::checkBinaryExpr(const BinaryExprAST* bin) {
         case TOK_SHR:
             if ((!lhs.is_integral() && !lhs.is_any() && !lhs.is_unknown()) ||
                 (!rhs.is_integral() && !rhs.is_any() && !rhs.is_unknown())) {
-                reportError(bin->loc,
-                    "Bitwise operator '" + bin->op_str + "' requires integral operands, but got '" + lhs.toString() + "' and '" + rhs.toString() + "'.",
-                    "Bitwise operations are only valid on integer types");
+                reportError(bin->span, "E204",
+                            tr("побитовый оператор '" + bin->op_str + "' требует целочисленные операнды, получены '" + lhs.toString() + "' и '" + rhs.toString() + "'",
+                               "Bitwise operator '" + bin->op_str + "' requires integral operands, but got '" + lhs.toString() + "' and '" + rhs.toString() + "'."),
+                            tr("Побитовые операции допустимы только для целых чисел",
+                               "Bitwise operations are only valid on integer types"));
                 return SemaType::Unknown();
             }
             return SemaType::Int();
@@ -212,9 +210,11 @@ SemaType GrassSema::checkBinaryExpr(const BinaryExprAST* bin) {
             }
             if ((!lhs.is_numeric() && !lhs.is_any() && !lhs.is_unknown()) ||
                 (!rhs.is_numeric() && !rhs.is_any() && !rhs.is_unknown())) {
-                reportError(bin->loc,
-                    "Comparison operator '" + bin->op_str + "' requires numeric or pointer operands, but got '" + lhs.toString() + "' and '" + rhs.toString() + "'.",
-                    "Compare numeric or pointer expressions");
+                reportError(bin->span, "E204",
+                            tr("оператор сравнения '" + bin->op_str + "' требует числовые или указательные операнды, получены '" + lhs.toString() + "' и '" + rhs.toString() + "'",
+                               "Comparison operator '" + bin->op_str + "' requires numeric or pointer operands, but got '" + lhs.toString() + "' and '" + rhs.toString() + "'."),
+                            tr("Сравнивайте числовые выражения или указатели",
+                               "Compare numeric or pointer expressions"));
             }
             return SemaType::Bool();
 
@@ -227,15 +227,19 @@ SemaType GrassSema::checkBinaryExpr(const BinaryExprAST* bin) {
                 return SemaType::Bool();
             }
             if (strict_mode_ && (lhs.is_pointer() != rhs.is_pointer())) {
-                reportError(bin->loc,
-                    "Cannot compare pointer and non-pointer types '" + lhs.toString() + "' and '" + rhs.toString() + "'.",
-                    "Cast or compare matching types");
+                reportError(bin->span, "E204",
+                            tr("нельзя сравнивать указатель и не-указатель: '" + lhs.toString() + "' и '" + rhs.toString() + "'",
+                               "Cannot compare pointer and non-pointer types '" + lhs.toString() + "' and '" + rhs.toString() + "'."),
+                            tr("Приведите типы к одному виду перед сравнением",
+                               "Cast or compare matching types"));
                 return SemaType::Bool();
             }
-            if (!isAssignableTo(lhs, rhs) && !isAssignableTo(rhs, lhs)) {
-                reportError(bin->loc,
-                    "Cannot compare incompatible types '" + lhs.toString() + "' and '" + rhs.toString() + "'.",
-                    "Operands of '==' and '!=' must have matching types");
+            if (!lhs.is_assignable_to(rhs, strict_mode_) && !rhs.is_assignable_to(lhs, strict_mode_)) {
+                reportError(bin->span, "E204",
+                            tr("нельзя сравнивать несовместимые типы '" + lhs.toString() + "' и '" + rhs.toString() + "'",
+                               "Cannot compare incompatible types '" + lhs.toString() + "' and '" + rhs.toString() + "'."),
+                            tr("Операнды '==' и '!=' должны иметь совместимые типы",
+                               "Operands of '==' and '!=' must have matching types"));
             }
             return SemaType::Bool();
 
@@ -255,7 +259,11 @@ SemaType GrassSema::checkUnaryExpr(const UnaryExprAST* un) {
     switch (un->op) {
         case TOK_MINUS:
             if (!operand_type.is_numeric() && !operand_type.is_any() && !operand_type.is_unknown()) {
-                reportError(un->loc, "Unary '-' requires numeric operand, got '" + operand_type.toString() + "'.", "Apply unary '-' only to numbers");
+                reportError(un->span, "E204",
+                            tr("унарный оператор '-' требует числовой операнд, получен '" + operand_type.toString() + "'",
+                               "Unary '-' requires numeric operand, got '" + operand_type.toString() + "'."),
+                            tr("Применяйте унарный '-' только к числам",
+                               "Apply unary '-' only to numbers"));
                 return SemaType::Unknown();
             }
             return operand_type;
@@ -265,27 +273,39 @@ SemaType GrassSema::checkUnaryExpr(const UnaryExprAST* un) {
 
         case TOK_TILDE:
             if (!operand_type.is_integral() && !operand_type.is_any() && !operand_type.is_unknown()) {
-                reportError(un->loc, "Bitwise not '~' requires integral operand, got '" + operand_type.toString() + "'.", "Apply bitwise '~' only to integers");
+                reportError(un->span, "E204",
+                            tr("побитовое НЕ '~' требует целочисленный операнд, получен '" + operand_type.toString() + "'",
+                               "Bitwise not '~' requires integral operand, got '" + operand_type.toString() + "'."),
+                            tr("Применяйте '~' только к целым числам",
+                               "Apply bitwise '~' only to integers"));
                 return SemaType::Unknown();
             }
             return SemaType::Int();
 
         case TOK_STAR: // Dereference *ptr
             if (!operand_type.is_pointer() && !operand_type.is_any() && !operand_type.is_unknown()) {
-                reportError(un->loc, "Cannot dereference non-pointer type '" + operand_type.toString() + "'.", "Operand of unary '*' must be a pointer");
+                reportError(un->span, "E212",
+                            tr("нельзя разыменовать тип '" + operand_type.toString() + "', не являющийся указателем",
+                               "Cannot dereference non-pointer type '" + operand_type.toString() + "'."),
+                            tr("Операнд унарного '*' должен быть указателем",
+                               "Operand of unary '*' must be a pointer"));
                 return SemaType::Unknown();
             }
             if (operand_type.is_pointer() && operand_type.element_type) {
                 return *operand_type.element_type;
             }
-            return SemaType::Int(); // Default dereferenced type for untyped pointer
+            return SemaType::Int();
 
         case TOK_AMP: // Address-of &var
             if (un->operand &&
                 un->operand->node_kind != NodeKind::VariableExpr &&
                 un->operand->node_kind != NodeKind::MemberAccessExpr &&
                 un->operand->node_kind != NodeKind::IndexExpr) {
-                reportError(un->loc, "Cannot take address of non-lvalue expression.", "Operand of unary '&' must be an lvalue");
+                reportError(un->span, "E212",
+                            tr("нельзя взять адрес выражения, не являющегося lvalue",
+                               "Cannot take address of non-lvalue expression."),
+                            tr("Операндом '&' должна быть переменная, поле или элемент массива",
+                               "Operand of unary '&' must be an lvalue"));
                 return SemaType::Unknown();
             }
             return SemaType::Ptr(operand_type);
@@ -293,10 +313,13 @@ SemaType GrassSema::checkUnaryExpr(const UnaryExprAST* un) {
         case TOK_INC:
         case TOK_DEC:
             if (!operand_type.is_numeric() && !operand_type.is_pointer() && !operand_type.is_any() && !operand_type.is_unknown()) {
-                reportError(un->loc, "Increment/decrement requires numeric or pointer operand.", "Apply '++'/'--' to numeric variable");
+                reportError(un->span, "E204",
+                            tr("инкремент/декремент требует числовой тип или указатель",
+                               "Increment/decrement requires numeric or pointer operand."),
+                            tr("Применяйте '++'/'--' только к числам и указателям",
+                               "Apply '++'/'--' to numeric variable"));
                 return SemaType::Unknown();
             }
-            checkMutableTarget(un->operand.get(), un->loc, false);
             return operand_type;
 
         default:
@@ -307,22 +330,53 @@ SemaType GrassSema::checkUnaryExpr(const UnaryExprAST* un) {
 SemaType GrassSema::checkPostfixExpr(const PostfixExprAST* post) {
     SemaType operand_type = checkExpr(post->operand.get());
     if (!operand_type.is_numeric() && !operand_type.is_pointer() && !operand_type.is_any() && !operand_type.is_unknown()) {
-        reportError(post->loc, "Postfix operator requires numeric or pointer operand.", "Apply '++'/'--' to numeric variable");
+        reportError(post->span, "E204",
+                    tr("постфиксный оператор '" + post->op_str + "' требует числовой тип или указатель",
+                       "Postfix operator requires numeric or pointer operand."),
+                    tr("Применяйте '++'/'--' к числовой переменной или указателю",
+                       "Apply '++'/'--' to numeric variable"));
         return SemaType::Unknown();
     }
-    checkMutableTarget(post->operand.get(), post->loc, false);
     return operand_type;
 }
 
 SemaType GrassSema::checkCallExpr(const CallExprAST* call) {
+    auto is_vdpp_25d_3d_func = [](const std::string& n) {
+        return n == "__vdpp_require_25d_3d__" ||
+               n == "obj_pos" || n == "obj_rot" || n == "obj_scale" ||
+               n == "obj_color" || n == "obj_visible" ||
+               n == "cam_pos" || n == "cam_look" || n == "cam_fov" ||
+               n == "light_pos" || n == "light_color" || n == "raycast_hit";
+    };
+    if (is_vdpp_25d_3d_func(call->callee)) {
+        if (!uses_vdpp_) {
+            reportError(call->span, "E217",
+                        tr("2.5D и 3D графика доступна только в библиотеке !vd++!",
+                           "2.5D and 3D graphics are only available with !vd++!"),
+                        tr("Подключите !vd++! в начале программы",
+                           "Include !vd++! at the start of the program"));
+        }
+        if (call->callee == "__vdpp_require_25d_3d__") {
+            return SemaType::Void();
+        }
+    }
+
     // Check alloc and free builtins called via call expression
     if (call->callee == "alloc") {
         if (call->args.size() != 1) {
-            reportError(call->loc, "Function 'alloc' expects 1 argument, but " + std::to_string(call->args.size()) + " were provided.", "Pass size in bytes to alloc()");
+            reportError(call->span, "E206",
+                        tr("функция 'alloc' ожидает 1 аргумент, передано " + std::to_string(call->args.size()),
+                           "Function 'alloc' expects 1 argument, but " + std::to_string(call->args.size()) + " were provided."),
+                        tr("Передайте размер выделяемой памяти в байтах",
+                           "Pass size in bytes to alloc()"));
         } else {
             SemaType sz_type = checkExpr(call->args[0].get());
             if (!sz_type.is_integral() && !sz_type.is_any() && !sz_type.is_unknown()) {
-                reportError(call->loc, "Argument to 'alloc()' must be an integer, got '" + sz_type.toString() + "'.", "Pass size in bytes as an integer");
+                reportError(call->args[0]->span, "E207",
+                            tr("аргумент функции 'alloc()' должен быть целым числом, получен '" + sz_type.toString() + "'",
+                               "Argument to 'alloc()' must be an integer, got '" + sz_type.toString() + "'."),
+                            tr("Передайте размер в байтах как целое число",
+                               "Pass size in bytes as an integer"));
             }
         }
         return SemaType::Ptr(SemaType::Void());
@@ -330,11 +384,19 @@ SemaType GrassSema::checkCallExpr(const CallExprAST* call) {
 
     if (call->callee == "free") {
         if (call->args.size() != 1) {
-            reportError(call->loc, "Function 'free' expects 1 argument, but " + std::to_string(call->args.size()) + " were provided.", "Pass pointer to free()");
+            reportError(call->span, "E206",
+                        tr("функция 'free' ожидает 1 аргумент, передано " + std::to_string(call->args.size()),
+                           "Function 'free' expects 1 argument, but " + std::to_string(call->args.size()) + " were provided."),
+                        tr("Передайте указатель в free()",
+                           "Pass pointer to free()"));
         } else {
             SemaType tgt_type = checkExpr(call->args[0].get());
             if (!tgt_type.is_pointer() && !tgt_type.is_any() && !tgt_type.is_unknown()) {
-                reportError(call->loc, "Argument to 'free()' must be a pointer, got '" + tgt_type.toString() + "'.", "Pass a pointer previously allocated with alloc()");
+                reportError(call->args[0]->span, "E212",
+                            tr("аргумент функции 'free()' должен быть указателем, получен '" + tgt_type.toString() + "'",
+                               "Argument to 'free()' must be a pointer, got '" + tgt_type.toString() + "'."),
+                            tr("Передайте указатель, ранее выделенный через alloc()",
+                               "Pass a pointer previously allocated with alloc()"));
             }
         }
         return SemaType::Void();
@@ -346,43 +408,8 @@ SemaType GrassSema::checkCallExpr(const CallExprAST* call) {
              cur = cur->base_class.empty() ? nullptr : findStruct(cur->base_class)) {
             auto mit = cur->methods.find(call->callee);
             if (mit != cur->methods.end()) {
-                if (current_function_ && current_function_->is_static && !mit->second.is_static) {
-                    reportError(call->loc, "Cannot call non-static method '" + call->callee + "' from static method.");
-                }
                 func = &mit->second;
                 break;
-            }
-        }
-    }
-    if (!func) {
-        size_t col_pos = call->callee.rfind("::");
-        if (col_pos != std::string::npos) {
-            std::string cls_name = call->callee.substr(0, col_pos);
-            std::string m_name = call->callee.substr(col_pos + 2);
-            if (const StructSymbol* st = findStruct(cls_name)) {
-                const StructSymbol* owner_st = nullptr;
-                for (const StructSymbol* cur = st; cur != nullptr;
-                     cur = cur->base_class.empty() ? nullptr : findStruct(cur->base_class)) {
-                    auto mit = cur->methods.find(m_name);
-                    if (mit != cur->methods.end()) {
-                        func = &mit->second;
-                        owner_st = cur;
-                        break;
-                    }
-                }
-                if (func && owner_st) {
-                    if (!func->is_static && (!current_struct_ || (current_struct_->name != owner_st->name && current_struct_->base_class != owner_st->name))) {
-                        reportError(call->loc, "Cannot call non-static method '" + call->callee + "' without an object.");
-                    }
-                    auto acc_it = owner_st->method_access.find(m_name);
-                    if (acc_it != owner_st->method_access.end()) {
-                        if (acc_it->second == AccessLevel::Private && (!current_struct_ || current_struct_->name != owner_st->name)) {
-                            reportError(call->loc, "Method '" + m_name + "' of '" + owner_st->name + "' is private.");
-                        } else if (acc_it->second == AccessLevel::Protected && (!current_struct_ || (current_struct_->name != owner_st->name && current_struct_->base_class != owner_st->name))) {
-                            reportError(call->loc, "Method '" + m_name + "' of '" + owner_st->name + "' is protected.");
-                        }
-                    }
-                }
             }
         }
     }
@@ -399,17 +426,22 @@ SemaType GrassSema::checkCallExpr(const CallExprAST* call) {
                     }
                 }
                 if (!matched) {
-                    reportError(call->loc,
-                        "No matching constructor for '" + call->callee + "' taking " +
-                        std::to_string(call->args.size()) + " arguments.",
-                        "Match constructor parameter count");
+                    reportError(call->span, "E206",
+                                tr("нет подходящего конструктора для '" + call->callee + "' с " + std::to_string(call->args.size()) + " аргументами",
+                                   "No matching constructor for '" + call->callee + "' taking " +
+                                   std::to_string(call->args.size()) + " arguments."),
+                                tr("Проверьте количество аргументов конструктора",
+                                   "Match constructor parameter count"));
                 } else {
                     for (size_t i = 0; i < call->args.size(); ++i) {
                         SemaType arg_t = checkExpr(call->args[i].get());
-                        if (!isAssignableTo(arg_t, matched->params[i].second)) {
-                            reportError(call->args[i]->loc,
-                                "Constructor argument " + std::to_string(i + 1) + " of '" + call->callee +
-                                "' expected '" + matched->params[i].second.toString() + "', got '" + arg_t.toString() + "'.");
+                        if (!arg_t.is_assignable_to(matched->params[i].second, strict_mode_)) {
+                            reportError(call->args[i]->span, "E207",
+                                        tr("аргумент " + std::to_string(i + 1) + " конструктора '" + call->callee +
+                                           "' ожидал тип '" + matched->params[i].second.toString() + "', но получен '" + arg_t.toString() + "'",
+                                           "Constructor argument " + std::to_string(i + 1) + " of '" + call->callee +
+                                           "' expected '" + matched->params[i].second.toString() + "', got '" + arg_t.toString() + "'."),
+                                        tr("Приведите аргумент к ожидаемому типу", "Ensure argument type matches parameter type"));
                         }
                     }
                     return SemaType::CustomStruct(st_ctor->name);
@@ -419,7 +451,12 @@ SemaType GrassSema::checkCallExpr(const CallExprAST* call) {
             }
             return SemaType::CustomStruct(st_ctor->name);
         }
-        reportError(call->loc, "Call to undeclared function '" + call->callee + "'.", "Check spelling or declare function before calling");
+        reportError(call->span, "E205",
+                    tr("вызов необъявленной функции '" + call->callee + "'",
+                       "Call to undeclared function '" + call->callee + "'."),
+                    hintWithTypo(call->callee, collectCallableCandidates(),
+                                 "Проверьте написание имени или объявите функцию до вызова",
+                                 "Check spelling or declare function before calling"));
         return SemaType::Unknown();
     }
 
@@ -427,11 +464,24 @@ SemaType GrassSema::checkCallExpr(const CallExprAST* call) {
     bool flex_thread_arity = ((call->callee == "thread_join" || call->callee == "mutex_lock") &&
                               (call->args.size() >= 1 && call->args.size() <= 2)) ||
                              (call->callee == "net_close" && call->args.size() <= 1);
-    if (!func->is_variadic && !flex_thread_arity && call->args.size() != func->params.size()) {
-        reportError(call->loc,
-            "Function '" + call->callee + "' expects " + std::to_string(func->params.size()) +
-            " arguments, but " + std::to_string(call->args.size()) + " were provided.",
-            "Ensure argument count matches function declaration");
+    if (func->is_extern_c && func->is_variadic) {
+        if (call->args.size() < func->params.size()) {
+            reportError(call->span, "E206",
+                        tr("функция '" + call->callee + "' ожидает минимум " + std::to_string(func->params.size()) +
+                           " арг., но передано " + std::to_string(call->args.size()),
+                           "Variadic function '" + call->callee + "' expects at least " + std::to_string(func->params.size()) +
+                           " arguments, but " + std::to_string(call->args.size()) + " were provided."),
+                        tr("Передайте все обязательные аргументы функции",
+                           "Provide all required arguments"));
+        }
+    } else if (!func->is_variadic && !flex_thread_arity && call->args.size() != func->params.size()) {
+        reportError(call->span, "E206",
+                    tr("функция '" + call->callee + "' ожидает " + std::to_string(func->params.size()) +
+                       " арг., но передано " + std::to_string(call->args.size()),
+                       "Function '" + call->callee + "' expects " + std::to_string(func->params.size()) +
+                       " arguments, but " + std::to_string(call->args.size()) + " were provided."),
+                    tr("Проверьте количество аргументов в соответствии с объявлением функции",
+                       "Ensure argument count matches function declaration"));
     }
 
     // Argument type check
@@ -440,14 +490,32 @@ SemaType GrassSema::checkCallExpr(const CallExprAST* call) {
         SemaType arg_type = checkExpr(call->args[i].get());
         const SemaType& param_type = func->params[i].second;
         if (arg_type.is_vec() && !param_type.is_pointer()) {
-            reportError(call->args[i]->loc,
-                "Cannot pass '" + arg_type.toString() + "' by value to function '" + call->callee + "' (implicit shallow copy is forbidden to prevent double-free).",
-                "Pass a pointer using '&' and declare parameter as '" + arg_type.toString() + "*'");
-        } else if (!isAssignableTo(arg_type, param_type)) {
-            reportError(call->args[i]->loc,
-                "Argument " + std::to_string(i + 1) + " of function '" + call->callee + "' expected type '" +
-                param_type.toString() + "', but got '" + arg_type.toString() + "'.",
-                "Ensure argument type matches expected parameter type");
+            reportError(call->args[i]->span, "E215",
+                        tr("нельзя передавать '" + arg_type.toString() + "' по значению в функцию '" + call->callee +
+                           "' (поверхностное копирование запрещено во избежание двойного освобождения памяти)",
+                           "Cannot pass '" + arg_type.toString() + "' by value to function '" + call->callee + "' (implicit shallow copy is forbidden to prevent double-free)."),
+                        tr("Передайте указатель через '&' и объявите параметр как '" + arg_type.toString() + "*'",
+                           "Pass a pointer using '&' and declare parameter as '" + arg_type.toString() + "*'"));
+        } else if (!arg_type.is_assignable_to(param_type, strict_mode_)) {
+            reportError(call->args[i]->span, "E207",
+                        tr("аргумент " + std::to_string(i + 1) + " функции '" + call->callee + "' ожидал тип '" +
+                           param_type.toString() + "', но получен '" + arg_type.toString() + "'",
+                           "Argument " + std::to_string(i + 1) + " of function '" + call->callee + "' expected type '" +
+                           param_type.toString() + "', but got '" + arg_type.toString() + "'."),
+                        tr("Убедитесь, что тип аргумента совпадает с типом параметра",
+                           "Ensure argument type matches expected parameter type"));
+        }
+    }
+    for (size_t i = count; i < call->args.size(); ++i) {
+        SemaType varg_type = checkExpr(call->args[i].get());
+        if (func->is_extern_c) {
+            std::string v_ru, v_en;
+            if (!isCABICompatibleType(varg_type, false, v_ru, v_en)) {
+                reportError(call->args[i]->span, "E220",
+                            "Несовместимость с C-ABI в вариативном аргументе " + std::to_string(i + 1) +
+                            " вызова extern \"C\" '" + call->callee + "': " + v_ru,
+                            "Передайте C-совместимое значение в extern \"C\" функцию");
+            }
         }
     }
 
@@ -456,104 +524,67 @@ SemaType GrassSema::checkCallExpr(const CallExprAST* call) {
 
 SemaType GrassSema::checkMemberAccessExpr(const MemberAccessExprAST* mem) {
     if (!mem || !mem->object) return SemaType::Unknown();
-    if (!mem->is_arrow && mem->object->node_kind == NodeKind::VariableExpr) {
+    if (!mem->is_arrow && mem->is_method_call && mem->object->node_kind == NodeKind::VariableExpr) {
         auto vobj = static_cast<const VariableExprAST*>(mem->object.get());
-        if (!mem->is_method_call) {
-            if (const EnumSymbol* es = findEnum(vobj->name)) {
-                if (es->values.count(mem->member)) {
-                    return SemaType::Int();
+        if (vobj->name == "display" && !(current_scope_ && current_scope_->lookupVariable("display"))) {
+            std::string ns_fn = "display." + mem->member;
+            const FunctionSymbol* func = findFunction(ns_fn);
+            if (!func) {
+                std::vector<std::string> disp_cands = {
+                    "init", "attach", "width", "height", "rgb", "rgba",
+                    "clear", "pixel", "get_pixel", "rect", "box", "line",
+                    "text", "blit", "grab", "copy", "show", "show_rect",
+                    "open", "close"
+                };
+                reportError(mem->span, "E210",
+                            tr("в библиотеке !display! нет функции 'display." + mem->member + "'",
+                               "Display namespace has no function named 'display." + mem->member + "'."),
+                            hintWithTypo(mem->member, disp_cands,
+                                         "Проверьте имя функции display.*",
+                                         "Check display.* function name"));
+                return SemaType::Unknown();
+            }
+            if (mem->method_args.size() != func->params.size()) {
+                reportError(mem->span, "E206",
+                            tr("функция 'display." + mem->member + "' ожидает " + std::to_string(func->params.size()) +
+                               " арг., но передано " + std::to_string(mem->method_args.size()),
+                               "Function 'display." + mem->member + "' expects " + std::to_string(func->params.size()) +
+                               " arguments, but " + std::to_string(mem->method_args.size()) + " were provided."),
+                            tr("Проверьте количество аргументов вызова",
+                               "Ensure argument count matches function declaration"));
+            }
+            size_t count = std::min(mem->method_args.size(), func->params.size());
+            for (size_t i = 0; i < count; ++i) {
+                SemaType arg_type = checkExpr(mem->method_args[i].get());
+                const SemaType& param_type = func->params[i].second;
+                if (!arg_type.is_assignable_to(param_type, strict_mode_)) {
+                    reportError(mem->method_args[i]->span, "E207",
+                                tr("аргумент " + std::to_string(i + 1) + " функции 'display." + mem->member + "' ожидал тип '" +
+                                   param_type.toString() + "', но получен '" + arg_type.toString() + "'",
+                                   "Argument " + std::to_string(i + 1) + " of 'display." + mem->member + "' expected type '" +
+                                   param_type.toString() + "', but got '" + arg_type.toString() + "'."),
+                                tr("Приведите аргумент к типу параметра",
+                                   "Ensure argument type matches expected parameter type"));
                 }
-                reportError(mem->loc, "Enum '" + vobj->name + "' has no enumerator named '" + mem->member + "'.", "Check enum constant name");
+            }
+            return func->return_type;
+        }
+    }
+    if (!mem->is_arrow && !mem->is_method_call && mem->object->node_kind == NodeKind::VariableExpr) {
+        auto vobj = static_cast<const VariableExprAST*>(mem->object.get());
+        if (const EnumSymbol* es = findEnum(vobj->name)) {
+            if (es->values.count(mem->member)) {
                 return SemaType::Int();
             }
-        }
-        if (!current_scope_->lookupVariable(vobj->name)) {
-            if (const StructSymbol* static_st = findStruct(vobj->name)) {
-                auto is_derived_or_same_s = [this](const std::string& derived_name, const std::string& owner_name) -> bool {
-                    const StructSymbol* cur = findStruct(derived_name);
-                    std::unordered_set<std::string> seen;
-                    while (cur && !seen.count(cur->name)) {
-                        if (cur->name == owner_name) return true;
-                        seen.insert(cur->name);
-                        cur = cur->base_class.empty() ? nullptr : findStruct(cur->base_class);
-                    }
-                    return false;
-                };
-                if (mem->is_method_call) {
-                    const StructSymbol* owner_st = nullptr;
-                    const FunctionSymbol* method = nullptr;
-                    for (const StructSymbol* cur = static_st; cur != nullptr;
-                         cur = cur->base_class.empty() ? nullptr : findStruct(cur->base_class)) {
-                        auto mit = cur->methods.find(mem->member);
-                        if (mit != cur->methods.end()) {
-                            method = &mit->second;
-                            owner_st = cur;
-                            break;
-                        }
-                    }
-                    if (!method || !owner_st) {
-                        reportError(mem->loc, "Struct/Class '" + vobj->name + "' has no method named '" + mem->member + "'.");
-                        return SemaType::Unknown();
-                    }
-                    if (!method->is_static) {
-                        reportError(mem->loc, "Cannot call non-static method '" + vobj->name + "." + mem->member + "' without an object.");
-                    }
-                    auto acc_it = owner_st->method_access.find(mem->member);
-                    if (acc_it != owner_st->method_access.end()) {
-                        if (acc_it->second == AccessLevel::Private && (!current_struct_ || current_struct_->name != owner_st->name)) {
-                            reportError(mem->loc, "Method '" + mem->member + "' of '" + owner_st->name + "' is private.");
-                        } else if (acc_it->second == AccessLevel::Protected &&
-                                   (!current_struct_ || !is_derived_or_same_s(current_struct_->name, owner_st->name))) {
-                            reportError(mem->loc, "Method '" + mem->member + "' of '" + owner_st->name + "' is protected.");
-                        }
-                    }
-                    if (mem->method_args.size() != method->params.size()) {
-                        reportError(mem->loc,
-                            "Method '" + mem->member + "' expects " + std::to_string(method->params.size()) +
-                            " arguments, but " + std::to_string(mem->method_args.size()) + " were provided.");
-                    }
-                    size_t count = std::min(mem->method_args.size(), method->params.size());
-                    for (size_t i = 0; i < count; ++i) {
-                        SemaType arg_type = checkExpr(mem->method_args[i].get());
-                        const SemaType& param_type = method->params[i].second;
-                        if (!isAssignableTo(arg_type, param_type)) {
-                            reportError(mem->method_args[i]->loc,
-                                "Argument " + std::to_string(i + 1) + " of method '" + mem->member + "' expected type '" +
-                                param_type.toString() + "', but got '" + arg_type.toString() + "'.");
-                        }
-                    }
-                    return method->return_type;
-                } else {
-                    const StructSymbol* owner_st = nullptr;
-                    const SemaType* ftype = nullptr;
-                    for (const StructSymbol* cur = static_st; cur != nullptr;
-                         cur = cur->base_class.empty() ? nullptr : findStruct(cur->base_class)) {
-                        auto fit = cur->fields.find(mem->member);
-                        if (fit != cur->fields.end()) {
-                            ftype = &fit->second;
-                            owner_st = cur;
-                            break;
-                        }
-                    }
-                    if (!ftype || !owner_st) {
-                        reportError(mem->loc, "Struct/Class '" + vobj->name + "' has no static field named '" + mem->member + "'.");
-                        return SemaType::Unknown();
-                    }
-                    if (!owner_st->static_fields.count(mem->member)) {
-                        reportError(mem->loc, "Cannot access non-static field '" + vobj->name + "." + mem->member + "' without an object.");
-                    }
-                    auto acc_it = owner_st->field_access.find(mem->member);
-                    if (acc_it != owner_st->field_access.end()) {
-                        if (acc_it->second == AccessLevel::Private && (!current_struct_ || current_struct_->name != owner_st->name)) {
-                            reportError(mem->loc, "Static field '" + mem->member + "' of '" + owner_st->name + "' is private.");
-                        } else if (acc_it->second == AccessLevel::Protected &&
-                                   (!current_struct_ || !is_derived_or_same_s(current_struct_->name, owner_st->name))) {
-                            reportError(mem->loc, "Static field '" + mem->member + "' of '" + owner_st->name + "' is protected.");
-                        }
-                    }
-                    return *ftype;
-                }
-            }
+            std::vector<std::string> enum_cands;
+            for (const auto& kv : es->values) enum_cands.push_back(kv.first);
+            reportError(mem->span, "E210",
+                        tr("в перечислении '" + vobj->name + "' нет константы '" + mem->member + "'",
+                           "Enum '" + vobj->name + "' has no enumerator named '" + mem->member + "'."),
+                        hintWithTypo(mem->member, enum_cands,
+                                     "Проверьте имя константы перечисления",
+                                     "Check enum constant name"));
+            return SemaType::Int();
         }
     }
     SemaType obj_type = checkExpr(mem->object.get());
@@ -562,9 +593,11 @@ SemaType GrassSema::checkMemberAccessExpr(const MemberAccessExprAST* mem) {
 
     if (mem->is_arrow) {
         if (!obj_type.is_pointer()) {
-            reportError(mem->loc,
-                "Operator '->' requires a pointer type, got '" + obj_type.toString() + "'.",
-                "Use '.' for value types or take address with '&'");
+            reportError(mem->span, "E212",
+                        tr("оператор '->' требует указатель, но получен тип '" + obj_type.toString() + "'",
+                           "Operator '->' requires a pointer type, got '" + obj_type.toString() + "'."),
+                        tr("Используйте '.' для значений или возьмите адрес с помощью '&'",
+                           "Use '.' for value types or take address with '&'"));
             return SemaType::Unknown();
         }
         if (obj_type.element_type) {
@@ -574,11 +607,12 @@ SemaType GrassSema::checkMemberAccessExpr(const MemberAccessExprAST* mem) {
         }
     } else {
         if (obj_type.is_pointer()) {
-            bool is_vec_ptr = (obj_type.element_type && obj_type.element_type->is_vec());
-            if (strict_mode_ && !is_this_ptr && !is_vec_ptr) {
-                reportError(mem->loc,
-                    "Cannot use '.' on pointer type '" + obj_type.toString() + "'.",
-                    "Use '->' for pointer member access");
+            if (strict_mode_ && !is_this_ptr) {
+                reportError(mem->span, "E212",
+                            tr("нельзя использовать '.' для типа-указателя '" + obj_type.toString() + "'",
+                               "Cannot use '.' on pointer type '" + obj_type.toString() + "'."),
+                            tr("Используйте '->' для обращения к членам по указателю",
+                               "Use '->' for pointer member access"));
                 return SemaType::Unknown();
             } else if (obj_type.element_type) {
                 obj_type = *obj_type.element_type;
@@ -602,7 +636,12 @@ SemaType GrassSema::checkMemberAccessExpr(const MemberAccessExprAST* mem) {
                 return SemaType::Void();
             }
         }
-        reportError(mem->loc, "Member access '" + mem->member + "' on array type is not supported.", "Use .push(), .pop(), or .len()");
+        reportError(mem->span, "E210",
+                    tr("обращение к члену '" + mem->member + "' для типа массива не поддерживается",
+                       "Member access '" + mem->member + "' on array type is not supported."),
+                    hintWithTypo(mem->member, {"push", "pop", "len", "size", "clear"},
+                                 "Используйте .push(), .pop(), .len(), .size() или .clear()",
+                                 "Use .push(), .pop(), or .len()"));
         return SemaType::Unknown();
     }
 
@@ -610,71 +649,106 @@ SemaType GrassSema::checkMemberAccessExpr(const MemberAccessExprAST* mem) {
     if (obj_type.kind == SemaTypeKind::Vec) {
         SemaType elem_t = obj_type.element_type ? *obj_type.element_type : SemaType::Any();
         if (!mem->is_method_call) {
-            reportError(mem->loc,
-                "Direct field access '" + mem->member + "' on '" + obj_type.toString() + "' is not supported.",
-                "Use methods .size(), .capacity(), .empty(), .data(), .push(), .pop(), .clear(), .reserve()");
+            reportError(mem->span, "E210",
+                        tr("прямой доступ к полю '" + mem->member + "' у '" + obj_type.toString() + "' не поддерживается",
+                           "Direct field access '" + mem->member + "' on '" + obj_type.toString() + "' is not supported."),
+                        tr("Используйте методы .size(), .capacity(), .empty(), .data(), .push(), .pop(), .clear(), .reserve()",
+                           "Use methods .size(), .capacity(), .empty(), .data(), .push(), .pop(), .clear(), .reserve()"));
             return SemaType::Unknown();
         }
         const std::string& m = mem->member;
         if (m == "push" || m == "push_back") {
             if (mem->method_args.size() != 1) {
-                reportError(mem->loc, "Method '" + m + "' on '" + obj_type.toString() + "' expects 1 argument.", "Pass element of type '" + elem_t.toString() + "'");
+                reportError(mem->span, "E206",
+                            tr("метод '" + m + "' у '" + obj_type.toString() + "' ожидает 1 аргумент",
+                               "Method '" + m + "' on '" + obj_type.toString() + "' expects 1 argument."),
+                            tr("Передайте элемент типа '" + elem_t.toString() + "'",
+                               "Pass element of type '" + elem_t.toString() + "'"));
                 return SemaType::Void();
             }
             SemaType arg_t = checkExpr(mem->method_args[0].get());
             if (arg_t.is_vec()) {
-                reportError(mem->method_args[0]->loc, "Cannot shallow-copy push '" + arg_t.toString() + "' into vector.", "Store pointers or structs");
-            } else if (!isAssignableTo(arg_t, elem_t)) {
-                reportError(mem->method_args[0]->loc,
-                    "Argument 1 of '" + m + "' expected type '" + elem_t.toString() + "', but got '" + arg_t.toString() + "'.",
-                    "Ensure pushed value matches element type");
+                reportError(mem->method_args[0]->span, "E215",
+                            tr("нельзя поместить '" + arg_t.toString() + "' в вектор поверхностным копированием",
+                               "Cannot shallow-copy push '" + arg_t.toString() + "' into vector."),
+                            tr("Храните указатели или структуры", "Store pointers or structs"));
+            } else if (!arg_t.is_assignable_to(elem_t, strict_mode_)) {
+                reportError(mem->method_args[0]->span, "E207",
+                            tr("аргумент 1 метода '" + m + "' ожидал тип '" + elem_t.toString() + "', но получен '" + arg_t.toString() + "'",
+                               "Argument 1 of '" + m + "' expected type '" + elem_t.toString() + "', but got '" + arg_t.toString() + "'."),
+                            tr("Значение должно соответствовать типу элементов вектора",
+                               "Ensure pushed value matches element type"));
             }
             return SemaType::Void();
         }
         if (m == "pop" || m == "pop_back" || m == "clear") {
             if (!mem->method_args.empty()) {
-                reportError(mem->loc, "Method '" + m + "' expects 0 arguments.", "Remove arguments");
+                reportError(mem->span, "E206",
+                            tr("метод '" + m + "' не принимает аргументов",
+                               "Method '" + m + "' expects 0 arguments."),
+                            tr("Удалите лишние аргументы", "Remove arguments"));
             }
             return SemaType::Void();
         }
         if (m == "size" || m == "capacity") {
             if (!mem->method_args.empty()) {
-                reportError(mem->loc, "Method '" + m + "' expects 0 arguments.", "Remove arguments");
+                reportError(mem->span, "E206",
+                            tr("метод '" + m + "' не принимает аргументов",
+                               "Method '" + m + "' expects 0 arguments."),
+                            tr("Удалите лишние аргументы", "Remove arguments"));
             }
             return SemaType::Int();
         }
         if (m == "empty") {
             if (!mem->method_args.empty()) {
-                reportError(mem->loc, "Method 'empty' expects 0 arguments.", "Remove arguments");
+                reportError(mem->span, "E206",
+                            tr("метод 'empty' не принимает аргументов",
+                               "Method 'empty' expects 0 arguments."),
+                            tr("Удалите лишние аргументы", "Remove arguments"));
             }
             return SemaType::Bool();
         }
         if (m == "reserve") {
             if (mem->method_args.size() != 1) {
-                reportError(mem->loc, "Method 'reserve' expects 1 integer argument.", "Pass new capacity");
+                reportError(mem->span, "E206",
+                            tr("метод 'reserve' ожидает 1 целочисленный аргумент",
+                               "Method 'reserve' expects 1 integer argument."),
+                            tr("Передайте новую ёмкость", "Pass new capacity"));
                 return SemaType::Void();
             }
             SemaType arg_t = checkExpr(mem->method_args[0].get());
             if (!arg_t.is_integral() && !arg_t.is_any() && !arg_t.is_unknown()) {
-                reportError(mem->method_args[0]->loc, "Argument to 'reserve' must be an integer, got '" + arg_t.toString() + "'.", "Pass integer capacity");
+                reportError(mem->method_args[0]->span, "E207",
+                            tr("аргумент метода 'reserve' должен быть целым числом, получен '" + arg_t.toString() + "'",
+                               "Argument to 'reserve' must be an integer, got '" + arg_t.toString() + "'."),
+                            tr("Передайте целое число", "Pass integer capacity"));
             }
             return SemaType::Void();
         }
         if (m == "data") {
             if (!mem->method_args.empty()) {
-                reportError(mem->loc, "Method 'data' expects 0 arguments.", "Remove arguments");
+                reportError(mem->span, "E206",
+                            tr("метод 'data' не принимает аргументов",
+                               "Method 'data' expects 0 arguments."),
+                            tr("Удалите лишние аргументы", "Remove arguments"));
             }
             return SemaType::Ptr(elem_t);
         }
-        reportError(mem->loc, "'" + obj_type.toString() + "' has no method named '" + m + "'.",
-            "Available methods: push, push_back, pop, pop_back, size, capacity, empty, clear, reserve, data");
+        reportError(mem->span, "E210",
+                    tr("у '" + obj_type.toString() + "' нет метода '" + m + "'",
+                       "'" + obj_type.toString() + "' has no method named '" + m + "'."),
+                    hintWithTypo(m, {"push", "push_back", "pop", "pop_back", "size", "capacity", "empty", "clear", "reserve", "data"},
+                                 "Доступные методы: push, push_back, pop, pop_back, size, capacity, empty, clear, reserve, data",
+                                 "Available methods: push, push_back, pop, pop_back, size, capacity, empty, clear, reserve, data"));
         return SemaType::Unknown();
     }
 
     if (!obj_type.is_struct() && !obj_type.is_any() && !obj_type.is_unknown()) {
-        reportError(mem->loc,
-            "Member access '" + mem->member + "' on non-struct type '" + obj_type.toString() + "'.",
-            "Only struct and class objects have members");
+        reportError(mem->span, "E210",
+                    tr("доступ к члену '" + mem->member + "' у неструктурного типа '" + obj_type.toString() + "'",
+                       "Member access '" + mem->member + "' on non-struct type '" + obj_type.toString() + "'."),
+                    tr("Члены (поля и методы) есть только у структур и классов",
+                       "Only struct and class objects have members"));
         return SemaType::Unknown();
     }
 
@@ -682,37 +756,16 @@ SemaType GrassSema::checkMemberAccessExpr(const MemberAccessExprAST* mem) {
 
     const StructSymbol* st = findStruct(obj_type.name);
     if (!st) {
-        reportError(mem->loc, "Undefined struct '" + obj_type.name + "'.", "Declare struct before using it");
+        std::vector<std::string> st_cands;
+        for (const auto& kv : structs_) st_cands.push_back(kv.first);
+        reportError(mem->span, "E210",
+                    tr("неизвестная структура '" + obj_type.name + "'",
+                       "Undefined struct '" + obj_type.name + "'."),
+                    hintWithTypo(obj_type.name, st_cands,
+                                 "Объявите структуру перед использованием",
+                                 "Declare struct before using it"));
         return SemaType::Unknown();
     }
-
-    // Helper lambda to search fields across inheritance hierarchy with cycle guard
-    auto find_field = [this](const StructSymbol* s, const std::string& field_name,
-                             std::unordered_set<std::string>& visited, auto& self) -> const SemaType* {
-        if (!s || visited.count(s->name)) return nullptr;
-        visited.insert(s->name);
-        auto fit = s->fields.find(field_name);
-        if (fit != s->fields.end()) return &fit->second;
-        if (!s->base_class.empty()) {
-            const StructSymbol* base = findStruct(s->base_class);
-            if (base) return self(base, field_name, visited, self);
-        }
-        return nullptr;
-    };
-
-    // Helper lambda to search methods across inheritance hierarchy with cycle guard
-    auto find_method = [this](const StructSymbol* s, const std::string& method_name,
-                              std::unordered_set<std::string>& visited, auto& self) -> const FunctionSymbol* {
-        if (!s || visited.count(s->name)) return nullptr;
-        visited.insert(s->name);
-        auto mit = s->methods.find(method_name);
-        if (mit != s->methods.end()) return &mit->second;
-        if (!s->base_class.empty()) {
-            const StructSymbol* base = findStruct(s->base_class);
-            if (base) return self(base, method_name, visited, self);
-        }
-        return nullptr;
-    };
 
     std::unordered_set<std::string> visited_fields;
     std::unordered_set<std::string> visited_methods;
@@ -745,39 +798,56 @@ SemaType GrassSema::checkMemberAccessExpr(const MemberAccessExprAST* mem) {
             }
         }
         if (!method) {
-            reportError(mem->loc,
-                "Struct/Class '" + obj_type.name + "' has no method named '" + mem->member + "'.",
-                "Check method name or declare method in struct");
+            reportError(mem->span, "E210",
+                        tr("в структуре/классе '" + obj_type.name + "' отсутствует метод '" + mem->member + "'",
+                           "Struct/Class '" + obj_type.name + "' has no method named '" + mem->member + "'."),
+                        hintWithTypo(mem->member, collectStructMethodCandidates(st),
+                                     "Проверьте имя метода или объявите его в структуре",
+                                     "Check method name or declare method in struct"));
             return SemaType::Unknown();
         }
         if (const StructSymbol* owner_st = findStruct(owner_name)) {
             auto acc_it = owner_st->method_access.find(mem->member);
             if (acc_it != owner_st->method_access.end()) {
                 if (acc_it->second == AccessLevel::Private && (!current_struct_ || current_struct_->name != owner_st->name)) {
-                    reportError(mem->loc, "Method '" + mem->member + "' of '" + owner_st->name + "' is private.");
+                    reportError(mem->span, "E211",
+                                tr("метод '" + mem->member + "' класса '" + owner_st->name + "' является приватным (private)",
+                                   "Method '" + mem->member + "' of '" + owner_st->name + "' is private."),
+                                tr("Сделайте метод public или вызывайте его внутри того же класса",
+                                   "Make method public or call it from within the same class"));
                 } else if (acc_it->second == AccessLevel::Protected &&
                            (!current_struct_ || !is_derived_or_same(current_struct_->name, owner_st->name))) {
-                    reportError(mem->loc, "Method '" + mem->member + "' of '" + owner_st->name + "' is protected.");
+                    reportError(mem->span, "E211",
+                                tr("метод '" + mem->member + "' класса '" + owner_st->name + "' защищён (protected)",
+                                   "Method '" + mem->member + "' of '" + owner_st->name + "' is protected."),
+                                tr("Доступ к protected-методам разрешён только внутри класса и его наследников",
+                                   "Protected methods are only accessible within the class and its subclasses"));
                 }
             }
         }
 
         if (mem->method_args.size() != method->params.size()) {
-            reportError(mem->loc,
-                "Method '" + mem->member + "' expects " + std::to_string(method->params.size()) +
-                " arguments, but " + std::to_string(mem->method_args.size()) + " were provided.",
-                "Ensure argument count matches method declaration");
+            reportError(mem->span, "E206",
+                        tr("метод '" + mem->member + "' ожидает " + std::to_string(method->params.size()) +
+                           " арг., но передано " + std::to_string(mem->method_args.size()),
+                           "Method '" + mem->member + "' expects " + std::to_string(method->params.size()) +
+                           " arguments, but " + std::to_string(mem->method_args.size()) + " were provided."),
+                        tr("Проверьте количество аргументов метода",
+                           "Ensure argument count matches method declaration"));
         }
 
         size_t count = std::min(mem->method_args.size(), method->params.size());
         for (size_t i = 0; i < count; ++i) {
             SemaType arg_type = checkExpr(mem->method_args[i].get());
             const SemaType& param_type = method->params[i].second;
-            if (!isAssignableTo(arg_type, param_type)) {
-                reportError(mem->method_args[i]->loc,
-                    "Argument " + std::to_string(i + 1) + " of method '" + mem->member + "' expected type '" +
-                    param_type.toString() + "', but got '" + arg_type.toString() + "'.",
-                    "Ensure argument type matches expected parameter type");
+            if (!arg_type.is_assignable_to(param_type, strict_mode_)) {
+                reportError(mem->method_args[i]->span, "E207",
+                            tr("аргумент " + std::to_string(i + 1) + " метода '" + mem->member + "' ожидал тип '" +
+                               param_type.toString() + "', но получен '" + arg_type.toString() + "'",
+                               "Argument " + std::to_string(i + 1) + " of method '" + mem->member + "' expected type '" +
+                               param_type.toString() + "', but got '" + arg_type.toString() + "'."),
+                            tr("Приведите аргумент к типу параметра",
+                               "Ensure argument type matches expected parameter type"));
             }
         }
 
@@ -799,19 +869,30 @@ SemaType GrassSema::checkMemberAccessExpr(const MemberAccessExprAST* mem) {
             }
         }
         if (!ftype) {
-            reportError(mem->loc,
-                "Struct '" + obj_type.name + "' has no field named '" + mem->member + "'.",
-                "Check struct declaration for available fields");
+            reportError(mem->span, "E210",
+                        tr("в структуре '" + obj_type.name + "' отсутствует поле '" + mem->member + "'",
+                           "Struct '" + obj_type.name + "' has no field named '" + mem->member + "'."),
+                        hintWithTypo(mem->member, collectStructFieldCandidates(st),
+                                     "Проверьте объявление структуры для списка доступных полей",
+                                     "Check struct declaration for available fields"));
             return SemaType::Unknown();
         }
         if (const StructSymbol* owner_st = findStruct(owner_name)) {
             auto acc_it = owner_st->field_access.find(mem->member);
             if (acc_it != owner_st->field_access.end()) {
                 if (acc_it->second == AccessLevel::Private && (!current_struct_ || current_struct_->name != owner_st->name)) {
-                    reportError(mem->loc, "Field '" + mem->member + "' of '" + owner_st->name + "' is private.");
+                    reportError(mem->span, "E211",
+                                tr("поле '" + mem->member + "' класса '" + owner_st->name + "' является приватным (private)",
+                                   "Field '" + mem->member + "' of '" + owner_st->name + "' is private."),
+                                tr("Сделайте поле public или используйте геттер/сеттер",
+                                   "Make field public or use an accessor method"));
                 } else if (acc_it->second == AccessLevel::Protected &&
                            (!current_struct_ || !is_derived_or_same(current_struct_->name, owner_st->name))) {
-                    reportError(mem->loc, "Field '" + mem->member + "' of '" + owner_st->name + "' is protected.");
+                    reportError(mem->span, "E211",
+                                tr("поле '" + mem->member + "' класса '" + owner_st->name + "' защищено (protected)",
+                                   "Field '" + mem->member + "' of '" + owner_st->name + "' is protected."),
+                                tr("Доступ к protected-полям разрешён только внутри класса и его наследников",
+                                   "Protected fields are only accessible within the class and its subclasses"));
                 }
             }
         }
@@ -825,11 +906,11 @@ SemaType GrassSema::checkIndexExpr(const IndexExprAST* idx) {
     SemaType idx_type = checkExpr(idx->index.get());
 
     if (!idx_type.is_integral() && !idx_type.is_any() && !idx_type.is_unknown()) {
-        reportError(idx->loc, "Array index must be integer, got '" + idx_type.toString() + "'.", "Use integer value for indexing");
-    }
-
-    if (target_type.is_pointer() && target_type.element_type && target_type.element_type->is_vec()) {
-        target_type = *target_type.element_type;
+        reportError(idx->index ? idx->index->span : idx->span, "E203",
+                    tr("индекс массива должен быть целым числом, получен '" + idx_type.toString() + "'",
+                       "Array index must be integer, got '" + idx_type.toString() + "'."),
+                    tr("Используйте целочисленное выражение для индексации",
+                       "Use integer value for indexing"));
     }
 
     SemaType res = SemaType::Any();
@@ -842,7 +923,7 @@ SemaType GrassSema::checkIndexExpr(const IndexExprAST* idx) {
             res = *target_type.element_type;
         }
     } else if (target_type.is_string()) {
-        res = SemaType::Char();
+        res = SemaType::Int(); // char
     }
     idx->inferred_type = res.toString();
     return res;
@@ -874,7 +955,11 @@ SemaType GrassSema::checkAllocExpr(const AllocExprAST* alloc) {
     if (alloc->size_expr) {
         SemaType sz_type = checkExpr(alloc->size_expr.get());
         if (!sz_type.is_integral() && !sz_type.is_any() && !sz_type.is_unknown()) {
-            reportError(alloc->loc, "Argument to 'alloc()' must be an integer, got '" + sz_type.toString() + "'.", "Pass size in bytes as an integer");
+            reportError(alloc->size_expr->span, "E207",
+                        tr("аргумент функции 'alloc()' должен быть целым числом, получен '" + sz_type.toString() + "'",
+                           "Argument to 'alloc()' must be an integer, got '" + sz_type.toString() + "'."),
+                        tr("Передайте размер в байтах как целое число",
+                           "Pass size in bytes as an integer"));
         }
     }
     if (alloc->is_new) {
@@ -892,40 +977,49 @@ SemaType GrassSema::checkAllocExpr(const AllocExprAST* alloc) {
                 }
             }
             if (!matched) {
-                reportError(alloc->loc,
-                    "No matching constructor for 'new " + alloc->type_name + "' taking " +
-                    std::to_string(arg_types.size()) + " arguments.");
+                reportError(alloc->span, "E206",
+                            tr("нет подходящего конструктора для 'new " + alloc->type_name + "' с " + std::to_string(arg_types.size()) + " аргументами",
+                               "No matching constructor for 'new " + alloc->type_name + "' taking " +
+                               std::to_string(arg_types.size()) + " arguments."),
+                            tr("Проверьте количество аргументов конструктора", "Match constructor parameter count"));
             } else {
                 for (size_t i = 0; i < arg_types.size(); ++i) {
-                    if (!isAssignableTo(arg_types[i], matched->params[i].second)) {
-                        reportError(alloc->ctor_args[i]->loc,
-                            "Constructor argument " + std::to_string(i + 1) + " of 'new " + alloc->type_name +
-                            "' expected '" + matched->params[i].second.toString() + "', got '" + arg_types[i].toString() + "'.");
+                    if (!arg_types[i].is_assignable_to(matched->params[i].second, strict_mode_)) {
+                        reportError(alloc->ctor_args[i]->span, "E207",
+                                    tr("аргумент " + std::to_string(i + 1) + " конструктора 'new " + alloc->type_name +
+                                       "' ожидал '" + matched->params[i].second.toString() + "', но получен '" + arg_types[i].toString() + "'",
+                                       "Constructor argument " + std::to_string(i + 1) + " of 'new " + alloc->type_name +
+                                       "' expected '" + matched->params[i].second.toString() + "', got '" + arg_types[i].toString() + "'."),
+                                    tr("Приведите аргумент к типу параметра", "Ensure argument type matches parameter"));
                     }
                 }
             }
         }
     }
-    return SemaType::Ptr(resolveType(alloc->type_name, 0, alloc->loc));
+    return SemaType::Ptr(resolveType(alloc->type_name, 0, alloc->span));
 }
 
 SemaType GrassSema::checkFreeExpr(const FreeExprAST* free_expr) {
     SemaType tgt_type = checkExpr(free_expr->target.get());
     if (!tgt_type.is_pointer() && !tgt_type.is_any() && !tgt_type.is_unknown()) {
-        reportError(free_expr->loc, "Argument to 'free()' must be a pointer, got '" + tgt_type.toString() + "'.", "Pass a pointer previously allocated with alloc()");
+        reportError(free_expr->span, "E212",
+                    tr("аргумент 'free()' должен быть указателем, получен '" + tgt_type.toString() + "'",
+                       "Argument to 'free()' must be a pointer, got '" + tgt_type.toString() + "'."),
+                    tr("Передайте указатель, выделенный через alloc() или new",
+                       "Pass a pointer previously allocated with alloc()"));
     }
     return SemaType::Void();
 }
 
 SemaType GrassSema::checkCastExpr(const CastExprAST* cast) {
-    SemaType src_type = checkExpr(cast->expr.get());
-    SemaType dst_type = resolveType(cast->target_type, cast->target_pointer_depth, cast->loc);
+    (void)checkExpr(cast->expr.get());
+    SemaType dst_type = resolveType(cast->target_type, cast->target_pointer_depth, cast->span);
     return dst_type;
 }
 
 SemaType GrassSema::checkSizeofExpr(const SizeofExprAST* sz) {
     if (!sz->type_name.empty()) {
-        resolveType(sz->type_name, sz->pointer_depth, sz->loc);
+        resolveType(sz->type_name, sz->pointer_depth, sz->span);
     } else if (sz->expr) {
         checkExpr(sz->expr.get());
     }

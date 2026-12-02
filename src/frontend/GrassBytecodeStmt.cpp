@@ -19,14 +19,14 @@ void BytecodeCompiler::parseBlock() {
             size_t before = cur;
             parseStatement();
             if (cur == before && peek().kind != TOK_EOF && peek().kind != TOK_RBRACE) {
-                reportError(peek().line, "Синтаксическая ошибка: непредвиденная инструкция '" + peek().text + "'!");
+                reportError(peek().span.line, "Синтаксическая ошибка: непредвиденная инструкция '" + peek().text + "'!");
                 synchronize();
             }
         }
         popVMScope(true);
         consume(TOK_RBRACE, "Ожидалась закрывающая фигурная скобка '}'!");
     } else {
-        reportError(peek().line, "Ожидалась открывающая фигурная скобка '{' для блока кода!");
+        reportError(peek().span.line, "Ожидалась открывающая фигурная скобка '{' для блока кода!");
         pushVMScope();
         parseStatement();
         popVMScope(true);
@@ -130,6 +130,9 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
             included_libs.insert("net");
         } else if (lib == "!interface!" || lib == "!gui!" || lib == "!GrassGUI!" || lib == "!disp!" || lib == "!Disp!") {
             included_libs.insert("gui");
+        } else if (lib == "!vd++!" || lib == "!VD++!") {
+            included_libs.insert("gui");
+            included_libs.insert("vdpp");
         } else if (lib == "!time!") {
             included_libs.insert("time");
         } else if (lib == "!FastMath!" || lib == "!math!") {
@@ -149,8 +152,10 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
         } else if (lib == "!hardware!" || lib == "!hw!" || lib == "!sysinfo!" || lib == "!device!") {
             included_libs.insert("hardware");
         } else if (lib == "!baremetal!" || lib == "!bm!" || lib == "!kernel!" || lib == "!BareMetal!") {
+            included_libs.insert("core");
             included_libs.insert("baremetal");
-        } else if (lib == "!vd+!" || lib == "!VD+!" || lib == "!vd!" || lib == "!VD!" || lib == "!gui!") {
+        } else if (lib == "!vd+!" || lib == "!VD+!" || lib == "!vd!" || lib == "!VD!") {
+            included_libs.insert("gui");
             included_libs.insert("vd");
             included_libs.insert("baremetal");
         } else if (lib == "!mmio!" || lib == "!io!") {
@@ -177,8 +182,10 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
             included_libs.insert("ffi");
         } else if (lib == "!langgen!" || lib == "!LANGGEN!" || lib == "!lang!") {
             included_libs.insert("langgen");
+        } else if (lib == "!display!" || lib == "!Display!") {
+            included_libs.insert("display");
         } else {
-            reportError(peek(-1).line, "Неизвестная библиотека: " + lib);
+            reportError(peek(-1).span.line, "Неизвестная библиотека: " + lib);
         }
         return true;
     }
@@ -244,7 +251,7 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
 
     // 0.2 ОЧИСТКА ЭКРАНА И ФИКСИРОВАННЫЙ ТЕКСТ: clear; clear(); not_clear { ... }; not_clear; clearable;
     if (peek().kind == TOK_IDENT && (peek().text == "clear" || peek().text == "cls")) {
-        int clr_line = peek().line;
+        int clr_line = peek().span.line;
         advance();
         requireLib("baremetal", "!baremetal!", "clear", clr_line);
         if (match(TOK_LPAREN)) match(TOK_RPAREN);
@@ -257,7 +264,7 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
     }
 
     if (peek().kind == TOK_IDENT && peek().text == "not_clear") {
-        int nc_line = peek().line;
+        int nc_line = peek().span.line;
         advance();
         requireLib("baremetal", "!baremetal!", "not_clear", nc_line);
         if (peek().kind == TOK_LBRACE) {
@@ -282,7 +289,7 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
     }
 
     if (peek().kind == TOK_IDENT && (peek().text == "clearable" || peek().text == "not_clear_off")) {
-        int co_line = peek().line;
+        int co_line = peek().span.line;
         advance();
         requireLib("baremetal", "!baremetal!", "clearable", co_line);
         if (match(TOK_LPAREN)) match(TOK_RPAREN);
@@ -297,7 +304,7 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
         return true;
     }
     if (peek().kind == TOK_IDENT && peek().text == "physical_struct") {
-        int ps_line = peek().line;
+        int ps_line = peek().span.line;
         advance();
         requireLib("baremetal", "!baremetal!", "physical_struct", ps_line);
         has_filesystem_struct = true;
@@ -311,7 +318,7 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
         return true;
     }
     if (peek().kind == TOK_IDENT && peek().text == "bm_exec") {
-        int bme_line = peek().line;
+        int bme_line = peek().span.line;
         advance();
         requireLib("baremetal", "!baremetal!", "bm_exec", bme_line);
         match(TOK_LPAREN);
@@ -323,7 +330,7 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
     }
     if (peek().kind == TOK_IDENT && (peek().text == "cat" || peek().text == "read_file")) {
         string cname = peek().text;
-        int cat_line = peek().line;
+        int cat_line = peek().span.line;
         advance();
         requireLib("baremetal", "!baremetal!", cname, cat_line);
         match(TOK_LPAREN);
@@ -335,7 +342,7 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
     }
     if (peek().kind == TOK_IDENT && (peek().text == "gui" || peek().text == "vd" || peek().text == "vd_desktop")) {
         string gname = peek().text;
-        int gui_line = peek().line;
+        int gui_line = peek().span.line;
         advance();
         requireLib("baremetal", "!baremetal!", gname, gui_line);
         if (match(TOK_LPAREN)) match(TOK_RPAREN);
@@ -344,7 +351,7 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
         return true;
     }
     if (peek().kind == TOK_IDENT && peek().text == "reboot") {
-        int rb_line = peek().line;
+        int rb_line = peek().span.line;
         advance();
         requireLib("baremetal", "!baremetal!", "reboot", rb_line);
         if (match(TOK_LPAREN)) match(TOK_RPAREN);
@@ -353,7 +360,7 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
         return true;
     }
     if (peek().kind == TOK_IDENT && peek().text == "poweroff") {
-        int po_line = peek().line;
+        int po_line = peek().span.line;
         advance();
         requireLib("baremetal", "!baremetal!", "poweroff", po_line);
         if (match(TOK_LPAREN)) match(TOK_RPAREN);
@@ -362,7 +369,7 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
         return true;
     }
     if (peek().kind == TOK_IDENT && peek().text == "pwd") {
-        int pwd_line = peek().line;
+        int pwd_line = peek().span.line;
         advance();
         requireLib("baremetal", "!baremetal!", "pwd", pwd_line);
         if (match(TOK_LPAREN)) match(TOK_RPAREN);
@@ -371,7 +378,7 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
         return true;
     }
     if (peek().kind == TOK_IDENT && peek().text == "ls") {
-        int ls_line = peek().line;
+        int ls_line = peek().span.line;
         advance();
         requireLib("baremetal", "!baremetal!", "ls()", ls_line);
         if (!has_filesystem_struct) {
@@ -391,7 +398,7 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
         return true;
     }
     if (peek().kind == TOK_IDENT && peek().text == "cd") {
-        int cd_line = peek().line;
+        int cd_line = peek().span.line;
         advance();
         requireLib("baremetal", "!baremetal!", "cd", cd_line);
         if (match(TOK_LPAREN)) {
@@ -411,7 +418,7 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
         return true;
     }
     if (peek().kind == TOK_IDENT && peek().text == "cr_folder") {
-        int cf_line = peek().line;
+        int cf_line = peek().span.line;
         advance();
         requireLib("baremetal", "!baremetal!", "cr_folder", cf_line);
         match(TOK_LPAREN);
@@ -422,7 +429,7 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
         return true;
     }
     if (peek().kind == TOK_IDENT && peek().text == "cr_file") {
-        int cf_line = peek().line;
+        int cf_line = peek().span.line;
         advance();
         requireLib("baremetal", "!baremetal!", "cr_file", cf_line);
         match(TOK_LPAREN);
@@ -439,7 +446,7 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
     }
     if (peek().kind == TOK_IDENT && peek().text == "delete") {
         if (peek(1).kind == TOK_LPAREN && peek(2).kind == TOK_STRING) {
-            int del_line = peek().line;
+            int del_line = peek().span.line;
             advance();
             requireLib("baremetal", "!baremetal!", "delete", del_line);
             match(TOK_LPAREN);
@@ -471,7 +478,7 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
         return true;
     }
     if (peek().kind == TOK_IDENT && peek().text == "copy") {
-        int cp_line = peek().line;
+        int cp_line = peek().span.line;
         advance();
         requireLib("baremetal", "!baremetal!", "copy", cp_line);
         match(TOK_LPAREN);
@@ -484,7 +491,7 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
         return true;
     }
     if (peek().kind == TOK_IDENT && peek().text == "move") {
-        int mv_line = peek().line;
+        int mv_line = peek().span.line;
         advance();
         requireLib("baremetal", "!baremetal!", "move", mv_line);
         match(TOK_LPAREN);
@@ -497,7 +504,7 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
         return true;
     }
     if (peek().kind == TOK_IDENT && peek().text == "not_show") {
-        int ns_line = peek().line;
+        int ns_line = peek().span.line;
         advance();
         requireLib("baremetal", "!baremetal!", "not_show", ns_line);
         match(TOK_LPAREN);
@@ -508,7 +515,7 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
         return true;
     }
     if (peek().kind == TOK_IDENT && peek().text == "specSign_show") {
-        int ss_line = peek().line;
+        int ss_line = peek().span.line;
         advance();
         requireLib("baremetal", "!baremetal!", "specSign_show", ss_line);
         match(TOK_LPAREN);
@@ -519,16 +526,80 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
         return true;
     }
 
-    // Top-level modifiers (public, private, protected, final, static, abstract, export)
-    while (!inside_function && peek().kind == TOK_IDENT &&
-           (peek().text == "public" || peek().text == "private" || peek().text == "protected" ||
-            peek().text == "final" || peek().text == "static" || peek().text == "abstract" || peek().text == "export")) {
-        advance();
+    // Top-level modifiers (public, private, protected, final, abstract, export, extern "C", packed)
+    bool mod_extern_c = false;
+    bool mod_export_c = false;
+    (void)mod_export_c;
+    while (!inside_function && peek().kind == TOK_IDENT) {
+        if (peek().text == "extern") {
+            advance();
+            if (peek().kind == TOK_STRING && peek().text == "C") advance();
+            mod_extern_c = true;
+        } else if (peek().text == "export") {
+            advance();
+            if (peek().kind == TOK_STRING && peek().text == "C") advance();
+            mod_export_c = true;
+        } else if (peek().text == "packed" && peek(1).kind == TOK_IDENT && peek(1).text == "struct") {
+            advance();
+            next_struct_is_packed_ = true;
+        } else if (peek().text == "public" || peek().text == "private" || peek().text == "protected" ||
+                   peek().text == "final" || peek().text == "abstract" ||
+                   peek().text == "static" || peek().text == "inline") {
+            advance();
+        } else {
+            break;
+        }
+    }
+
+    auto classify_vm_ret = [](const std::string& rt, bool is_ptr) -> std::string {
+        if (is_ptr) return "ptr";
+        if (rt == "void") return "void";
+        if (rt == "string" || rt == "str") return "str";
+        if (rt == "bool") return "bool";
+        if (rt == "int" || rt == "i32" || rt == "int32" || rt == "int32_t") return "i32";
+        if (rt == "u32" || rt == "uint32" || rt == "uint32_t") return "u32";
+        if (rt == "float" || rt == "double" || rt == "f32" || rt == "f64") return "f64";
+        return "i64";
+    };
+
+    if (!inside_function && mod_extern_c && match(TOK_LBRACE)) {
+        while (peek().kind != TOK_RBRACE && peek().kind != TOK_EOF) {
+            if (match(TOK_SEMI)) continue;
+            if (isVMTypeSpecStart()) {
+                bool is_ptr = false; std::string vec_e;
+                std::string tname = parseVMTypeSpec(is_ptr, vec_e);
+                if (peek().kind == TOK_IDENT && peek(1).kind == TOK_LPAREN) {
+                    std::string fn_nm = advance().text;
+                    match(TOK_LPAREN);
+                    int pdepth = 1;
+                    while (pdepth > 0 && peek().kind != TOK_EOF) {
+                        if (peek().kind == TOK_LPAREN) pdepth++;
+                        else if (peek().kind == TOK_RPAREN) pdepth--;
+                        advance();
+                    }
+                    match(TOK_SEMI);
+                    extern_c_funcs_[fn_nm] = classify_vm_ret(tname, is_ptr);
+                } else if (peek().kind == TOK_IDENT) {
+                    std::string gname = advance().text;
+                    match(TOK_SEMI);
+                    extern_c_globals_.insert(gname);
+                    emitByte(OP_CONST_NUM); emitDouble(0.0);
+                    emitByte(OP_DEF_VAR); emitString(gname);
+                } else {
+                    advance();
+                }
+            } else {
+                advance();
+            }
+        }
+        match(TOK_RBRACE);
+        match(TOK_SEMI);
+        return true;
     }
 
     // Enum declarations: enum [class] Name { A, B = 1, ... };
     if (matchIdent("enum")) {
-        bool is_scoped = (matchIdent("class") || matchIdent("struct"));
+        if (matchIdent("class") || matchIdent("struct")) {}
         if (peek().kind == TOK_IDENT) {
             std::string ename = advance().text;
             if (match(TOK_COLON) && peek().kind == TOK_IDENT) advance();
@@ -546,9 +617,7 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
                             next_val = neg ? -v : v;
                         }
                     }
-                    emap[mname] = next_val;
-                    if (!is_scoped) unscoped_enum_vals_[mname] = next_val;
-                    next_val++;
+                    emap[mname] = next_val++;
                     match(TOK_COMMA);
                 }
                 consume(TOK_RBRACE, "Ожидалась закрывающая фигурная скобка '}' у enum!");
@@ -558,63 +627,68 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
         return true;
     }
 
-    // 1. ОБЪЯВЛЕНИЕ ФУНКЦИЙ (int main() {}, take my_func() {}, void my_func() {}, Token* make() {}, vec<int>* get() {})
+    // 1. ОБЪЯВЛЕНИЕ ФУНКЦИЙ (int main() {}, take my_func() {}, void my_func() {}, ptr<u8> kmalloc(...) {})
     bool is_func_decl = false;
-    if (!inside_function && isVMVecTypeStart()) {
-        int off = 2;
-        int depth = 1;
-        while (peek(off).kind != TOK_EOF && depth > 0) {
-            if (peek(off).kind == TOK_LT) depth++;
-            else if (peek(off).kind == TOK_GT) depth--;
+    bool is_proto_decl = false;
+    if (!inside_function && isVMTypeSpecStart()) {
+        int off = 0;
+        while (peek(off).kind == TOK_IDENT && (peek(off).text == "volatile" || peek(off).text == "const")) off++;
+        if ((peek(off).text == "ptr" || peek(off).text == "vec" || peek(off).text == "vector") && peek(off + 1).kind == TOK_LT) {
             off++;
+            int d = 0;
+            while (peek(off).kind != TOK_EOF) {
+                if (peek(off).kind == TOK_LT) d++;
+                else if (peek(off).kind == TOK_GT) { d--; if (d <= 0) { off++; break; } }
+                else if (peek(off).kind == TOK_SHR) { d -= 2; if (d <= 0) { off++; break; } }
+                off++;
+            }
+        } else {
+            off++;
+            while (peek(off).kind == TOK_COLON_COLON && peek(off + 1).kind == TOK_IDENT) off += 2;
         }
         while (peek(off).kind == TOK_STAR) off++;
         if (peek(off).kind == TOK_IDENT && peek(off + 1).kind == TOK_LPAREN) {
-            int scan = off + 2;
+            size_t scan = (size_t)off + 2;
             int pdepth = 1;
-            while (peek(scan).kind != TOK_EOF && pdepth > 0) {
-                if (peek(scan).kind == TOK_LPAREN) pdepth++;
-                else if (peek(scan).kind == TOK_RPAREN) pdepth--;
+            while (peek((int)scan).kind != TOK_EOF && pdepth > 0) {
+                if (peek((int)scan).kind == TOK_LPAREN) pdepth++;
+                else if (peek((int)scan).kind == TOK_RPAREN) pdepth--;
                 scan++;
             }
-            if (pdepth == 0 && peek(scan).kind == TOK_LBRACE) {
-                is_func_decl = true;
-            }
-        }
-    } else if (!inside_function && peek().kind == TOK_IDENT &&
-        (isTypeOrFuncKeyword(peek().text) || g_struct_registry.count(peek().text) || enum_types_.count(peek().text))) {
-        size_t off = 1;
-        while (peek(off).kind == TOK_STAR) off++;
-        if (peek(off).kind == TOK_IDENT && peek(off + 1).kind == TOK_LPAREN) {
-            size_t scan = off + 2;
-            int pdepth = 1;
-            while (peek(scan).kind != TOK_EOF && pdepth > 0) {
-                if (peek(scan).kind == TOK_LPAREN) pdepth++;
-                else if (peek(scan).kind == TOK_RPAREN) pdepth--;
-                scan++;
-            }
-            if (pdepth == 0 && peek(scan).kind == TOK_LBRACE) {
-                is_func_decl = true;
+            if (pdepth == 0) {
+                if (peek((int)scan).kind == TOK_LBRACE) is_func_decl = true;
+                else if (peek((int)scan).kind == TOK_SEMI) is_proto_decl = true;
             }
         }
     }
+    if (is_proto_decl) {
+        bool ret_is_ptr = false; std::string ret_vec_e;
+        string ret_type_tok = parseVMTypeSpec(ret_is_ptr, ret_vec_e);
+        string fn_name = advance().text;
+        match(TOK_LPAREN);
+        int pdepth = 1;
+        while (pdepth > 0 && peek().kind != TOK_EOF) {
+            if (peek().kind == TOK_LPAREN) pdepth++;
+            else if (peek().kind == TOK_RPAREN) pdepth--;
+            advance();
+        }
+        match(TOK_SEMI);
+        if (mod_extern_c) {
+            extern_c_funcs_[fn_name] = classify_vm_ret(ret_type_tok, ret_is_ptr);
+        }
+        return true;
+    }
     if (is_func_decl) {
-        int fn_line = peek().line;
+        int fn_line = peek().span.line;
         requireLib("core", "!GrassGreen!", "объявление функции", fn_line);
 
-        string ret_type_tok;
-        bool ret_is_ptr = false;
-        if (isVMVecTypeStart()) {
-            ret_type_tok = "vec<" + parseVMVecInnerType() + ">";
-        } else {
-            ret_type_tok = advance().text;
-        }
-        while (match(TOK_STAR)) ret_is_ptr = true;
+        bool ret_is_ptr = false; std::string ret_vec_e;
+        string ret_type_tok = parseVMTypeSpec(ret_is_ptr, ret_vec_e);
         string fn_name = advance().text;
         while (match(TOK_COLON_COLON)) {
             if (peek().kind == TOK_IDENT) fn_name += "::" + advance().text;
         }
-        if (!current_ns_.empty() && fn_name.find("::") == string::npos) {
+        if (!current_ns_.empty() && fn_name.find("::") == string::npos && !mod_export_c && !mod_extern_c) {
             fn_name = current_ns_ + "::" + fn_name;
         }
         if (g_struct_registry.count(ret_type_tok)) {
@@ -623,40 +697,30 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
         }
         vector<string> params;
         vector<pair<string, string>> param_structs;
-        vector<string> param_chars;
 
         match(TOK_LPAREN);
         if (peek().kind != TOK_RPAREN && peek().kind != TOK_EOF) {
             while (true) {
+                if (match(TOK_ELLIPSIS)) break;
                 string ptype;
                 string pvec_elem;
-                bool pis_ptr = false;
-                if (isVMVecTypeStart()) {
-                    pvec_elem = parseVMVecInnerType();
-                    while (match(TOK_STAR)) pis_ptr = true;
-                } else if (isTypeOrFuncKeyword(peek().text) || g_struct_registry.count(peek().text) || enum_types_.count(peek().text)) {
-                    ptype = advance().text;
-                    while (match(TOK_STAR)) pis_ptr = true;
+                bool p_is_ptr = false;
+                if (isVMTypeSpecStart()) {
+                    ptype = parseVMTypeSpec(p_is_ptr, pvec_elem);
                 }
+                if (ptype == "void" && !p_is_ptr && peek().kind == TOK_RPAREN) break;
+                if (peek().kind != TOK_IDENT) break;
                 string pname = advance().text;
                 params.push_back(pname);
                 if (!pvec_elem.empty()) {
                     var_vec_types_[pname] = pvec_elem;
                 } else if (!ptype.empty() && g_struct_registry.count(ptype)) {
                     param_structs.push_back({pname, ptype});
-                } else if (ptype == "char" && !pis_ptr) {
-                    param_chars.push_back(pname);
                 }
                 if (!match(TOK_COMMA)) break;
             }
         }
         consume(TOK_RPAREN, "Ожидалась закрывающая круглая скобка ')'!");
-
-        bool prev_ret_char = current_fn_returns_char_;
-        current_fn_returns_char_ = (ret_type_tok == "char" && !ret_is_ptr);
-        if (current_fn_returns_char_) {
-            char_ret_funcs_.insert(fn_name);
-        }
 
         emitByte(OP_JUMP);
         size_t skip_patch = code.size();
@@ -671,9 +735,6 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
         }
         user_functions[mangled_fn] = { entry_ip, params };
         func_table[mangled_fn] = entry_ip;
-        if (current_fn_returns_char_) {
-            char_ret_funcs_.insert(mangled_fn);
-        }
 
         if (!params.empty()) {
             emitByte(OP_PARAM_PROLOGUE);
@@ -691,7 +752,6 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
             auto saved_scopes = std::move(vm_scopes_);
             auto saved_loop_depths = std::move(loop_scope_depths_);
             auto saved_cont_depths = std::move(continue_scope_depths_);
-            auto saved_char_vars = char_vars_;
             vm_scopes_.clear();
             loop_scope_depths_.clear();
             continue_scope_depths_.clear();
@@ -699,17 +759,12 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
             for (const auto& ps : param_structs) {
                 registerVMVarType(ps.first, ps.second);
             }
-            for (const auto& pc : param_chars) {
-                char_vars_.insert(pc);
-            }
             parseBlock();
             popVMScope(false);
-            char_vars_ = std::move(saved_char_vars);
             vm_scopes_ = std::move(saved_scopes);
             loop_scope_depths_ = std::move(saved_loop_depths);
             continue_scope_depths_ = std::move(saved_cont_depths);
         }
-        current_fn_returns_char_ = prev_ret_char;
 
         emitByte(OP_CONST_NUM);
         emitDouble(0.0);
@@ -762,12 +817,13 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
         return true;
     }
 
-    // Разрешаем объявление глобальных переменных (take, int, string, void и т.д.) на верхнем уровне
+    // Разрешаем объявление глобальных переменных (take, int, string, void, ptr<T> и т.д.) на верхнем уровне
     if (!inside_function && !is_special_file) {
         bool is_var_decl = (peek().kind == TOK_IDENT &&
-            (isVarKeyword(peek().text) || peek().text == "take" || peek().text == "volatile" || g_struct_registry.count(peek().text)));
+            (isVarKeyword(peek().text) || peek().text == "take" || peek().text == "volatile" ||
+             isVMTypeSpecStart() || g_struct_registry.count(peek().text)));
         if (!is_var_decl) {
-            reportError(peek().line, "Инструкция '" + peek().text + "' находится вне функции! Весь исполняемый код (кроме объявлений переменных через take/тип) должен быть внутри функций.");
+            reportError(peek().span.line, "Инструкция '" + peek().text + "' находится вне функции! Весь исполняемый код (кроме объявлений переменных через take/тип) должен быть внутри функций.");
             synchronize();
             return true;
         }
@@ -803,7 +859,6 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
     if (matchIdent("return")) {
         if (peek().kind != TOK_SEMI && peek().kind != TOK_RBRACE && peek().kind != TOK_EOF) {
             parseExpression();
-            if (current_fn_returns_char_) emitByte(OP_TO_CHAR);
         } else {
             emitByte(OP_CONST_NUM);
             emitDouble(0.0);
@@ -830,21 +885,30 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
 
     // Встроенный ассемблер ядра: asm { ... } или asm("...")
     if (matchIdent("asm") || matchIdent("__asm__")) {
-        int asm_line = peek(-1).line;
-        requireLib("asm", "!asm!", "asm", asm_line);
+        int asm_line = peek(-1).span.line;
+        if (!included_libs.count("asm") && !included_libs.count("baremetal")) {
+            requireLib("asm", "!asm!", "asm", asm_line);
+        }
         string asm_body;
         if (match(TOK_LBRACE)) {
             int depth = 1;
-            int last_line = peek().line;
+            int last_line = peek().span.line;
             while (peek().kind != TOK_EOF) {
                 if (peek().kind == TOK_LBRACE) depth++;
                 else if (peek().kind == TOK_RBRACE) {
                     depth--;
                     if (depth == 0) { advance(); break; }
                 }
-                if (peek().line > last_line) {
+                if (peek().kind == TOK_STRING && depth == 1) {
+                    if (!asm_body.empty() && asm_body.back() != '\n') asm_body += "\n";
+                    asm_body += advance().text;
+                    match(TOK_SEMI);
+                    last_line = peek(-1).span.line;
+                    continue;
+                }
+                if (peek().span.line > last_line) {
                     asm_body += "\n";
-                    last_line = peek().line;
+                    last_line = peek().span.line;
                 } else if (!asm_body.empty() && asm_body.back() != '\n') {
                     asm_body += " ";
                 }
@@ -865,7 +929,7 @@ bool BytecodeCompiler::parseStatementHeaderAndOS() {
                 return true;
             }
         } else {
-            reportError(peek().line, "Ожидалось '{' или '(' после ключевого слова asm");
+            reportError(peek().span.line, "Ожидалось '{' или '(' после ключевого слова asm");
             return true;
         }
         emitByte(OP_CONST_STR); emitString(asm_body);

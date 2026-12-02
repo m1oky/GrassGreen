@@ -10,6 +10,8 @@ mkdir -p bin
 
 g++ -std=c++20 -O3 -s -static -static-libgcc -static-libstdc++ -Isrc -Iinclude \
   src/cli/grassc.cpp \
+  src/frontend/GrassDiagnostic.cpp \
+  src/frontend/GrassLexer.cpp \
   src/frontend/GrassSyntax.cpp \
   src/frontend/GrassSema.cpp \
   src/frontend/GrassImport.cpp \
@@ -47,15 +49,17 @@ g++ -std=c++20 -O3 -s -static -static-libgcc -static-libstdc++ -Isrc -Iinclude \
   src/runtime/GrassTg.cpp \
   src/runtime/GrassHardware.cpp \
   src/media/Grass2DGraphics.cpp \
+  src/media/GrassDisplay.cpp \
   src/media/GrassGfx3D.cpp \
   src/media/gui_engine.cpp \
+  src/media/GrassGpuBackend.cpp \
   src/media/GrassAudio.cpp \
   src/media/GrassPhysics.cpp \
   src/media/CoreMath.cpp \
   src/media/FastMath.cpp \
   src/media/GrassMath3D.cpp \
   -o bin/grassc \
-  -pthread -ldl
+  -pthread -ldl -lGL
 
 cp bin/grassc bin/grg
 chmod +x bin/grassc bin/grg
@@ -65,7 +69,7 @@ g++ -std=c++17 -O3 -Isrc -Iinclude src/cli/gpm.cpp -o bin/gpm
 chmod +x bin/gpm
 
 echo "[GrassCompiler] Building libgrassvm shared library..."
-g++ -std=c++17 -O3 -shared -fPIC src/vm/grassvm_capi.cpp -Isrc -Iinclude -o bin/libgrassvm.so
+g++ -std=c++17 -O3 -shared -fPIC src/vm/grassvm_capi.cpp src/media/GrassDisplay.cpp -Isrc -Iinclude -o bin/libgrassvm.so
 
 echo "[GrassCompiler] Build SUCCESSFUL: bin/grassc, bin/grg, bin/gpm, bin/libgrassvm.so"
 

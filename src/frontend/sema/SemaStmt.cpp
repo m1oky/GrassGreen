@@ -83,21 +83,49 @@ void GrassSema::checkFunctionDecl(const FunctionDeclAST* func) {
     current_function_ = &sym;
     enterScope(Scope::Kind::Function);
 
+    if (sym.is_extern_c || sym.is_export_c) {
+        std::string abi_kind = sym.is_extern_c ? "extern \"C\"" : "export \"C\"";
+        std::string r_ru, r_en;
+        if (!isCABICompatibleType(sym.return_type, true, r_ru, r_en)) {
+            reportError(func->span, "E220",
+                        "Несовместимость с C-ABI в возвращаемом типе " + abi_kind + " функции '" + func->name + "': " + r_ru,
+                        "Используйте C-совместимый тип (int, u8..u64, i8..i64, usize, float, double, bool, ptr<T>, string, struct)");
+        }
+        for (size_t pi = 0; pi < sym.params.size(); ++pi) {
+            SourceSpan pspan = (pi < func->params.size()) ? func->params[pi].span : func->span;
+            std::string p_ru, p_en;
+            if (!isCABICompatibleType(sym.params[pi].second, false, p_ru, p_en)) {
+                reportError(pspan, "E220",
+                            "Несовместимость с C-ABI в параметре '" + sym.params[pi].first + "' " + abi_kind + " функции '" + func->name + "': " + p_ru,
+                            "Используйте C-совместимый тип (int, u8..u64, i8..i64, usize, float, double, bool, ptr<T>, string, struct)");
+            }
+        }
+    }
+
     // Declare parameters in function scope
-    for (const auto& param : sym.params) {
+    for (size_t pi = 0; pi < sym.params.size(); ++pi) {
+        const auto& param = sym.params[pi];
+        SourceSpan pspan = (pi < func->params.size()) ? func->params[pi].span : func->span;
         if (param.second.is_vec()) {
-            reportError(func->loc,
-                "Parameter '" + param.first + "' of type '" + param.second.toString() +
-                "' cannot be passed by value (implicit shallow copy is forbidden to prevent double-free).",
-                "Pass by pointer '" + param.second.toString() + "*' instead");
+            reportError(pspan, "E215",
+                        tr("параметр '" + param.first + "' типа '" + param.second.toString() +
+                           "' нельзя передавать по значению (поверхностное копирование запрещено)",
+                           "Parameter '" + param.first + "' of type '" + param.second.toString() +
+                           "' cannot be passed by value (implicit shallow copy is forbidden to prevent double-free)."),
+                        tr("Передавайте по указателю '" + param.second.toString() + "*'",
+                           "Pass by pointer '" + param.second.toString() + "*' instead"));
         }
         VariableSymbol vsym;
         vsym.name = param.first;
         vsym.type = param.second;
-        vsym.loc = func->loc;
+        vsym.span = pspan;
         vsym.is_initialized = true;
         if (!current_scope_->declareVariable(vsym)) {
-            reportError(func->loc, "Duplicate parameter name '" + param.first + "' in function '" + func->name + "'.", "Parameter names must be unique");
+            reportError(pspan, "E202",
+                        tr("повторное объявление параметра '" + param.first + "' в функции '" + func->name + "'",
+                           "Duplicate parameter name '" + param.first + "' in function '" + func->name + "'."),
+                        tr("Имена параметров функции должны быть уникальными",
+                           "Parameter names must be unique"));
         }
     }
 
@@ -107,9 +135,11 @@ void GrassSema::checkFunctionDecl(const FunctionDeclAST* func) {
         // Check return on all control paths for non-void functions
         if (!sym.return_type.is_void() && !sym.return_type.is_any() && (func->name != "main" || strict_mode_)) {
             if (!returnsOnAllPaths(func->body.get())) {
-                reportError(func->loc,
-                    "Not all control paths return a value in function '" + func->name + "'.",
-                    "Ensure every branch returns a value of type '" + sym.return_type.toString() + "'");
+                reportError(func->span, "E208",
+                            tr("не все пути выполнения возвращают значение в функции '" + func->name + "'",
+                               "Not all control paths return a value in function '" + func->name + "'."),
+                            tr("Убедитесь, что каждая ветка возвращает значение типа '" + sym.return_type.toString() + "'",
+                               "Ensure every branch returns a value of type '" + sym.return_type.toString() + "'"));
             }
         }
     }
@@ -129,20 +159,26 @@ void GrassSema::checkStructDecl(const StructDeclAST* st) {
         if (m->is_destructor) {
             dtor_count++;
             if (dtor_count > 1) {
-                reportError(m->loc,
-                    "Struct '" + st->name + "' cannot declare more than one destructor.",
-                    "Keep at most one destructor declaration per struct");
+                reportError(m->span, "E216",
+                            tr("структура '" + st->name + "' не может содержать больше одного деструктора",
+                               "Struct '" + st->name + "' cannot declare more than one destructor."),
+                            tr("Оставьте только один деструктор в структуре",
+                               "Keep at most one destructor declaration per struct"));
             }
             std::string dname = (!m->name.empty() && m->name[0] == '~') ? m->name.substr(1) : m->name;
             if (dname != st->name) {
-                reportError(m->loc,
-                    "Destructor name '~" + dname + "' does not match struct name '" + st->name + "'.",
-                    "Rename destructor to '~" + st->name + "'");
+                reportError(m->span, "E216",
+                            tr("имя деструктора '~" + dname + "' не совпадает с именем структуры '" + st->name + "'",
+                               "Destructor name '~" + dname + "' does not match struct name '" + st->name + "'."),
+                            tr("Переименуйте деструктор в '~" + st->name + "'",
+                               "Rename destructor to '~" + st->name + "'"));
             }
             if (!m->params.empty()) {
-                reportError(m->loc,
-                    "Destructor '~" + st->name + "()' cannot take any parameters.",
-                    "Remove parameters from '~" + st->name + "()'");
+                reportError(m->span, "E216",
+                            tr("деструктор '~" + st->name + "()' не может принимать параметры",
+                               "Destructor '~" + st->name + "()' cannot take any parameters."),
+                            tr("Удалите параметры из '~" + st->name + "()'",
+                               "Remove parameters from '~" + st->name + "()'"));
             }
         }
         const FunctionSymbol* msym_ptr = nullptr;
@@ -169,32 +205,26 @@ void GrassSema::checkStructDecl(const StructDeclAST* st) {
         const FunctionSymbol& msym = *msym_ptr;
 
         current_function_ = &msym;
-        ctor_assigned_final_fields_.clear();
         enterScope(Scope::Kind::Function);
 
-        if (!m->is_static) {
-            // Add 'this' pointer in struct method scope
-            VariableSymbol this_sym;
-            this_sym.name = "this";
-            this_sym.type = SemaType::Ptr(SemaType::CustomStruct(st->name));
-            this_sym.loc = m->loc;
-            this_sym.is_initialized = true;
-            current_scope_->declareVariable(this_sym);
-        }
+        VariableSymbol this_sym;
+        this_sym.name = "this";
+        this_sym.type = SemaType::Ptr(SemaType::CustomStruct(st->name));
+        this_sym.span = m->span;
+        this_sym.is_initialized = true;
+        current_scope_->declareVariable(this_sym);
 
-        for (const auto& p : msym.params) {
+        for (size_t pi = 0; pi < msym.params.size(); ++pi) {
+            const auto& p = msym.params[pi];
             VariableSymbol vsym;
             vsym.name = p.first;
             vsym.type = p.second;
-            vsym.loc = m->loc;
+            vsym.span = (pi < m->params.size()) ? m->params[pi].span : m->span;
             vsym.is_initialized = true;
             current_scope_->declareVariable(vsym);
         }
 
         for (const auto& mi : m->member_inits) {
-            if (m->is_constructor && current_struct_->final_fields.count(mi.member_name)) {
-                ctor_assigned_final_fields_.insert(mi.member_name);
-            }
             for (const auto& a : mi.args) checkExpr(a.get());
         }
 
@@ -202,14 +232,15 @@ void GrassSema::checkStructDecl(const StructDeclAST* st) {
             checkBlockStmt(m->body.get());
             if (!m->is_constructor && !m->is_destructor && !msym.return_type.is_void() && !msym.return_type.is_any()) {
                 if (!returnsOnAllPaths(m->body.get())) {
-                    reportError(m->loc,
-                        "Not all control paths return a value in method '" + m->name + "'.",
-                        "Ensure every branch returns a value of type '" + msym.return_type.toString() + "'");
+                    reportError(m->span, "E208",
+                                tr("не все пути выполнения возвращают значение в методе '" + m->name + "'",
+                                   "Not all control paths return a value in method '" + m->name + "'."),
+                                tr("Убедитесь, что каждая ветка возвращает значение типа '" + msym.return_type.toString() + "'",
+                                   "Ensure every branch returns a value of type '" + msym.return_type.toString() + "'"));
                 }
             }
         }
 
-        ctor_assigned_final_fields_.clear();
         exitScope();
         current_function_ = nullptr;
     }
@@ -222,30 +253,31 @@ void GrassSema::checkClassDecl(const ClassDeclAST* cls) {
     if (it == structs_.end()) return;
     current_struct_ = &it->second;
 
-    // Check base class existence, finality and cycle detection
     if (!cls->base_class.empty()) {
         std::unordered_set<std::string> chain;
         chain.insert(cls->name);
         std::string cur = cls->base_class;
-        bool checked_direct_base = false;
         while (!cur.empty()) {
             if (chain.count(cur)) {
-                reportError(cls->loc, "Cyclic inheritance detected involving class '" + cur + "' and '" + cls->name + "'.", "Remove cyclic dependency in class hierarchy");
+                reportError(cls->span, "E216",
+                            tr("обнаружено циклическое наследование между классами '" + cur + "' и '" + cls->name + "'",
+                               "Cyclic inheritance detected involving class '" + cur + "' and '" + cls->name + "'."),
+                            tr("Устраните циклическую зависимость в иерархии классов",
+                               "Remove cyclic dependency in class hierarchy"));
                 break;
             }
             chain.insert(cur);
             const StructSymbol* base_sym = findStruct(cur);
             if (!base_sym) {
-                reportError(cls->loc, "Base class '" + cur + "' not found for class '" + cls->name + "'.", "Declare base class before inheriting");
+                std::vector<std::string> cls_cands;
+                for (const auto& kv : structs_) cls_cands.push_back(kv.first);
+                reportError(cls->span, "E216",
+                            tr("базовый класс '" + cur + "' не найден для класса '" + cls->name + "'",
+                               "Base class '" + cur + "' not found for class '" + cls->name + "'."),
+                            hintWithTypo(cur, cls_cands,
+                                         "Объявите базовый класс перед наследованием",
+                                         "Declare base class before inheriting"));
                 break;
-            }
-            if (!checked_direct_base) {
-                checked_direct_base = true;
-                if (base_sym->is_final) {
-                    reportError(cls->loc,
-                        "Cannot inherit from final class '" + cls->base_class + "'.",
-                        "Remove 'final' from base class or do not inherit from it");
-                }
             }
             cur = base_sym->base_class;
         }
@@ -256,20 +288,26 @@ void GrassSema::checkClassDecl(const ClassDeclAST* cls) {
         if (m->is_destructor) {
             dtor_count++;
             if (dtor_count > 1) {
-                reportError(m->loc,
-                    "Class '" + cls->name + "' cannot declare more than one destructor.",
-                    "Keep at most one destructor declaration per class");
+                reportError(m->span, "E216",
+                            tr("класс '" + cls->name + "' не может содержать больше одного деструктора",
+                               "Class '" + cls->name + "' cannot declare more than one destructor."),
+                            tr("Оставьте только один деструктор в классе",
+                               "Keep at most one destructor declaration per class"));
             }
             std::string dname = (!m->name.empty() && m->name[0] == '~') ? m->name.substr(1) : m->name;
             if (dname != cls->name) {
-                reportError(m->loc,
-                    "Destructor name '~" + dname + "' does not match class name '" + cls->name + "'.",
-                    "Rename destructor to '~" + cls->name + "'");
+                reportError(m->span, "E216",
+                            tr("имя деструктора '~" + dname + "' не совпадает с именем класса '" + cls->name + "'",
+                               "Destructor name '~" + dname + "' does not match class name '" + cls->name + "'."),
+                            tr("Переименуйте деструктор в '~" + cls->name + "'",
+                               "Rename destructor to '~" + cls->name + "'"));
             }
             if (!m->params.empty()) {
-                reportError(m->loc,
-                    "Destructor '~" + cls->name + "()' cannot take any parameters.",
-                    "Remove parameters from '~" + cls->name + "()'");
+                reportError(m->span, "E216",
+                            tr("деструктор '~" + cls->name + "()' не может принимать параметры",
+                               "Destructor '~" + cls->name + "()' cannot take any parameters."),
+                            tr("Удалите параметры из '~" + cls->name + "()'",
+                               "Remove parameters from '~" + cls->name + "()'"));
             }
         }
         const FunctionSymbol* msym_ptr = nullptr;
@@ -296,31 +334,26 @@ void GrassSema::checkClassDecl(const ClassDeclAST* cls) {
         const FunctionSymbol& msym = *msym_ptr;
 
         current_function_ = &msym;
-        ctor_assigned_final_fields_.clear();
         enterScope(Scope::Kind::Function);
 
-        if (!m->is_static) {
-            VariableSymbol this_sym;
-            this_sym.name = "this";
-            this_sym.type = SemaType::Ptr(SemaType::CustomStruct(cls->name));
-            this_sym.loc = m->loc;
-            this_sym.is_initialized = true;
-            current_scope_->declareVariable(this_sym);
-        }
+        VariableSymbol this_sym;
+        this_sym.name = "this";
+        this_sym.type = SemaType::Ptr(SemaType::CustomStruct(cls->name));
+        this_sym.span = m->span;
+        this_sym.is_initialized = true;
+        current_scope_->declareVariable(this_sym);
 
-        for (const auto& p : msym.params) {
+        for (size_t pi = 0; pi < msym.params.size(); ++pi) {
+            const auto& p = msym.params[pi];
             VariableSymbol vsym;
             vsym.name = p.first;
             vsym.type = p.second;
-            vsym.loc = m->loc;
+            vsym.span = (pi < m->params.size()) ? m->params[pi].span : m->span;
             vsym.is_initialized = true;
             current_scope_->declareVariable(vsym);
         }
 
         for (const auto& mi : m->member_inits) {
-            if (m->is_constructor && current_struct_->final_fields.count(mi.member_name)) {
-                ctor_assigned_final_fields_.insert(mi.member_name);
-            }
             for (const auto& a : mi.args) checkExpr(a.get());
         }
 
@@ -328,14 +361,15 @@ void GrassSema::checkClassDecl(const ClassDeclAST* cls) {
             checkBlockStmt(m->body.get());
             if (!m->is_constructor && !m->is_destructor && !msym.return_type.is_void() && !msym.return_type.is_any()) {
                 if (!returnsOnAllPaths(m->body.get())) {
-                    reportError(m->loc,
-                        "Not all control paths return a value in method '" + m->name + "'.",
-                        "Ensure every branch returns a value of type '" + msym.return_type.toString() + "'");
+                    reportError(m->span, "E208",
+                                tr("не все пути выполнения возвращают значение в методе '" + m->name + "'",
+                                   "Not all control paths return a value in method '" + m->name + "'."),
+                                tr("Убедитесь, что каждая ветка возвращает значение типа '" + msym.return_type.toString() + "'",
+                                   "Ensure every branch returns a value of type '" + msym.return_type.toString() + "'"));
                 }
             }
         }
 
-        ctor_assigned_final_fields_.clear();
         exitScope();
         current_function_ = nullptr;
     }
@@ -405,6 +439,8 @@ void GrassSema::checkStmt(const StmtAST* stmt) {
         case NodeKind::StreamIOStmt:
             checkStreamIOStmt(static_cast<const StreamIOStmtAST*>(stmt));
             break;
+        case NodeKind::AsmStmt:
+            break;
         default:
             break;
     }
@@ -419,38 +455,49 @@ void GrassSema::checkBlockStmt(const BlockStmtAST* block) {
 
 void GrassSema::checkVarDeclStmt(const VarDeclStmtAST* vdecl) {
     if (current_scope_->isDeclaredInCurrentScope(vdecl->var_name)) {
-        reportError(vdecl->loc,
-            "Redeclaration of variable '" + vdecl->var_name + "' in the same scope.",
-            "Variables cannot be redeclared in the same block");
+        reportError(vdecl->span, "E202",
+                    tr("повторное объявление переменной '" + vdecl->var_name + "' в одной области видимости",
+                       "Redeclaration of variable '" + vdecl->var_name + "' in the same scope."),
+                    tr("Переменные нельзя повторно объявлять в одном блоке",
+                       "Variables cannot be redeclared in the same block"));
         return;
     }
 
-    SemaType decl_type = resolveType(vdecl->type_name, vdecl->pointer_depth, vdecl->loc);
+    SemaType decl_type = resolveType(vdecl->type_name, vdecl->pointer_depth, vdecl->type_ref.span.isValid() ? vdecl->type_ref.span : vdecl->span);
+
+    if (vdecl->is_extern_c) {
+        std::string g_ru, g_en;
+        if (!isCABICompatibleType(decl_type, false, g_ru, g_en)) {
+            reportError(vdecl->span, "E220",
+                        "Несовместимость с C-ABI во внешнем символе extern \"C\" '" + vdecl->var_name + "': " + g_ru,
+                        "Внешний символ C должен иметь C-совместимый тип");
+        }
+    }
 
     if (vdecl->type_name == "take" || (strict_mode_ && (vdecl->type_name == "auto" || vdecl->type_name == "var"))) {
         if (!vdecl->init_expr) {
-            if (vdecl->type_name == "take") {
-                reportError(vdecl->loc,
-                    "Переменная через 'take' требует начального значения; укажите явный тип 'int', 'string' или другой тип",
-                    "Используйте 'take " + vdecl->var_name + " = ...;' или явный тип");
-            } else {
-                reportError(vdecl->loc,
-                    "Variable '" + vdecl->var_name + "' declared with '" + vdecl->type_name + "' must have an explicit initializer for type deduction.",
-                    "Provide initializer expression");
-            }
+            reportError(vdecl->span, "E203",
+                        tr("переменная '" + vdecl->var_name + "', объявленная с 'take', должна иметь инициализатор для вывода типа",
+                           "Variable '" + vdecl->var_name + "' declared with 'take' must have an explicit initializer for type deduction."),
+                        tr("Укажите начальное значение через '='",
+                           "Provide initializer expression"));
             return;
         }
         SemaType init_type = checkExpr(vdecl->init_expr.get());
         if (init_type.is_void()) {
-            reportError(vdecl->loc,
-                "Cannot deduce type for 'take' variable '" + vdecl->var_name + "' from 'void' expression.",
-                "Initializer expression must return a non-void value");
+            reportError(vdecl->init_expr->span, "E203",
+                        tr("невозможно вывести тип переменной '" + vdecl->var_name + "' из выражения типа 'void'",
+                           "Cannot deduce type for 'take' variable '" + vdecl->var_name + "' from 'void' expression."),
+                        tr("Выражение инициализации должно возвращать значение",
+                           "Initializer expression must return a non-void value"));
             return;
         }
         if (init_type.is_vec()) {
-            reportError(vdecl->loc,
-                "Cannot shallow-copy '" + init_type.toString() + "' into 'take " + vdecl->var_name + "'.",
-                "Use a pointer '&" + vdecl->var_name + "' instead of copying a RAII vec");
+            reportError(vdecl->init_expr->span, "E215",
+                        tr("нельзя поверхностно копировать '" + init_type.toString() + "' в 'take " + vdecl->var_name + "'",
+                           "Cannot shallow-copy '" + init_type.toString() + "' into 'take " + vdecl->var_name + "'."),
+                        tr("Используйте указатель '&" + vdecl->var_name + "' вместо копирования RAII-вектора",
+                           "Use a pointer '&" + vdecl->var_name + "' instead of copying a RAII vec"));
         }
         decl_type = init_type;
     } else if (vdecl->is_direct_ctor) {
@@ -469,17 +516,22 @@ void GrassSema::checkVarDeclStmt(const VarDeclStmtAST* vdecl) {
                     }
                 }
                 if (!matched_ctor) {
-                    reportError(vdecl->loc,
-                        "No matching constructor for '" + decl_type.name + "' taking " +
-                        std::to_string(arg_types.size()) + " arguments.",
-                        "Provide constructor arguments matching declaration");
+                    reportError(vdecl->span, "E206",
+                                tr("нет подходящего конструктора для '" + decl_type.name + "' с " + std::to_string(arg_types.size()) + " аргументами",
+                                   "No matching constructor for '" + decl_type.name + "' taking " +
+                                   std::to_string(arg_types.size()) + " arguments."),
+                                tr("Передайте аргументы в соответствии с объявлением конструктора",
+                                   "Provide constructor arguments matching declaration"));
                 } else {
                     for (size_t ai = 0; ai < arg_types.size(); ++ai) {
-                        if (!isAssignableTo(arg_types[ai], matched_ctor->params[ai].second)) {
-                            reportError(vdecl->ctor_args[ai]->loc,
-                                "Constructor argument " + std::to_string(ai + 1) + " for '" + decl_type.name +
-                                "' expected '" + matched_ctor->params[ai].second.toString() +
-                                "', got '" + arg_types[ai].toString() + "'.");
+                        if (!arg_types[ai].is_assignable_to(matched_ctor->params[ai].second, strict_mode_)) {
+                            reportError(vdecl->ctor_args[ai]->span, "E207",
+                                        tr("аргумент " + std::to_string(ai + 1) + " конструктора '" + decl_type.name +
+                                           "' ожидал '" + matched_ctor->params[ai].second.toString() + "', но получен '" + arg_types[ai].toString() + "'",
+                                           "Constructor argument " + std::to_string(ai + 1) + " for '" + decl_type.name +
+                                           "' expected '" + matched_ctor->params[ai].second.toString() +
+                                           "', got '" + arg_types[ai].toString() + "'."),
+                                        tr("Проверьте тип аргумента конструктора", "Ensure argument matches parameter type"));
                         }
                     }
                 }
@@ -488,26 +540,32 @@ void GrassSema::checkVarDeclStmt(const VarDeclStmtAST* vdecl) {
     } else if (vdecl->init_expr) {
         SemaType init_type = checkExpr(vdecl->init_expr.get());
         if (decl_type.is_vec() || init_type.is_vec()) {
-            reportError(vdecl->loc,
-                "Cannot shallow-copy initialize '" + decl_type.toString() + " " + vdecl->var_name + "'.",
-                "Declare 'vec<T>' without initializer or borrow via '" + decl_type.toString() + "*'");
+            reportError(vdecl->span, "E215",
+                        tr("нельзя инициализировать '" + decl_type.toString() + " " + vdecl->var_name + "' поверхностным копированием",
+                           "Cannot shallow-copy initialize '" + decl_type.toString() + " " + vdecl->var_name + "'."),
+                        tr("Объявите 'vec<T>' без инициализатора или заимствуйте через '" + decl_type.toString() + "*'",
+                           "Declare 'vec<T>' without initializer or borrow via '" + decl_type.toString() + "*'"));
         } else if (decl_type.is_any()) {
             decl_type = init_type;
-        } else if (!isAssignableTo(init_type, decl_type)) {
-            reportError(vdecl->loc,
-                "Type mismatch in variable initialization: cannot initialize '" + decl_type.toString() +
-                "' with value of type '" + init_type.toString() + "'.",
-                "Ensure initializer expression matches variable type");
+        } else if (!init_type.is_assignable_to(decl_type, strict_mode_)) {
+            reportError(vdecl->init_expr->span, "E203",
+                        tr("несовместимость типов при инициализации: нельзя присвоить '" + init_type.toString() +
+                           "' переменной типа '" + decl_type.toString() + "'",
+                           "Type mismatch in variable initialization: cannot initialize '" + decl_type.toString() +
+                           "' with value of type '" + init_type.toString() + "'."),
+                        tr("Выражение инициализации должно соответствовать типу переменной",
+                           "Ensure initializer expression matches variable type"));
         }
     }
 
     VariableSymbol sym;
     sym.name = vdecl->var_name;
     sym.type = decl_type;
-    sym.loc = vdecl->loc;
+    sym.span = vdecl->span;
     sym.is_const = vdecl->is_const;
-    sym.is_final = vdecl->is_final;
-    sym.is_initialized = (vdecl->init_expr != nullptr || vdecl->is_direct_ctor);
+    sym.is_volatile = vdecl->is_volatile || vdecl->type_ref.is_volatile;
+    sym.is_extern_c = vdecl->is_extern_c;
+    sym.is_initialized = (vdecl->init_expr != nullptr || vdecl->is_direct_ctor || vdecl->is_extern_c);
     vdecl->inferred_type = decl_type.toString();
     current_scope_->declareVariable(sym);
 
@@ -519,146 +577,71 @@ void GrassSema::checkVarDeclStmt(const VarDeclStmtAST* vdecl) {
             current_scope_->registerRAIIVariable(sym);
         }
     }
-
-    for (const auto& extra : vdecl->extra_decls) {
-        checkVarDeclStmt(extra.get());
-    }
-}
-
-bool GrassSema::checkMutableTarget(const ExprAST* target, const SourceLocation& loc, bool is_plain_assign) {
-    if (!target) return true;
-    auto check_final_field = [&](const StructSymbol* owner, const std::string& fname, bool via_this_or_bare) -> bool {
-        if (!owner || !owner->final_fields.count(fname)) return true;
-        if (via_this_or_bare && current_function_ && current_function_->is_constructor &&
-            current_struct_ && owner->name == current_struct_->name && is_plain_assign &&
-            !owner->initialized_final_fields.count(fname) && !ctor_assigned_final_fields_.count(fname)) {
-            ctor_assigned_final_fields_.insert(fname);
-            return true;
-        }
-        reportError(loc,
-            "Cannot reassign final field '" + owner->name + "." + fname + "'.",
-            "Final fields can only be initialized at declaration or once inside the class constructor");
-        return false;
-    };
-
-    if (target->node_kind == NodeKind::VariableExpr) {
-        auto var = static_cast<const VariableExprAST*>(target);
-        size_t col_pos = var->name.rfind("::");
-        if (col_pos != std::string::npos) {
-            std::string cls_name = var->name.substr(0, col_pos);
-            std::string fld_name = var->name.substr(col_pos + 2);
-            for (const StructSymbol* cur = findStruct(cls_name); cur != nullptr;
-                 cur = cur->base_class.empty() ? nullptr : findStruct(cur->base_class)) {
-                if (cur->fields.count(fld_name)) {
-                    return check_final_field(cur, fld_name, false);
-                }
-            }
-            return true;
-        }
-        if (VariableSymbol* sym = current_scope_->lookupVariable(var->name)) {
-            if (sym->is_const) {
-                reportError(loc, "Cannot assign to const variable '" + var->name + "'.", "Const variables cannot be reassigned");
-                return false;
-            }
-            if (sym->is_final) {
-                if (!sym->is_initialized && is_plain_assign) {
-                    sym->is_initialized = true;
-                    return true;
-                }
-                reportError(loc, "Cannot reassign final variable '" + var->name + "'.", "Final variables cannot be modified after initialization");
-                return false;
-            }
-            return true;
-        }
-        for (const StructSymbol* cur = current_struct_; cur != nullptr;
-             cur = cur->base_class.empty() ? nullptr : findStruct(cur->base_class)) {
-            if (cur->fields.count(var->name)) {
-                return check_final_field(cur, var->name, true);
-            }
-        }
-        return true;
-    }
-
-    if (target->node_kind == NodeKind::MemberAccessExpr) {
-        auto mem = static_cast<const MemberAccessExprAST*>(target);
-        if (!mem->object || mem->is_method_call) return true;
-        bool is_this = (mem->object->node_kind == NodeKind::VariableExpr &&
-                        static_cast<const VariableExprAST*>(mem->object.get())->name == "this");
-        const StructSymbol* st = nullptr;
-        if (!mem->is_arrow && mem->object->node_kind == NodeKind::VariableExpr) {
-            auto vobj = static_cast<const VariableExprAST*>(mem->object.get());
-            if (!current_scope_->lookupVariable(vobj->name)) {
-                st = findStruct(vobj->name);
-            }
-        }
-        if (!st) {
-            std::string tname = mem->object->inferred_type;
-            while (!tname.empty() && tname.back() == '*') tname.pop_back();
-            st = findStruct(tname);
-        }
-        for (const StructSymbol* cur = st; cur != nullptr;
-             cur = cur->base_class.empty() ? nullptr : findStruct(cur->base_class)) {
-            if (cur->fields.count(mem->member)) {
-                return check_final_field(cur, mem->member, is_this);
-            }
-        }
-    }
-    return true;
 }
 
 void GrassSema::checkAssignStmt(const AssignStmtAST* assign) {
     if (!assign || !assign->target) return;
 
     if (assign->target->node_kind == NodeKind::LiteralExpr) {
-        reportError(assign->loc, "Assignment target must be an lvalue.", "Cannot assign to literal value");
+        reportError(assign->target->span, "E214",
+                    tr("целью присваивания должна быть изменяемая переменная (lvalue)",
+                       "Assignment target must be an lvalue."),
+                    tr("Нельзя присваивать значение литералу",
+                       "Cannot assign to literal value"));
         return;
     }
 
     SemaType tgt_type;
     if (assign->target->node_kind == NodeKind::VariableExpr) {
         auto var = static_cast<const VariableExprAST*>(assign->target.get());
-        size_t col_pos = var->name.rfind("::");
-        if (col_pos != std::string::npos) {
-            tgt_type = checkVariableExpr(var);
-        } else {
-            VariableSymbol* sym = current_scope_->lookupVariable(var->name);
-            if (!sym) {
-                bool found_field = false;
-                for (const StructSymbol* cur = current_struct_; cur != nullptr;
-                     cur = cur->base_class.empty() ? nullptr : findStruct(cur->base_class)) {
-                    auto fit = cur->fields.find(var->name);
-                    if (fit != cur->fields.end()) {
-                        if (current_function_ && current_function_->is_static && !cur->static_fields.count(var->name)) {
-                            reportError(var->loc, "Cannot access non-static field '" + var->name + "' inside static method.");
-                        }
-                        tgt_type = fit->second;
-                        found_field = true;
-                        break;
-                    }
+        VariableSymbol* sym = current_scope_->lookupVariable(var->name);
+        if (!sym) {
+            bool found_field = false;
+            for (const StructSymbol* cur = current_struct_; cur != nullptr;
+                 cur = cur->base_class.empty() ? nullptr : findStruct(cur->base_class)) {
+                auto fit = cur->fields.find(var->name);
+                if (fit != cur->fields.end()) {
+                    tgt_type = fit->second;
+                    found_field = true;
+                    break;
                 }
-                if (!found_field) {
-                    reportError(var->loc, "Undeclared variable '" + var->name + "'.", "Declare variable with type before using it");
-                    tgt_type = SemaType::Unknown();
-                }
-            } else {
-                tgt_type = sym->type;
             }
+            if (!found_field) {
+                reportError(var->span, "E201",
+                            tr("необъявленная переменная '" + var->name + "'",
+                               "Undeclared variable '" + var->name + "'."),
+                            hintWithTypo(var->name, collectVisibleVarCandidates(),
+                                         "Объявите переменную перед использованием",
+                                         "Declare variable with type before using it"));
+                tgt_type = SemaType::Unknown();
+            }
+        } else {
+            if (sym->is_const) {
+                reportError(assign->span, "E214",
+                            tr("нельзя изменить константную переменную '" + var->name + "'",
+                               "Cannot assign to const variable '" + var->name + "'."),
+                            tr("Переменные с модификатором const нельзя переприсваивать",
+                               "Const variables cannot be reassigned"));
+            }
+            tgt_type = sym->type;
         }
     } else {
         tgt_type = checkExpr(assign->target.get());
     }
 
-    checkMutableTarget(assign->target.get(), assign->loc, assign->op == TOK_ASSIGN);
-
     SemaType val_type = checkExpr(assign->value.get());
     if (tgt_type.is_vec() || val_type.is_vec()) {
-        reportError(assign->loc,
-            "Cannot shallow-copy assign value of type '" + val_type.toString() + "' to '" + tgt_type.toString() + "'.",
-            "Use pointers 'vec<T>*' instead of copying RAII vec containers");
-    } else if (!isAssignableTo(val_type, tgt_type)) {
-        reportError(assign->loc,
-            "Cannot assign value of type '" + val_type.toString() + "' to variable of type '" + tgt_type.toString() + "'.",
-            "Ensure types match in assignment");
+        reportError(assign->span, "E215",
+                    tr("нельзя присвоить '" + val_type.toString() + "' переменной '" + tgt_type.toString() + "' поверхностным копированием",
+                       "Cannot shallow-copy assign value of type '" + val_type.toString() + "' to '" + tgt_type.toString() + "'."),
+                    tr("Используйте указатели 'vec<T>*' вместо копирования RAII-векторов",
+                       "Use pointers 'vec<T>*' instead of copying RAII vec containers"));
+    } else if (!val_type.is_assignable_to(tgt_type, strict_mode_)) {
+        reportError(assign->value ? assign->value->span : assign->span, "E203",
+                    tr("нельзя присвоить значение типа '" + val_type.toString() + "' переменной типа '" + tgt_type.toString() + "'",
+                       "Cannot assign value of type '" + val_type.toString() + "' to variable of type '" + tgt_type.toString() + "'."),
+                    tr("Типы в присваивании должны быть совместимы",
+                       "Ensure types match in assignment"));
     }
 }
 
@@ -667,17 +650,15 @@ void GrassSema::checkIfStmt(const IfStmtAST* if_stmt) {
     SemaType cond_type = checkExpr(if_stmt->condition.get());
     if (!cond_type.is_bool() && !cond_type.is_numeric() && !cond_type.is_pointer() &&
         !cond_type.is_any() && !cond_type.is_unknown()) {
-        reportError(if_stmt->loc,
-            "Condition must be boolean or numeric expression, got '" + cond_type.toString() + "'.",
-            "Condition must evaluate to bool or integer");
+        reportError(if_stmt->condition ? if_stmt->condition->span : if_stmt->span, "E213",
+                    tr("условие должно иметь логический или числовой тип, получен '" + cond_type.toString() + "'",
+                       "Condition must be boolean or numeric expression, got '" + cond_type.toString() + "'."),
+                    tr("Условие должно вычисляться в bool или число",
+                       "Condition must evaluate to bool or integer"));
     }
-    auto before_finals = ctor_assigned_final_fields_;
     checkStmt(if_stmt->then_branch.get());
-    auto after_then = ctor_assigned_final_fields_;
     if (if_stmt->else_branch) {
-        ctor_assigned_final_fields_ = before_finals;
         checkStmt(if_stmt->else_branch.get());
-        for (const auto& f : after_then) ctor_assigned_final_fields_.insert(f);
     }
 }
 
@@ -686,9 +667,11 @@ void GrassSema::checkWhileStmt(const WhileStmtAST* while_stmt) {
     SemaType cond_type = checkExpr(while_stmt->condition.get());
     if (!cond_type.is_bool() && !cond_type.is_numeric() && !cond_type.is_pointer() &&
         !cond_type.is_any() && !cond_type.is_unknown()) {
-        reportError(while_stmt->loc,
-            "Condition must be boolean or numeric expression, got '" + cond_type.toString() + "'.",
-            "Condition must evaluate to bool or integer");
+        reportError(while_stmt->condition ? while_stmt->condition->span : while_stmt->span, "E213",
+                    tr("условие цикла должно иметь логический или числовой тип, получен '" + cond_type.toString() + "'",
+                       "Condition must be boolean or numeric expression, got '" + cond_type.toString() + "'."),
+                    tr("Условие должно вычисляться в bool или число",
+                       "Condition must evaluate to bool or integer"));
     }
     checkStmt(while_stmt->body.get());
 }
@@ -701,9 +684,11 @@ void GrassSema::checkForStmt(const ForStmtAST* for_stmt) {
         SemaType cond_type = checkExpr(for_stmt->condition.get());
         if (!cond_type.is_bool() && !cond_type.is_numeric() && !cond_type.is_pointer() &&
             !cond_type.is_any() && !cond_type.is_unknown()) {
-            reportError(for_stmt->loc,
-                "Condition must be boolean or numeric expression, got '" + cond_type.toString() + "'.",
-                "Condition must evaluate to bool or integer");
+            reportError(for_stmt->condition->span, "E213",
+                        tr("условие цикла for должно иметь логический или числовой тип, получен '" + cond_type.toString() + "'",
+                           "Condition must be boolean or numeric expression, got '" + cond_type.toString() + "'."),
+                        tr("Условие должно вычисляться в bool или число",
+                           "Condition must evaluate to bool or integer"));
         }
     }
     if (for_stmt->step) checkStmt(for_stmt->step.get());
@@ -713,27 +698,38 @@ void GrassSema::checkForStmt(const ForStmtAST* for_stmt) {
 
 void GrassSema::checkReturnStmt(const ReturnStmtAST* ret_stmt) {
     if (!current_function_) {
-        reportError(ret_stmt->loc, "Return statement outside of function.", "Return statements can only be used inside functions");
+        reportError(ret_stmt->span, "E209",
+                    tr("оператор return вне тела функции",
+                       "Return statement outside of function."),
+                    tr("Оператор return можно использовать только внутри функций",
+                       "Return statements can only be used inside functions"));
         return;
     }
 
     if (current_function_->return_type.is_void()) {
         if (ret_stmt->value) {
-            reportError(ret_stmt->loc,
-                "Void function '" + current_function_->name + "' cannot return a value.",
-                "Remove return value or change function return type");
+            reportError(ret_stmt->value->span, "E209",
+                        tr("функция '" + current_function_->name + "' с типом возврата void не может возвращать значение",
+                           "Void function '" + current_function_->name + "' cannot return a value."),
+                        tr("Удалите возвращаемое значение или измените тип возврата функции",
+                           "Remove return value or change function return type"));
         }
     } else {
         if (!ret_stmt->value) {
-            reportError(ret_stmt->loc,
-                "Non-void function '" + current_function_->name + "' must return a value of type '" + current_function_->return_type.toString() + "'.",
-                "Provide return value");
+            reportError(ret_stmt->span, "E209",
+                        tr("функция '" + current_function_->name + "' должна возвращать значение типа '" + current_function_->return_type.toString() + "'",
+                           "Non-void function '" + current_function_->name + "' must return a value of type '" + current_function_->return_type.toString() + "'."),
+                        tr("Укажите возвращаемое значение после return",
+                           "Provide return value"));
         } else {
             SemaType val_type = checkExpr(ret_stmt->value.get());
-            if (!isAssignableTo(val_type, current_function_->return_type)) {
-                reportError(ret_stmt->loc,
-                    "Function '" + current_function_->name + "' expected return type '" + current_function_->return_type.toString() + "', but got '" + val_type.toString() + "'.",
-                    "Return expression must match declared function return type");
+            if (!val_type.is_assignable_to(current_function_->return_type)) {
+                reportError(ret_stmt->value->span, "E203",
+                            tr("функция '" + current_function_->name + "' ожидала возврат типа '" + current_function_->return_type.toString() +
+                               "', но получен '" + val_type.toString() + "'",
+                               "Function '" + current_function_->name + "' expected return type '" + current_function_->return_type.toString() + "', but got '" + val_type.toString() + "'."),
+                            tr("Тип выражения в return должен совпадать с типом возврата функции",
+                               "Return expression must match declared function return type"));
             }
         }
     }
@@ -742,11 +738,7 @@ void GrassSema::checkReturnStmt(const ReturnStmtAST* ret_stmt) {
 void GrassSema::checkStreamIOStmt(const StreamIOStmtAST* io_stmt) {
     for (const auto& op : io_stmt->operands) {
         checkExpr(op.get());
-        if (!io_stmt->is_output) {
-            checkMutableTarget(op.get(), io_stmt->loc, false);
-        }
     }
 }
-
 
 } // namespace grass::sema

@@ -186,7 +186,9 @@ namespace grass::backend {
 
         std::unordered_map<SectionKind, int16_t> sec_kind_to_num;
         for (const auto& sec : sections) {
-            sec_kind_to_num[sec.kind] = sec.section_number;
+            if (!sec_kind_to_num.count(sec.kind)) {
+                sec_kind_to_num[sec.kind] = sec.section_number;
+            }
         }
 
         for (const auto& rel : unit.relocations) {
@@ -245,15 +247,51 @@ namespace grass::backend {
         }
 
         for (const auto& s : unit.symbols) {
-            COFF_SymbolRecord sym{};
+            auto set_coff_sym_name = [&](COFF_SymbolRecord& rec, const std::string& nm) {
+                if (nm.size() <= 8) {
+                    std::memcpy(rec.name.short_name, nm.data(), nm.size());
+                } else {
+                    uint32_t str_off = coff_strtab.add_coff(nm);
+                    rec.name.long_name.zeroes = 0;
+                    rec.name.long_name.offset = str_off;
+                }
+            };
 
-            if (s.name.size() <= 8) {
-                std::memcpy(sym.name.short_name, s.name.data(), s.name.size());
-            } else {
-                uint32_t str_off = coff_strtab.add_coff(s.name);
-                sym.name.long_name.zeroes = 0;
-                sym.name.long_name.offset = str_off;
+            if (!s.is_external && s.is_global && s.is_weak) {
+                std::string def_name = ".weak." + s.name + ".";
+                COFF_SymbolRecord def_sym{};
+                set_coff_sym_name(def_sym, def_name);
+                def_sym.value = static_cast<uint32_t>(s.offset);
+                auto it = sec_kind_to_num.find(s.section);
+                def_sym.section_number = (it != sec_kind_to_num.end()) ? it->second : 0;
+                def_sym.storage_class = COFF_SYM_CLASS_EXTERNAL;
+                def_sym.type = COFF_SYM_TYPE_NULL;
+                def_sym.number_of_aux_symbols = 0;
+                uint32_t def_idx = static_cast<uint32_t>(symbols.size());
+                sym_to_index[def_name] = def_idx;
+                symbols.push_back(def_sym);
+
+                COFF_SymbolRecord sym{};
+                set_coff_sym_name(sym, s.name);
+                sym.value = 0;
+                sym.section_number = 0;
+                sym.storage_class = COFF_SYM_CLASS_WEAK_EXTERNAL;
+                sym.type = (s.section == SectionKind::Text) ? COFF_SYM_TYPE_FUNC : COFF_SYM_TYPE_NULL;
+                sym.number_of_aux_symbols = 1;
+                sym_to_index[s.name] = static_cast<uint32_t>(symbols.size());
+                symbols.push_back(sym);
+
+                COFF_SymbolRecord aux{};
+                uint32_t tag_idx = def_idx;
+                uint32_t characteristics = 3; // IMAGE_WEAK_EXTERN_SEARCH_ALIAS
+                std::memcpy(aux.name.short_name, &tag_idx, 4);
+                std::memcpy(aux.name.short_name + 4, &characteristics, 4);
+                symbols.push_back(aux);
+                continue;
             }
+
+            COFF_SymbolRecord sym{};
+            set_coff_sym_name(sym, s.name);
 
             if (s.is_external) {
                 sym.value = 0;
@@ -341,7 +379,9 @@ namespace grass::backend {
             std::memcpy(shdr.name, sec.name.data(), copy_len);
             shdr.virtual_size = 0;
             shdr.virtual_address = 0;
-            shdr.size_of_raw_data = static_cast<uint32_t>(sec.raw_bytes.size());
+            shdr.size_of_raw_data = (sec.kind == SectionKind::Bss)
+                ? static_cast<uint32_t>(unit.bss_size)
+                : static_cast<uint32_t>(sec.raw_bytes.size());
             shdr.pointer_to_raw_data = sec.ptr_raw_data;
             shdr.pointer_to_relocations = sec.ptr_relocs;
             shdr.pointer_to_linenumbers = 0;

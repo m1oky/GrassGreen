@@ -312,6 +312,18 @@ namespace grass::codegen {
             unit.symbols.push_back(sym);
         }
 
+        // Register extern "C" global symbols
+        for (const auto& name : module.extern_globals) {
+            backend::SymbolDef sym;
+            sym.name = name;
+            sym.section = backend::SectionKind::Data;
+            sym.offset = 0;
+            sym.size = 0;
+            sym.is_global = true;
+            sym.is_external = true;
+            unit.symbols.push_back(sym);
+        }
+
         backend::ABISpec abi_spec = backend::ABISpec::for_abi(options_.abi);
         ir::LinearScanAllocator allocator(options_.abi);
 
@@ -327,6 +339,7 @@ namespace grass::codegen {
                 ext_sym.size = 0;
                 ext_sym.is_global = true;
                 ext_sym.is_external = true;
+                ext_sym.is_extern_c = fn->is_extern_c;
                 unit.symbols.push_back(ext_sym);
                 continue;
             }
@@ -340,6 +353,7 @@ namespace grass::codegen {
             fn_sym.offset = encoder.code_size();
             fn_sym.is_global = true;
             fn_sym.is_external = false;
+            fn_sym.is_weak = fn->is_weak;
 
             int32_t callee_saved_size = static_cast<int32_t>(alloc_res.used_callee_saved.size() * 8);
             int32_t spill_base_offset = callee_saved_size + 16;
@@ -521,6 +535,265 @@ namespace grass::codegen {
 
             fn_sym.size = encoder.code_size() - fn_sym.offset;
             unit.symbols.push_back(fn_sym);
+        }
+
+        // In --freestanding, provide weak default bump allocator for grass_alloc / grass_free
+        // when not strongly defined by the user's kernel.
+        if (options_.freestanding && options_.arch == TargetArch::X86_64) {
+            auto has_strong_def = [&](const std::string& sname) {
+                for (const auto& s : unit.symbols) {
+                    if (s.name == sname && !s.is_external) return true;
+                }
+                return false;
+            };
+            bool need_alloc = !has_strong_def("grass_alloc");
+            bool need_free = !has_strong_def("grass_free");
+            if (need_alloc || need_free) {
+                auto remove_ext_sym = [&](const std::string& sname) {
+                    unit.symbols.erase(
+                        std::remove_if(unit.symbols.begin(), unit.symbols.end(),
+                                       [&](const backend::SymbolDef& s) { return s.is_external && s.name == sname; }),
+                        unit.symbols.end());
+                };
+                if (need_alloc) {
+                    unit.bss_size = (unit.bss_size + 15) & ~15ULL;
+                    uint64_t cur_off = unit.bss_size;
+                    unit.bss_size += 8;
+                    unit.bss_size = (unit.bss_size + 15) & ~15ULL;
+                    uint64_t pool_off = unit.bss_size;
+                    constexpr uint64_t kPoolSize = 1024 * 1024;
+                    unit.bss_size += kPoolSize;
+
+                    backend::SymbolDef cur_sym;
+                    cur_sym.name = "__grass_fs_heap_cur";
+                    cur_sym.section = backend::SectionKind::Bss;
+                    cur_sym.offset = cur_off;
+                    cur_sym.size = 8;
+                    cur_sym.is_global = false;
+                    cur_sym.is_external = false;
+                    unit.symbols.push_back(cur_sym);
+
+                    backend::SymbolDef pool_sym;
+                    pool_sym.name = "__grass_fs_heap_pool";
+                    pool_sym.section = backend::SectionKind::Bss;
+                    pool_sym.offset = pool_off;
+                    pool_sym.size = kPoolSize;
+                    pool_sym.is_global = false;
+                    pool_sym.is_external = false;
+                    unit.symbols.push_back(pool_sym);
+
+                    remove_ext_sym("grass_alloc");
+                    uint64_t fn_start = encoder.code_size();
+                    backend::Reg arg0 = (options_.abi == TargetABI::Win64) ? backend::Reg::RCX : backend::Reg::RDI;
+                    encoder.mov_rr(backend::Reg::RAX, arg0);
+                    encoder.add_ri(backend::Reg::RAX, 15);
+                    encoder.and_ri(backend::Reg::RAX, -16);
+                    backend::LabelId nz_lbl = encoder.create_label();
+                    backend::LabelId fail_lbl = encoder.create_label();
+                    encoder.test_rr(backend::Reg::RAX, backend::Reg::RAX);
+                    encoder.jcc_label(backend::CondCode::NZ, nz_lbl);
+                    encoder.mov_ri32(backend::Reg::EAX, 16);
+                    encoder.bind_label(nz_lbl);
+                    encoder.lea_symbol(backend::Reg::R10, "__grass_fs_heap_cur");
+                    encoder.mov_rm(backend::Reg::R11, backend::mem(backend::Reg::R10, 0, 8));
+                    encoder.add_rr(backend::Reg::RAX, backend::Reg::R11);
+                    encoder.mov_ri64(backend::Reg::R9, static_cast<int64_t>(kPoolSize));
+                    encoder.cmp_rr(backend::Reg::RAX, backend::Reg::R9);
+                    encoder.jcc_label(backend::CondCode::A, fail_lbl);
+                    encoder.mov_mr(backend::mem(backend::Reg::R10, 0, 8), backend::Reg::RAX);
+                    encoder.lea_symbol(backend::Reg::RAX, "__grass_fs_heap_pool");
+                    encoder.add_rr(backend::Reg::RAX, backend::Reg::R11);
+                    encoder.ret();
+                    encoder.bind_label(fail_lbl);
+                    encoder.mov_ri32(backend::Reg::EAX, 0);
+                    encoder.ret();
+
+                    backend::SymbolDef alloc_sym;
+                    alloc_sym.name = "grass_alloc";
+                    alloc_sym.section = backend::SectionKind::Text;
+                    alloc_sym.offset = fn_start;
+                    alloc_sym.size = encoder.code_size() - fn_start;
+                    alloc_sym.is_global = true;
+                    alloc_sym.is_external = false;
+                    alloc_sym.is_weak = true;
+                    unit.symbols.push_back(alloc_sym);
+                }
+                if (need_free) {
+                    remove_ext_sym("grass_free");
+                    uint64_t free_start = encoder.code_size();
+                    encoder.ret();
+                    backend::SymbolDef free_sym;
+                    free_sym.name = "grass_free";
+                    free_sym.section = backend::SectionKind::Text;
+                    free_sym.offset = free_start;
+                    free_sym.size = encoder.code_size() - free_start;
+                    free_sym.is_global = true;
+                    free_sym.is_external = false;
+                    free_sym.is_weak = true;
+                    unit.symbols.push_back(free_sym);
+                }
+            }
+
+            // Weak default kernel 4KB page allocator (alloc_page / free_page)
+            auto remove_ext = [&](const std::string& sname) {
+                unit.symbols.erase(
+                    std::remove_if(unit.symbols.begin(), unit.symbols.end(),
+                                   [&](const backend::SymbolDef& s) { return s.is_external && s.name == sname; }),
+                    unit.symbols.end());
+            };
+            bool need_alloc_page = !has_strong_def("alloc_page");
+            bool need_free_page  = !has_strong_def("free_page");
+            if (need_alloc_page || need_free_page) {
+                unit.bss_size = (unit.bss_size + 15) & ~15ULL;
+                uint64_t pnext_off = unit.bss_size; unit.bss_size += 8;
+                uint64_t phead_off = unit.bss_size; unit.bss_size += 8;
+                unit.bss_size = (unit.bss_size + 15) & ~15ULL;
+                uint64_t ppool_off = unit.bss_size;
+                constexpr uint64_t kNumPages = 256;
+                constexpr uint64_t kPagePoolBytes = (kNumPages + 1) * 4096ULL;
+                unit.bss_size += kPagePoolBytes;
+
+                auto add_bss_sym = [&](const std::string& nm, uint64_t off, uint64_t sz) {
+                    backend::SymbolDef sd;
+                    sd.name = nm;
+                    sd.section = backend::SectionKind::Bss;
+                    sd.offset = off;
+                    sd.size = sz;
+                    sd.is_global = false;
+                    sd.is_external = false;
+                    unit.symbols.push_back(sd);
+                };
+                add_bss_sym("__grass_fs_page_next", pnext_off, 8);
+                add_bss_sym("__grass_fs_page_free_head", phead_off, 8);
+                add_bss_sym("__grass_fs_page_pool", ppool_off, kPagePoolBytes);
+
+                if (need_alloc_page) {
+                    remove_ext("alloc_page");
+                    uint64_t fn_start = encoder.code_size();
+                    backend::LabelId fresh_lbl = encoder.create_label();
+                    backend::LabelId fail_lbl = encoder.create_label();
+                    encoder.lea_symbol(backend::Reg::R10, "__grass_fs_page_free_head");
+                    encoder.mov_rm(backend::Reg::RAX, backend::mem(backend::Reg::R10, 0, 8));
+                    encoder.test_rr(backend::Reg::RAX, backend::Reg::RAX);
+                    encoder.jcc_label(backend::CondCode::Z, fresh_lbl);
+                    encoder.mov_rm(backend::Reg::R11, backend::mem(backend::Reg::RAX, 0, 8));
+                    encoder.mov_mr(backend::mem(backend::Reg::R10, 0, 8), backend::Reg::R11);
+                    encoder.ret();
+                    encoder.bind_label(fresh_lbl);
+                    encoder.lea_symbol(backend::Reg::R10, "__grass_fs_page_pool");
+                    encoder.add_ri(backend::Reg::R10, 4095);
+                    encoder.and_ri(backend::Reg::R10, -4096);
+                    encoder.lea_symbol(backend::Reg::R11, "__grass_fs_page_next");
+                    encoder.mov_rm(backend::Reg::RAX, backend::mem(backend::Reg::R11, 0, 8));
+                    encoder.mov_ri64(backend::Reg::R9, static_cast<int64_t>(kNumPages * 4096ULL));
+                    encoder.cmp_rr(backend::Reg::RAX, backend::Reg::R9);
+                    encoder.jcc_label(backend::CondCode::AE, fail_lbl);
+                    encoder.mov_rr(backend::Reg::R9, backend::Reg::RAX);
+                    encoder.add_ri(backend::Reg::R9, 4096);
+                    encoder.mov_mr(backend::mem(backend::Reg::R11, 0, 8), backend::Reg::R9);
+                    encoder.add_rr(backend::Reg::RAX, backend::Reg::R10);
+                    encoder.ret();
+                    encoder.bind_label(fail_lbl);
+                    encoder.xor_rr(backend::Reg::RAX, backend::Reg::RAX);
+                    encoder.ret();
+
+                    backend::SymbolDef ap_sym;
+                    ap_sym.name = "alloc_page";
+                    ap_sym.section = backend::SectionKind::Text;
+                    ap_sym.offset = fn_start;
+                    ap_sym.size = encoder.code_size() - fn_start;
+                    ap_sym.is_global = true;
+                    ap_sym.is_external = false;
+                    ap_sym.is_weak = true;
+                    unit.symbols.push_back(ap_sym);
+                }
+                if (need_free_page) {
+                    remove_ext("free_page");
+                    uint64_t fn_start = encoder.code_size();
+                    backend::Reg arg0 = (options_.abi == TargetABI::Win64) ? backend::Reg::RCX : backend::Reg::RDI;
+                    backend::LabelId done_lbl = encoder.create_label();
+                    encoder.test_rr(arg0, arg0);
+                    encoder.jcc_label(backend::CondCode::Z, done_lbl);
+                    encoder.test_ri(arg0, 0xFFF);
+                    encoder.jcc_label(backend::CondCode::NZ, done_lbl);
+                    encoder.lea_symbol(backend::Reg::R10, "__grass_fs_page_free_head");
+                    encoder.mov_rm(backend::Reg::R11, backend::mem(backend::Reg::R10, 0, 8));
+                    encoder.mov_mr(backend::mem(arg0, 0, 8), backend::Reg::R11);
+                    encoder.mov_mr(backend::mem(backend::Reg::R10, 0, 8), arg0);
+                    encoder.bind_label(done_lbl);
+                    encoder.ret();
+
+                    backend::SymbolDef fp_sym;
+                    fp_sym.name = "free_page";
+                    fp_sym.section = backend::SectionKind::Text;
+                    fp_sym.offset = fn_start;
+                    fp_sym.size = encoder.code_size() - fn_start;
+                    fp_sym.is_global = true;
+                    fp_sym.is_external = false;
+                    fp_sym.is_weak = true;
+                    unit.symbols.push_back(fp_sym);
+                }
+            }
+
+            // Weak Multiboot2 info struct + accessors (overridable by bootloader/C kernel)
+            if (!has_strong_def("grass_multiboot_info")) {
+                while ((unit.data.size() & 7ULL) != 0) unit.data.push_back(0);
+                uint64_t mb_off = unit.data.size();
+                auto push_u32 = [&](uint32_t v) {
+                    for (int i = 0; i < 4; ++i) unit.data.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFF));
+                };
+                auto push_u64 = [&](uint64_t v) {
+                    for (int i = 0; i < 8; ++i) unit.data.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFF));
+                };
+                push_u64(0x00000000E0000000ULL); // +0: fb_addr (LFB default)
+                push_u32(1024);                   // +8: fb_width
+                push_u32(768);                    // +12: fb_height
+                push_u32(4096);                   // +16: fb_pitch
+                push_u32(32);                     // +20: fb_bpp (low byte) + pad
+                push_u64(131072ULL);              // +24: mem_kb (128 MB default)
+
+                remove_ext("grass_multiboot_info");
+                backend::SymbolDef mb_sym;
+                mb_sym.name = "grass_multiboot_info";
+                mb_sym.section = backend::SectionKind::Data;
+                mb_sym.offset = mb_off;
+                mb_sym.size = 32;
+                mb_sym.is_global = true;
+                mb_sym.is_external = false;
+                mb_sym.is_weak = true;
+                unit.symbols.push_back(mb_sym);
+            }
+
+            auto emit_mb_getter = [&](const std::string& fn_name, int32_t field_off, uint8_t width) {
+                if (has_strong_def(fn_name)) return;
+                remove_ext(fn_name);
+                uint64_t fn_start = encoder.code_size();
+                encoder.lea_symbol(backend::Reg::R10, "grass_multiboot_info");
+                if (width == 8) {
+                    encoder.mov_rm(backend::Reg::RAX, backend::mem(backend::Reg::R10, field_off, 8));
+                } else if (width == 4) {
+                    encoder.mov_rm(backend::Reg::EAX, backend::mem(backend::Reg::R10, field_off, 4));
+                } else {
+                    encoder.movzx_rm8(backend::Reg::RAX, backend::mem(backend::Reg::R10, field_off, 1));
+                }
+                encoder.ret();
+
+                backend::SymbolDef gs;
+                gs.name = fn_name;
+                gs.section = backend::SectionKind::Text;
+                gs.offset = fn_start;
+                gs.size = encoder.code_size() - fn_start;
+                gs.is_global = true;
+                gs.is_external = false;
+                gs.is_weak = true;
+                unit.symbols.push_back(gs);
+            };
+            emit_mb_getter("mb_fb_addr",   0, 8);
+            emit_mb_getter("mb_fb_width",  8, 4);
+            emit_mb_getter("mb_fb_height", 12, 4);
+            emit_mb_getter("mb_fb_pitch",  16, 4);
+            emit_mb_getter("mb_fb_bpp",    20, 1);
+            emit_mb_getter("mb_mem_kb",    24, 8);
         }
 
         unit.text = encoder.code();

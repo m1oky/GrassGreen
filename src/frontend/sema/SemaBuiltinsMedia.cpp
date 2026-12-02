@@ -8,7 +8,7 @@ void GrassSema::registerBuiltinsMedia() {
         FunctionSymbol sym;
         sym.name = name;
         sym.return_type = ret;
-        sym.loc = SourceLocation("<builtin>", 0, 0);
+        sym.span = SourceSpan();
         sym.is_builtin = true;
         sym.has_body = true;
         sym.is_variadic = is_variadic;
@@ -21,7 +21,7 @@ void GrassSema::registerBuiltinsMedia() {
     // 3D Math, Graphics (!gfx3d! / !3d!) and Physics (!physics!)
     StructSymbol vec3_sym;
     vec3_sym.name = "Vec3";
-    vec3_sym.loc = SourceLocation("<builtin>", 0, 0);
+    vec3_sym.span = SourceSpan();
     vec3_sym.fields["x"] = SemaType::Float();
     vec3_sym.fields["y"] = SemaType::Float();
     vec3_sym.fields["z"] = SemaType::Float();
@@ -151,10 +151,33 @@ void GrassSema::registerBuiltinsMedia() {
 
     add_builtin("surface", SemaType::Void(), {SemaType::String()});
     add_builtin("auto_size_display", SemaType::Void(), {});
+    add_builtin("border_radius_app", SemaType::Void(), {SemaType::Int()});
     add_builtin("gui_cmd", SemaType::Void(), {SemaType::String()});
     add_builtin("gui_show", SemaType::Void(), {});
     add_builtin("gui_get", SemaType::String(), {SemaType::String()});
     add_builtin("gui_set", SemaType::Void(), {SemaType::String(), SemaType::String()});
+    add_builtin("gui_set_renderer", SemaType::Void(), {SemaType::String()});
+    add_builtin("vdpp_info", SemaType::String(), {});
+    add_builtin("blur", SemaType::Void(), {SemaType::Float()}, true);
+    add_builtin("blur_passes", SemaType::Void(), {SemaType::Int()});
+    add_builtin("blur_noise", SemaType::Void(), {SemaType::Float()});
+    add_builtin("blur_vibrancy", SemaType::Void(), {SemaType::Float()});
+    add_builtin("blur_tint", SemaType::Void(), {SemaType::String()}, true);
+    add_builtin("backdrop_blur", SemaType::Void(), {SemaType::Float()}, true);
+    add_builtin("__vdpp_require_25d_3d__", SemaType::Void(), {});
+    add_builtin("gui_mouse_x", SemaType::Int(), {});
+    add_builtin("gui_mouse_y", SemaType::Int(), {});
+    add_builtin("obj_pos", SemaType::Void(), {SemaType::String(), SemaType::Float(), SemaType::Float(), SemaType::Float()});
+    add_builtin("obj_rot", SemaType::Void(), {SemaType::String(), SemaType::Float(), SemaType::Float(), SemaType::Float()});
+    add_builtin("obj_scale", SemaType::Void(), {SemaType::String(), SemaType::Float(), SemaType::Float(), SemaType::Float()});
+    add_builtin("obj_color", SemaType::Void(), {SemaType::String(), SemaType::String()});
+    add_builtin("obj_visible", SemaType::Void(), {SemaType::String(), SemaType::Any()});
+    add_builtin("cam_pos", SemaType::Void(), {SemaType::Float(), SemaType::Float(), SemaType::Float()});
+    add_builtin("cam_look", SemaType::Void(), {SemaType::Float(), SemaType::Float(), SemaType::Float()});
+    add_builtin("cam_fov", SemaType::Void(), {SemaType::Float()});
+    add_builtin("light_pos", SemaType::Void(), {SemaType::String(), SemaType::Float(), SemaType::Float(), SemaType::Float()});
+    add_builtin("light_color", SemaType::Void(), {SemaType::String(), SemaType::String()});
+    add_builtin("raycast_hit", SemaType::String(), {SemaType::String(), SemaType::Float(), SemaType::Float()});
     add_builtin("set_text", SemaType::Void(), {SemaType::String(), SemaType::String()});
     add_builtin("get_text", SemaType::String(), {SemaType::String()});
     add_builtin("set_val", SemaType::Void(), {SemaType::String(), SemaType::Any()});
@@ -171,6 +194,28 @@ void GrassSema::registerBuiltinsMedia() {
     add_builtin("web_start", SemaType::Void(), {SemaType::String()});
     add_builtin("web_compile", SemaType::String(), {SemaType::String()}, true);
 
+    // Direct Display & Screen Capture (!display!)
+    SemaType void_ptr_t = SemaType::Ptr(SemaType::Void());
+    add_builtin("display.init",      SemaType::Bool(), {SemaType::Int(), SemaType::Int(), SemaType::String()});
+    add_builtin("display.attach",    SemaType::Bool(), {void_ptr_t, void_ptr_t, SemaType::Int(), SemaType::Int(), SemaType::Int()});
+    add_builtin("display.width",     SemaType::Int(),  {});
+    add_builtin("display.height",    SemaType::Int(),  {});
+    add_builtin("display.rgb",       SemaType::Int(),  {SemaType::Int(), SemaType::Int(), SemaType::Int()});
+    add_builtin("display.rgba",      SemaType::Int(),  {SemaType::Int(), SemaType::Int(), SemaType::Int(), SemaType::Int()});
+    add_builtin("display.clear",     SemaType::Void(), {SemaType::Int()});
+    add_builtin("display.pixel",     SemaType::Void(), {SemaType::Int(), SemaType::Int(), SemaType::Int()});
+    add_builtin("display.get_pixel", SemaType::Int(),  {SemaType::Int(), SemaType::Int()});
+    add_builtin("display.rect",      SemaType::Void(), {SemaType::Int(), SemaType::Int(), SemaType::Int(), SemaType::Int(), SemaType::Int()});
+    add_builtin("display.box",       SemaType::Void(), {SemaType::Int(), SemaType::Int(), SemaType::Int(), SemaType::Int(), SemaType::Int()});
+    add_builtin("display.line",      SemaType::Void(), {SemaType::Int(), SemaType::Int(), SemaType::Int(), SemaType::Int(), SemaType::Int()});
+    add_builtin("display.text",      SemaType::Void(), {SemaType::Int(), SemaType::Int(), SemaType::String(), SemaType::Int()});
+    add_builtin("display.blit",      SemaType::Void(), {void_ptr_t, SemaType::Int(), SemaType::Int(), SemaType::Int(), SemaType::Int()});
+    add_builtin("display.grab",      SemaType::Bool(), {void_ptr_t, SemaType::Int(), SemaType::Int(), SemaType::Int(), SemaType::Int()});
+    add_builtin("display.copy",      SemaType::Void(), {SemaType::Int(), SemaType::Int(), SemaType::Int(), SemaType::Int(), SemaType::Int(), SemaType::Int()});
+    add_builtin("display.show",      SemaType::Void(), {});
+    add_builtin("display.show_rect", SemaType::Void(), {SemaType::Int(), SemaType::Int(), SemaType::Int(), SemaType::Int()});
+    add_builtin("display.open",      SemaType::Bool(), {});
+    add_builtin("display.close",     SemaType::Void(), {});
 
 }
 

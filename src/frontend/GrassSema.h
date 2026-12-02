@@ -14,7 +14,6 @@ enum class SemaTypeKind {
     Void,
     Int,
     Float,
-    Char,
     Bool,
     String,
     Pointer,
@@ -38,7 +37,6 @@ struct SemaType {
     static const SemaType& Void() { static const SemaType t(SemaTypeKind::Void); return t; }
     static const SemaType& Int() { static const SemaType t(SemaTypeKind::Int); return t; }
     static const SemaType& Float() { static const SemaType t(SemaTypeKind::Float); return t; }
-    static const SemaType& Char() { static const SemaType t(SemaTypeKind::Char); return t; }
     static const SemaType& Bool() { static const SemaType t(SemaTypeKind::Bool); return t; }
     static const SemaType& String() { static const SemaType t(SemaTypeKind::String); return t; }
     static const SemaType& Any() { static const SemaType t(SemaTypeKind::Any); return t; }
@@ -68,9 +66,8 @@ struct SemaType {
     }
 
     bool is_pointer() const { return kind == SemaTypeKind::Pointer || pointer_depth > 0; }
-    bool is_numeric() const { return (kind == SemaTypeKind::Int || kind == SemaTypeKind::Float || kind == SemaTypeKind::Char) && !is_pointer(); }
-    bool is_integral() const { return (kind == SemaTypeKind::Int || kind == SemaTypeKind::Char) && !is_pointer(); }
-    bool is_char() const { return kind == SemaTypeKind::Char && !is_pointer(); }
+    bool is_numeric() const { return (kind == SemaTypeKind::Int || kind == SemaTypeKind::Float) && !is_pointer(); }
+    bool is_integral() const { return kind == SemaTypeKind::Int && !is_pointer(); }
     bool is_bool() const { return kind == SemaTypeKind::Bool && !is_pointer(); }
     bool is_void() const { return kind == SemaTypeKind::Void && !is_pointer(); }
     bool is_string() const { return kind == SemaTypeKind::String && !is_pointer(); }
@@ -92,18 +89,16 @@ struct SemaType {
         return true;
     }
 
+    bool is_void_or_null_ptr() const {
+        if (!is_pointer()) return false;
+        if (name == "void" || name == "nullptr") return true;
+        return element_type && element_type->kind == SemaTypeKind::Void;
+    }
+
     bool is_assignable_to(const SemaType& target, bool strict = false) const {
-        auto is_char_ptr = [](const SemaType& t) {
-            return t.kind == SemaTypeKind::Pointer && t.pointer_depth == 1 &&
-                   t.element_type && t.element_type->kind == SemaTypeKind::Char;
-        };
-        if ((kind == SemaTypeKind::String && is_char_ptr(target)) ||
-            (target.kind == SemaTypeKind::String && is_char_ptr(*this))) {
-            return true;
-        }
         if (strict) {
             if (target.is_pointer() && !is_pointer()) {
-                if (kind == SemaTypeKind::Pointer && (name == "void" || name == "nullptr")) return true;
+                if (is_void_or_null_ptr()) return true;
                 if (kind == SemaTypeKind::Int || kind == SemaTypeKind::Any) return true;
                 return false;
             }
@@ -112,23 +107,20 @@ struct SemaType {
                 return false;
             }
             if (target.is_pointer() && is_pointer()) {
-                if (target.name == "void" || name == "void" || name == "nullptr" || equals(target)) return true;
+                if (target.is_void_or_null_ptr() || is_void_or_null_ptr() || equals(target)) return true;
                 return false;
             }
-            if (target.kind == SemaTypeKind::Float && (kind == SemaTypeKind::Int || kind == SemaTypeKind::Char)) return true;
-            if ((target.kind == SemaTypeKind::Char && kind == SemaTypeKind::Int) ||
-                (target.kind == SemaTypeKind::Int && kind == SemaTypeKind::Char)) return true;
+            if (target.kind == SemaTypeKind::Float && kind == SemaTypeKind::Int) return true;
             if (kind == target.kind && pointer_depth == target.pointer_depth) return true;
             return equals(target);
         }
         if (kind == target.kind && pointer_depth == target.pointer_depth) {
-            if (kind == SemaTypeKind::Int || kind == SemaTypeKind::Float || kind == SemaTypeKind::Char ||
-                kind == SemaTypeKind::Bool || kind == SemaTypeKind::Void || kind == SemaTypeKind::String) return true;
+            if (kind == SemaTypeKind::Int || kind == SemaTypeKind::Float || kind == SemaTypeKind::Bool || kind == SemaTypeKind::Void || kind == SemaTypeKind::String) return true;
         }
         if (target.is_any() || is_any()) return true;
         if (target.is_unknown() || is_unknown()) return true;
         if (target.is_pointer() && is_pointer()) {
-            if (target.name == "void" || name == "void" || name == "nullptr" || equals(target)) return true;
+            if (target.is_void_or_null_ptr() || is_void_or_null_ptr() || equals(target)) return true;
             return false;
         }
         if (!target.is_pointer() && is_pointer()) {
@@ -149,7 +141,6 @@ struct SemaType {
             case SemaTypeKind::Void: s = "void"; break;
             case SemaTypeKind::Int: s = "int"; break;
             case SemaTypeKind::Float: s = "float"; break;
-            case SemaTypeKind::Char: s = "char"; break;
             case SemaTypeKind::Bool: s = "bool"; break;
             case SemaTypeKind::String: s = "string"; break;
             case SemaTypeKind::Pointer:
@@ -170,24 +161,25 @@ struct SemaType {
 struct VariableSymbol {
     std::string name;
     SemaType type;
-    SourceLocation loc;
+    SourceSpan span;
     bool is_const = false;
-    bool is_final = false;
     bool is_initialized = false;
+    bool is_volatile = false;
+    bool is_extern_c = false;
 };
 
 struct FunctionSymbol {
     std::string name;
     SemaType return_type;
     std::vector<std::pair<std::string, SemaType>> params;
-    SourceLocation loc;
+    SourceSpan span;
     bool is_builtin = false;
     bool has_body = false;
     bool is_method = false;
     bool is_variadic = false;
     bool is_destructor = false;
-    bool is_constructor = false;
-    bool is_static = false;
+    bool is_extern_c = false;
+    bool is_export_c = false;
     std::string struct_name;
 };
 
@@ -199,50 +191,28 @@ struct StructSymbol {
     std::unordered_map<std::string, FunctionSymbol> methods;
     std::unordered_map<std::string, AccessLevel> method_access;
     std::vector<FunctionSymbol> constructors;
-    SourceLocation loc;
+    SourceSpan span;
     std::string base_class;
-    bool is_final = false;
     bool has_destructor = false;
     bool has_explicit_destructor = false;
-    std::unordered_set<std::string> final_fields;
-    std::unordered_set<std::string> initialized_final_fields;
-    std::unordered_set<std::string> static_fields;
+    bool is_packed = false;
 };
 
 struct EnumSymbol {
     std::string name;
     bool is_scoped = false;
     std::unordered_map<std::string, int64_t> values;
-    SourceLocation loc;
+    SourceSpan span;
 };
 
 struct ModuleSymbol {
     std::string name;
     std::unordered_map<std::string, FunctionSymbol> functions;
     std::unordered_map<std::string, StructSymbol> structs;
-    SourceLocation loc;
+    SourceSpan span;
 };
 
-struct SemaDiagnostic {
-    DiagnosticSeverity severity = DiagnosticSeverity::Error;
-    SourceLocation loc;
-    std::string message;
-    std::string hint;
-
-    SemaDiagnostic() = default;
-    SemaDiagnostic(DiagnosticSeverity sev, const SourceLocation& l, const std::string& msg, const std::string& h = "")
-        : severity(sev), loc(l), message(msg), hint(h) {}
-
-    std::string format() const {
-        std::string s = "[";
-        if (severity == DiagnosticSeverity::Error) s += "Sema Error";
-        else if (severity == DiagnosticSeverity::Warning) s += "Sema Warning";
-        else s += "Sema Note";
-        s += "] " + loc.toString() + ": " + message;
-        if (!hint.empty()) s += " (hint: " + hint + ")";
-        return s;
-    }
-};
+using SemaDiagnostic = Diagnostic;
 
 class Scope {
 public:
@@ -289,25 +259,38 @@ private:
     Scope* current_scope_ = nullptr;
     const FunctionSymbol* current_function_ = nullptr;
     const StructSymbol* current_struct_ = nullptr;
-    std::unordered_set<std::string> ctor_assigned_final_fields_;
     std::vector<SemaDiagnostic> diagnostics_;
 
     bool strict_mode_ = false;
+    bool uses_vdpp_ = false;
+    bool lang_ru_ = false;
+    DiagnosticEngine* diag_ = nullptr;
     std::vector<std::string> namespace_stack_;
     std::vector<std::string> using_namespaces_;
     std::unordered_map<std::string, std::string> using_symbols_;
 
+    std::string tr(const std::string& ru, const std::string& en) const { return lang_ru_ ? ru : en; }
     void enterScope(Scope::Kind kind);
     void exitScope();
+    void reportError(const SourceSpan& span, const std::string& code, const std::string& msg, const std::string& hint = "");
+    void reportWarning(const SourceSpan& span, const std::string& code, const std::string& msg, const std::string& hint = "");
     void reportError(const SourceLocation& loc, const std::string& msg, const std::string& hint = "");
     void reportWarning(const SourceLocation& loc, const std::string& msg, const std::string& hint = "");
+
+    std::vector<std::string> collectVisibleVarCandidates() const;
+    std::vector<std::string> collectCallableCandidates() const;
+    std::vector<std::string> collectStructFieldCandidates(const StructSymbol* st) const;
+    std::vector<std::string> collectStructMethodCandidates(const StructSymbol* st) const;
+    std::string hintWithTypo(const std::string& target, const std::vector<std::string>& candidates,
+                             const std::string& fallback_ru, const std::string& fallback_en) const;
 
     void registerBuiltins();
     void registerBuiltinsCore();
     void registerBuiltinsMedia();
     void registerBuiltinsSys();
-    SemaType resolveType(const std::string& type_name, int ptr_depth = 0, const SourceLocation& loc = {});
-    bool isAssignableTo(const SemaType& src, const SemaType& target) const;
+    SemaType resolveType(const std::string& type_name, int ptr_depth = 0, const SourceSpan& span = {});
+    bool isCABICompatibleType(const SemaType& type, bool allow_void, std::string& reason_ru, std::string& reason_en,
+                              std::unordered_set<std::string>* visited_structs = nullptr) const;
 
     std::string currentNamespace() const;
     std::string qualifyName(const std::string& name) const;
@@ -325,7 +308,6 @@ private:
     void checkUsingDecl(const UsingDeclAST* u);
 
     void checkStmt(const StmtAST* stmt);
-    bool checkMutableTarget(const ExprAST* target, const SourceLocation& loc, bool is_plain_assign = false);
     void checkBlockStmt(const BlockStmtAST* block);
     void checkVarDeclStmt(const VarDeclStmtAST* vdecl);
     void checkAssignStmt(const AssignStmtAST* assign);
@@ -353,9 +335,12 @@ private:
     bool returnsOnAllPaths(const StmtAST* stmt);
 
 public:
-    GrassSema();
+    explicit GrassSema(DiagnosticEngine* diag = nullptr, bool lang_ru = false);
     void set_strict(bool s) { strict_mode_ = s; }
     bool is_strict() const { return strict_mode_; }
+    void set_lang_ru(bool ru) { lang_ru_ = ru; }
+    bool is_lang_ru() const { return lang_ru_; }
+    void set_diagnostic_engine(DiagnosticEngine* diag) { diag_ = diag; }
     static std::string mangleName(const std::string& name);
 
     bool analyze(const ProgramAST& program);

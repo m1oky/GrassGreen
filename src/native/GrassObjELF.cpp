@@ -251,7 +251,8 @@ namespace grass::backend {
             if (s.is_global && !s.is_external) {
                 Elf64_Sym sym{};
                 sym.st_name = strtab.add_elf(s.name);
-                sym.st_info = (ELF_STB_GLOBAL << 4) | ((s.section == SectionKind::Text) ? ELF_STT_FUNC : ELF_STT_OBJECT);
+                uint8_t bind = s.is_weak ? ELF_STB_WEAK : ELF_STB_GLOBAL;
+                sym.st_info = (bind << 4) | ((s.section == SectionKind::Text) ? ELF_STT_FUNC : ELF_STT_OBJECT);
                 sym.st_shndx = get_section_shndx(s.section);
                 sym.st_value = s.offset;
                 sym.st_size = s.size;
@@ -696,7 +697,8 @@ namespace grass::backend {
                 sym.st_name = strtab.add_elf(s.name);
                 sym.st_value = static_cast<uint32_t>(s.offset);
                 sym.st_size = static_cast<uint32_t>(s.size);
-                sym.st_info = (ELF_STB_GLOBAL << 4) | ((s.section == SectionKind::Text) ? ELF_STT_FUNC : ELF_STT_OBJECT);
+                uint8_t bind = s.is_weak ? ELF_STB_WEAK : ELF_STB_GLOBAL;
+                sym.st_info = (bind << 4) | ((s.section == SectionKind::Text) ? ELF_STT_FUNC : ELF_STT_OBJECT);
                 sym.st_shndx = get_section_shndx(s.section);
                 sym_index_map[s.name] = first_global_idx + static_cast<uint32_t>(global_symbols.size());
                 global_symbols.push_back(sym);

@@ -210,7 +210,7 @@ namespace grass::opt {
                         gep_to_base[inst->result_id] = base;
                         body_insts.push_back(inst);
                     } else if (inst->op == ir::IROp::Load) {
-                        if (inst->operands.empty() || !gep_to_base.count(inst->operands[0])) {
+                        if (inst->is_volatile || inst->operands.empty() || !gep_to_base.count(inst->operands[0])) {
                             valid_body = false; break;
                         }
                         if (!inst->type || (!inst->type->is_i64() && !inst->type->is_f64())) {
@@ -219,7 +219,7 @@ namespace grass::opt {
                         load_bases.push_back(gep_to_base[inst->operands[0]]);
                         body_insts.push_back(inst);
                     } else if (inst->op == ir::IROp::Store) {
-                        if (inst->operands.size() < 2 || !gep_to_base.count(inst->operands[1])) {
+                        if (inst->is_volatile || inst->operands.size() < 2 || !gep_to_base.count(inst->operands[1])) {
                             valid_body = false; break;
                         }
                         if (iv_aliases.count(inst->operands[0])) {

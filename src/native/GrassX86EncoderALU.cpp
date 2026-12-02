@@ -306,8 +306,26 @@ namespace grass::backend {
         emit_u8(0xEC);
     }
 
+    void GrassX86Encoder::in_ax_dx() {
+        emit_u8(0x66);
+        emit_u8(0xED);
+    }
+
+    void GrassX86Encoder::in_eax_dx() {
+        emit_u8(0xED);
+    }
+
     void GrassX86Encoder::out_dx_al() {
         emit_u8(0xEE);
+    }
+
+    void GrassX86Encoder::out_dx_ax() {
+        emit_u8(0x66);
+        emit_u8(0xEF);
+    }
+
+    void GrassX86Encoder::out_dx_eax() {
+        emit_u8(0xEF);
     }
 
     void GrassX86Encoder::cli() {
@@ -320,6 +338,46 @@ namespace grass::backend {
 
     void GrassX86Encoder::hlt() {
         emit_u8(0xF4);
+    }
+
+    void GrassX86Encoder::mov_r_cr(Reg dst, uint8_t cr) {
+        validate_arch_gpr(dst);
+        if (reg_is_ext(dst)) emit_u8(0x41);
+        emit_u8(0x0F);
+        emit_u8(0x20);
+        emit_u8(static_cast<uint8_t>(0xC0 | ((cr & 7) << 3) | (reg_raw_index(dst) & 7)));
+    }
+
+    void GrassX86Encoder::mov_cr_r(uint8_t cr, Reg src) {
+        validate_arch_gpr(src);
+        if (reg_is_ext(src)) emit_u8(0x41);
+        emit_u8(0x0F);
+        emit_u8(0x22);
+        emit_u8(static_cast<uint8_t>(0xC0 | ((cr & 7) << 3) | (reg_raw_index(src) & 7)));
+    }
+
+    void GrassX86Encoder::lgdt_rax() {
+        emit_u8(0x0F);
+        emit_u8(0x01);
+        emit_u8(0x10);
+    }
+
+    void GrassX86Encoder::lidt_rax() {
+        emit_u8(0x0F);
+        emit_u8(0x01);
+        emit_u8(0x18);
+    }
+
+    void GrassX86Encoder::ltr_ax() {
+        emit_u8(0x0F);
+        emit_u8(0x00);
+        emit_u8(0xD8);
+    }
+
+    void GrassX86Encoder::invlpg_rax() {
+        emit_u8(0x0F);
+        emit_u8(0x01);
+        emit_u8(0x38);
     }
 
     // == Integer Arithmetic and Logic ==

@@ -401,7 +401,7 @@ static void test_coff_win64_obj() {
             TEST_ASSERT(drel[0].type == COFF_REL_AMD64_ADDR64, ".data reloc type IMAGE_REL_AMD64_ADDR64");
         } else if (sname == ".bss") {
             found_bss = true;
-            TEST_ASSERT(shdrs[i].size_of_raw_data == 0, ".bss has raw data size 0");
+            TEST_ASSERT(shdrs[i].size_of_raw_data == unit.bss_size, ".bss has size_of_raw_data matching unit.bss_size");
             TEST_ASSERT(shdrs[i].pointer_to_raw_data == 0, ".bss has pointer to raw data 0");
         }
     }

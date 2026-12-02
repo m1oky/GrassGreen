@@ -160,6 +160,8 @@ namespace grass::backend {
         uint64_t size = 0;
         bool is_global = true;
         bool is_external = false;
+        bool is_weak = false;
+        bool is_extern_c = false;
     };
 
     struct CompiledUnit {

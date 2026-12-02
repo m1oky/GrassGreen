@@ -1,0 +1,21 @@
+# `!mmio!` Library (`!io!`, `!hw!`) — Hardware Memory & Port I/O Access (v5.0)
+
+- `mmio_read8(addr)` — Reads an 8-bit byte from a physical memory address.
+- `mmio_read16(addr)` — Reads a 16-bit word from a physical memory address.
+- `mmio_read32(addr)` — Reads a 32-bit dword from a physical memory address.
+- `mmio_read64(addr)` — Reads a 64-bit qword from a physical memory address.
+- `mmio_write8(addr, val)` — Writes an 8-bit byte to a physical memory address.
+- `mmio_write16(addr, val)` — Writes a 16-bit word to a physical memory address.
+- `mmio_write32(addr, val)` — Writes a 32-bit dword to a physical memory address.
+- `mmio_write64(addr, val)` — Writes a 64-bit qword to a physical memory address.
+- `inb(port)` / `io_in8(port)` / `port_in8(port)` — Reads an 8-bit byte from an x86 I/O port.
+- `inw(port)` / `io_in16(port)` / `port_in16(port)` — Reads a 16-bit word from an x86 I/O port.
+- `ind(port)` / `inl(port)` / `io_in32(port)` / `port_in32(port)` — Reads a 32-bit dword from an x86 I/O port.
+- `outb(port, val)` / `io_out8(port, val)` / `port_out8(port, val)` — Writes an 8-bit byte to an x86 I/O port.
+- `outw(port, val)` / `io_out16(port, val)` / `port_out16(port, val)` — Writes a 16-bit word to an x86 I/O port.
+- `outd(port, val)` / `outl(port, val)` / `io_out32(port, val)` / `port_out32(port, val)` — Writes a 32-bit dword to an x86 I/O port.
+- `io_wait()` — Short hardware I/O bus delay (port `0x80`).
+- `memory_barrier()` — Full hardware memory serialization barrier (`mfence`).
+- `read_barrier()` — Load memory barrier (`lfence`).
+- `write_barrier()` — Store memory barrier (`sfence`).
+- `volatile` / `volatile ptr<T>` — Variable and typed-pointer qualifier (v5.0) preventing register caching when accessing hardware MMIO registers. See [system_stack.md](system_stack.md).

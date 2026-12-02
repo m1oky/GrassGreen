@@ -76,7 +76,7 @@ namespace grass::backend {
                 { SectionKind::Text, 23, "HeapFree", RelocType::Rel32, -4 }
             };
             if (ctx.needed_symbols.count("grass_free") > 0) ctx.append_function("grass_free", code, rels);
-            if (ctx.needed_symbols.count("free") > 0) ctx.append_function("free", code, rels);
+            if (ctx.needed_symbols.count("free") > 0 && !ctx.is_extern_c_declared("free")) ctx.append_function("free", code, rels);
         }
 
         // 3c. memory_free_block: Win32 HeapFree(GetProcessHeap(), 0, ptr) returning 1/0

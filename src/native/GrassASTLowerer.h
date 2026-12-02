@@ -3,6 +3,7 @@
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 #include <set>
 #include "native/GrassNativeCodegen.h"
 #include "native/GrassNativeOOP.h"
@@ -45,6 +46,8 @@ namespace grass::codegen {
             ir::IRType* array_elem_type = nullptr;
             std::string array_elem_struct;
             bool is_global = false;
+            bool is_volatile = false;
+            bool is_extern = false;
             std::string global_sym;
         };
         struct ScopeFrame {
@@ -61,6 +64,8 @@ namespace grass::codegen {
             std::string var_name;
             std::string type_name;
             bool is_explicit_ptr = false;
+            bool is_volatile = false;
+            bool is_extern = false;
             ir::IRType* decl_type = nullptr;
             std::string struct_name;
             bool has_init = false;
@@ -105,6 +110,26 @@ namespace grass::codegen {
             size_t expr_end = 0;
         };
         std::unordered_map<std::string, std::vector<FieldDefaultInit>> class_field_defaults_;
+        bool uses_vdpp_ = false;
+        bool promote_locals_to_globals_ = false;
+        int ui_callback_counter_ = 0;
+        int pending_gt_count_ = 0;
+        std::unordered_set<std::string> extern_c_funcs_;
+        std::unordered_set<std::string> export_c_funcs_;
+        std::unordered_set<ir::ValueId> volatile_values_;
+        bool last_expr_is_volatile_ = false;
+
+        void mark_inst_volatile(ir::IRInst* inst);
+        void mark_value_volatile(ir::ValueId vid);
+        bool is_volatile_ptr(ir::ValueId ptr_val) const;
+        void propagate_volatile_ptr(ir::ValueId dst_val, ir::ValueId src_ptr);
+        ir::ValueId emit_load_maybe_volatile(ir::ValueId ptr, bool is_vol, const std::string& name = "");
+        ir::IRInst* emit_store_maybe_volatile(ir::ValueId val, ir::ValueId ptr, bool is_vol);
+
+        std::string extract_ui_paren_args();
+        bool function_has_ui_callbacks(size_t start_pos, size_t end_pos) const;
+        bool lower_ui_dsl_block(bool is_window, std::string& error);
+        bool lower_single_ui_directive(std::string& error);
 
         std::string current_namespace() const;
         std::string qualify_name(const std::string& name) const;
@@ -174,11 +199,22 @@ namespace grass::codegen {
         static bool is_type_or_func_keyword(const std::string& s);
         static bool is_var_keyword(const std::string& s);
         bool is_known_user_type(const std::string& name) const;
+        bool is_type_spec_start(int offset = 0) const;
+        bool is_cast_ahead(int start_off, int& out_rparen_off) const;
+        bool consume_closing_angle();
+        bool parse_ir_type_spec(ir::IRType*& out_type, std::string& out_type_name,
+                                std::string& out_struct_name, bool& out_is_explicit_ptr,
+                                bool& out_is_volatile, bool& out_is_vec,
+                                ir::IRType*& out_vec_elem, std::string& out_vec_elem_struct,
+                                std::string& error);
         ir::IRType* parse_type_name(const std::string& name);
         bool parse_enum_definition(std::string& error);
         void emit_ctor_call(ir::ValueId obj_ptr, const std::string& class_name, const std::vector<ir::ValueId>& args);
-        bool parse_struct_definition(std::string& error);
-        bool parse_function(std::string& error);
+        bool parse_struct_definition(std::string& error, bool is_packed = false);
+        bool lower_global_var_decl(bool is_extern_c, bool is_volatile, ir::IRType* dt,
+                                   const std::string& tname, const std::string& sname,
+                                   bool is_explicit_ptr, std::string& error);
+        bool parse_function(std::string& error, bool is_extern_c = false, bool is_export_c = false);
         bool parse_statement(std::string& error);
         ir::ValueId parse_expression(std::string& error);
         ir::ValueId parse_assignment(std::string& error);

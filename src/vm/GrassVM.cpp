@@ -29,6 +29,7 @@
 #include "runtime/GrassThread.h"
 #include "baremetal/GrassMMIO.h"
 #include "media/GrassAudio.h"
+#include "vm/GrassFFI.h"
 
 #include <iostream>
 #include <fstream>
@@ -214,6 +215,93 @@ int64_t GrassVM::spawnThread(uint32_t entry_ip, uint8_t argc, bool detached) {
     }
 
 void GrassVM::dispatchBuiltin(const string& fn, uint8_t argc, vector<GrassValue>& args) {
+    if (fn == "__vm_cast_ptr" && argc >= 3) {
+        uint8_t sk = (uint8_t)args[1].toNumber();
+        int64_t esz = (int64_t)args[2].toNumber();
+        if (esz <= 0) esz = 1;
+        GrassVMPtr* p = (GrassVMPtr*)g_vm_arena.alloc(sizeof(GrassVMPtr));
+        new (p) GrassVMPtr();
+        if (args[0].is_ptr() && args[0].asPtr()) {
+            GrassVMPtr* src = args[0].asPtr();
+            if (src->raw) {
+                p->raw = src->raw + src->raw_off;
+                p->raw_size = (src->raw_size > (size_t)src->raw_off) ? (src->raw_size - (size_t)src->raw_off) : 0x7FFFFFFFULL;
+            } else if (src->struct_inst && src->struct_inst->data) {
+                p->raw = src->struct_inst->data;
+                p->raw_size = src->struct_inst->def ? src->struct_inst->def->total_size : 0x7FFFFFFFULL;
+            } else {
+                p->cell = src->cell;
+            }
+        } else if (args[0].is_struct() && args[0].asStruct()) {
+            p->raw = args[0].asStruct()->data;
+            p->raw_size = args[0].asStruct()->def ? args[0].asStruct()->def->total_size : 0x7FFFFFFFULL;
+        } else if (args[0].is_str() && args[0].asCStr()) {
+            p->raw = (uint8_t*)args[0].asCStr();
+            p->raw_size = strlen(args[0].asCStr()) + 1;
+        } else {
+            uintptr_t addr = (uintptr_t)(uint64_t)args[0].toNumber();
+            p->raw = (uint8_t*)addr;
+            p->raw_size = addr ? 0x7FFFFFFFULL : 0;
+        }
+        p->elem_size = esz;
+        p->scalar_kind = sk;
+        p->is_scalar_u8 = (sk == 1);
+        push(GrassValue::Ptr(p));
+        return;
+    }
+    if (fn.rfind("__ext_c:", 0) == 0) {
+        size_t sep = fn.find(':', 8);
+        string ret_kind = (sep != string::npos) ? fn.substr(8, sep - 8) : "i64";
+        string sym_name = (sep != string::npos) ? fn.substr(sep + 1) : fn.substr(8);
+        static unordered_map<string, uint64_t> ext_sym_cache;
+        uint64_t addr = 0;
+        auto cit = ext_sym_cache.find(sym_name);
+        if (cit != ext_sym_cache.end()) {
+            addr = cit->second;
+        } else {
+#if defined(_WIN32)
+            static const char* kLibs[] = { "msvcrt.dll", "ucrtbase.dll", "kernel32.dll", "user32.dll", "ws2_32.dll", "advapi32.dll" };
+#else
+            static const char* kLibs[] = { "libc.so.6", "libm.so.6", "" };
+#endif
+            for (const char* lib : kLibs) {
+                uint64_t h = GrassFFI::open(lib);
+                if (h) {
+                    addr = GrassFFI::sym(h, sym_name);
+                    if (addr) break;
+                }
+            }
+            ext_sym_cache[sym_name] = addr;
+        }
+        if (!addr) {
+            push(GrassValue::Num(0.0));
+            return;
+        }
+        uint64_t r = GrassFFI::call(addr, args);
+        if (ret_kind == "void") {
+            push(GrassValue::Num(0.0));
+        } else if (ret_kind == "str") {
+            push(r ? GrassValue::Str((const char*)(uintptr_t)r) : GrassValue::Str(""));
+        } else if (ret_kind == "ptr") {
+            GrassVMPtr* p = (GrassVMPtr*)g_vm_arena.alloc(sizeof(GrassVMPtr));
+            new (p) GrassVMPtr();
+            p->raw = (uint8_t*)(uintptr_t)r;
+            p->raw_size = r ? 0x7FFFFFFFULL : 0;
+            p->elem_size = 1;
+            p->scalar_kind = 1;
+            p->is_scalar_u8 = true;
+            push(GrassValue::Ptr(p));
+        } else if (ret_kind == "bool") {
+            push(GrassValue::Bool(r != 0));
+        } else if (ret_kind == "i32") {
+            push(GrassValue::Num((double)(int32_t)(uint32_t)r));
+        } else if (ret_kind == "u32") {
+            push(GrassValue::Num((double)(uint32_t)r));
+        } else {
+            push(GrassValue::Num((double)(int64_t)r));
+        }
+        return;
+    }
     if (callBuiltinCore(fn, argc, args)) return;
     if (callBuiltinMedia(fn, argc, args)) return;
     if (callBuiltinSys(fn, argc, args)) return;
@@ -240,8 +328,6 @@ void GrassVM::execute(size_t start_ip) {
             dispatch_table[OP_LOAD_VAR]      = &&do_load_var;
             dispatch_table[OP_STORE_VAR]     = &&do_store_var;
             dispatch_table[OP_DEF_VAR]       = &&do_def_var;
-            dispatch_table[OP_CONST_CHAR]    = &&do_const_char;
-            dispatch_table[OP_TO_CHAR]       = &&do_to_char;
             dispatch_table[OP_POP]           = &&do_pop;
             dispatch_table[OP_ADD]           = &&do_add;
             dispatch_table[OP_SUB]           = &&do_sub;
@@ -403,21 +489,14 @@ void GrassVM::execute(size_t start_ip) {
         {
             string name = readString();
             bool done = false;
-            for (int fi = (int)frames.size() - 1; fi >= 0; --fi) {
-                auto it = frames[fi].locals.find(name);
-                if (it != frames[fi].locals.end()) {
-                    double n = it->second.toNumber() + 1.0;
-                    it->second = GrassValue::Num(n);
-                    if (fi == 0 && shared_env && shared_env->vars.count(name)) {
-                        std::lock_guard<std::mutex> lk(shared_env->mtx);
-                        shared_env->vars[name] = GrassValue::Num(n);
-                    } else if (is_root_vm && frames.size() == 2 && shared_env && name.rfind("g_", 0) == 0) {
-                        std::lock_guard<std::mutex> lk(shared_env->mtx);
-                        if (shared_env->vars.count(name)) shared_env->vars[name] = GrassValue::Num(n);
-                    }
-                    done = true;
-                    break;
+            if (!frames.empty() && frames.back().locals.count(name)) {
+                double n = frames.back().locals[name].toNumber() + 1.0;
+                frames.back().locals[name] = GrassValue::Num(n);
+                if (is_root_vm && frames.size() == 2 && shared_env && name.rfind("g_", 0) == 0) {
+                    std::lock_guard<std::mutex> lk(shared_env->mtx);
+                    if (shared_env->vars.count(name)) shared_env->vars[name] = GrassValue::Num(n);
                 }
+                done = true;
             }
             if (!done && shared_env) {
                 std::lock_guard<std::mutex> lk(shared_env->mtx);
@@ -442,21 +521,14 @@ void GrassVM::execute(size_t start_ip) {
         {
             string name = readString();
             bool done = false;
-            for (int fi = (int)frames.size() - 1; fi >= 0; --fi) {
-                auto it = frames[fi].locals.find(name);
-                if (it != frames[fi].locals.end()) {
-                    double n = it->second.toNumber() - 1.0;
-                    it->second = GrassValue::Num(n);
-                    if (fi == 0 && shared_env && shared_env->vars.count(name)) {
-                        std::lock_guard<std::mutex> lk(shared_env->mtx);
-                        shared_env->vars[name] = GrassValue::Num(n);
-                    } else if (is_root_vm && frames.size() == 2 && shared_env && name.rfind("g_", 0) == 0) {
-                        std::lock_guard<std::mutex> lk(shared_env->mtx);
-                        if (shared_env->vars.count(name)) shared_env->vars[name] = GrassValue::Num(n);
-                    }
-                    done = true;
-                    break;
+            if (!frames.empty() && frames.back().locals.count(name)) {
+                double n = frames.back().locals[name].toNumber() - 1.0;
+                frames.back().locals[name] = GrassValue::Num(n);
+                if (is_root_vm && frames.size() == 2 && shared_env && name.rfind("g_", 0) == 0) {
+                    std::lock_guard<std::mutex> lk(shared_env->mtx);
+                    if (shared_env->vars.count(name)) shared_env->vars[name] = GrassValue::Num(n);
                 }
+                done = true;
             }
             if (!done && shared_env) {
                 std::lock_guard<std::mutex> lk(shared_env->mtx);
@@ -485,16 +557,6 @@ void GrassVM::execute(size_t start_ip) {
     do_const_str:
         push(GrassValue::Str(readString()));
         DISPATCH_STEP();
-
-    do_const_char:
-        push(GrassValue::Char((char)readByte()));
-        DISPATCH_STEP();
-
-    do_to_char: {
-        GrassValue v = pop();
-        push(GrassValue::Char(v.asChar()));
-        DISPATCH_STEP();
-    }
 
     do_jmp: {
         uint32_t target = readU32();
@@ -823,10 +885,6 @@ void GrassVM::execute(size_t start_ip) {
             const char* sa = a.asCStr();
             const char* sb = b.asCStr();
             push(GrassValue::Num((sa && sb && strcmp(sa, sb) == 0) ? 1.0 : 0.0));
-        } else if ((a.is_char() && b.is_str()) || (a.is_str() && b.is_char())) {
-            const char* s = a.is_str() ? a.asCStr() : b.asCStr();
-            char ch = a.is_char() ? a.asChar() : b.asChar();
-            push(GrassValue::Num((s && s[0] == ch && s[1] == '\0') ? 1.0 : 0.0));
         } else {
             push(GrassValue::Num(a.toNumber() == b.toNumber() ? 1.0 : 0.0));
         }
@@ -862,10 +920,6 @@ void GrassVM::execute(size_t start_ip) {
             const char* sa = a.asCStr();
             const char* sb = b.asCStr();
             push(GrassValue::Num((sa && sb && strcmp(sa, sb) != 0) ? 1.0 : 0.0));
-        } else if ((a.is_char() && b.is_str()) || (a.is_str() && b.is_char())) {
-            const char* s = a.is_str() ? a.asCStr() : b.asCStr();
-            char ch = a.is_char() ? a.asChar() : b.asChar();
-            push(GrassValue::Num((s && s[0] == ch && s[1] == '\0') ? 0.0 : 1.0));
         } else {
             push(GrassValue::Num(a.toNumber() != b.toNumber() ? 1.0 : 0.0));
         }
@@ -1081,12 +1135,22 @@ void GrassVM::execute(size_t start_ip) {
             } else if (p && p->raw) {
                 int64_t es = p->elem_size > 0 ? p->elem_size : 1;
                 int64_t off = p->raw_off + i * es;
-                if (off >= 0 && (size_t)off < p->raw_size) push(GrassValue::Num((double)*(uint8_t*)(p->raw + off)));
-                else push(GrassValue::Num(0.0));
-            } else if (p && p->cell && p->cell->is_array()) {
-                GrassArray* arr = p->cell->asArray();
-                if (arr && i >= 0 && (size_t)i < arr->elements.size()) push(arr->elements[i]);
-                else push(GrassValue::Nil());
+                if (off >= 0 && (size_t)off < p->raw_size) {
+                    uint8_t* rp = p->raw + off;
+                    switch (p->scalar_kind) {
+                        case 1: push(GrassValue::Num((double)*(uint8_t*)rp)); break;
+                        case 2: push(GrassValue::Num((double)*(uint16_t*)rp)); break;
+                        case 3: push(GrassValue::Num((double)*(uint32_t*)rp)); break;
+                        case 4: push(GrassValue::Num((double)*(int32_t*)rp)); break;
+                        case 5: push(GrassValue::Num((double)*(float*)rp)); break;
+                        case 6: push(GrassValue::Num(*(double*)rp)); break;
+                        case 7: push(GrassValue::Num((double)*(uint64_t*)rp)); break;
+                        case 8: push(GrassValue::Bool(*(uint8_t*)rp != 0)); break;
+                        default: push(GrassValue::Num((double)*(uint8_t*)rp)); break;
+                    }
+                } else {
+                    push(GrassValue::Num(0.0));
+                }
             } else if (p && p->cell && i == 0) {
                 push(*p->cell);
             } else {
@@ -1104,9 +1168,9 @@ void GrassVM::execute(size_t start_ip) {
             string s = obj.toString();
             long long i = (long long)idx.toNumber();
             if (i >= 0 && (size_t)i < s.size()) {
-                push(GrassValue::Char(s[i]));
+                push(GrassValue::Str(string(1, s[i])));
             } else {
-                push(GrassValue::Char('\0'));
+                push(GrassValue::Str(""));
             }
         } else {
             push(GrassValue::Nil());
@@ -1127,14 +1191,19 @@ void GrassVM::execute(size_t start_ip) {
             } else if (p && p->raw) {
                 int64_t es = p->elem_size > 0 ? p->elem_size : 1;
                 int64_t off = p->raw_off + i * es;
-                if (off >= 0 && (size_t)off < p->raw_size) *(uint8_t*)(p->raw + off) = (uint8_t)val.toNumber();
-            } else if (p && p->cell && p->cell->is_array()) {
-                GrassArray* arr = p->cell->asArray();
-                if (arr && i >= 0) {
-                    if ((size_t)i >= arr->elements.size()) {
-                        arr->elements.resize(i + 1, GrassValue::Nil());
+                if (off >= 0 && (size_t)off < p->raw_size) {
+                    uint8_t* rp = p->raw + off;
+                    switch (p->scalar_kind) {
+                        case 1: *(uint8_t*)rp  = (uint8_t)val.toNumber(); break;
+                        case 2: *(uint16_t*)rp = (uint16_t)val.toNumber(); break;
+                        case 3: *(uint32_t*)rp = (uint32_t)val.toNumber(); break;
+                        case 4: *(int32_t*)rp  = (int32_t)val.toNumber(); break;
+                        case 5: *(float*)rp    = (float)val.toNumber(); break;
+                        case 6: *(double*)rp   = val.toNumber(); break;
+                        case 7: *(uint64_t*)rp = (uint64_t)val.toNumber(); break;
+                        case 8: *(uint8_t*)rp  = val.isTruthy() ? 1 : 0; break;
+                        default: *(uint8_t*)rp = (uint8_t)val.toNumber(); break;
                     }
-                    arr->elements[i] = val;
                 }
             } else if (p && p->cell && i == 0) {
                 *p->cell = val;
@@ -1155,13 +1224,11 @@ void GrassVM::execute(size_t start_ip) {
     do_array_push: {
         GrassValue obj = pop();
         GrassValue val = pop();
-        GrassArray* arr = nullptr;
-        if (obj.is_array()) arr = obj.asArray();
-        else if (obj.is_ptr() && obj.asPtr() && obj.asPtr()->cell && obj.asPtr()->cell->is_array()) {
-            arr = obj.asPtr()->cell->asArray();
-        }
-        if (arr) {
-            arr->elements.push_back(val);
+        if (obj.is_array()) {
+            GrassArray* arr = obj.asArray();
+            if (arr) {
+                arr->elements.push_back(val);
+            }
         }
         push(val);
         DISPATCH_STEP();
@@ -1169,15 +1236,15 @@ void GrassVM::execute(size_t start_ip) {
 
     do_array_pop: {
         GrassValue obj = pop();
-        GrassArray* arr = nullptr;
-        if (obj.is_array()) arr = obj.asArray();
-        else if (obj.is_ptr() && obj.asPtr() && obj.asPtr()->cell && obj.asPtr()->cell->is_array()) {
-            arr = obj.asPtr()->cell->asArray();
-        }
-        if (arr && !arr->elements.empty()) {
-            GrassValue val = arr->elements.back();
-            arr->elements.pop_back();
-            push(val);
+        if (obj.is_array()) {
+            GrassArray* arr = obj.asArray();
+            if (arr && !arr->elements.empty()) {
+                GrassValue val = arr->elements.back();
+                arr->elements.pop_back();
+                push(val);
+            } else {
+                push(GrassValue::Nil());
+            }
         } else {
             push(GrassValue::Nil());
         }
@@ -1200,8 +1267,6 @@ void GrassVM::execute(size_t start_ip) {
                         arr->vec_capacity = 0;
                         heap_arrays.push_back(arr);
                         *(GrassValue*)(buf + fd.offset) = GrassValue::Array(arr);
-                    } else if (fd.struct_name.rfind("__vec_ptr__:", 0) == 0 || fd.is_ptr) {
-                        *(GrassValue*)(buf + fd.offset) = GrassValue::Num(0.0);
                     } else if (!fd.struct_name.empty()) {
                         auto fit = g_struct_registry.find(fd.struct_name);
                         if (fit != g_struct_registry.end()) {
@@ -1242,7 +1307,6 @@ void GrassVM::execute(size_t start_ip) {
                         uint8_t* ptr = inst->data + fd.offset;
                         switch (fd.type) {
                             case GrassFieldType::U8:     push(GrassValue::Num((double)*(uint8_t*)ptr)); break;
-                            case GrassFieldType::CHAR:   push(GrassValue::Char((char)*(uint8_t*)ptr)); break;
                             case GrassFieldType::U16:    push(GrassValue::Num((double)*(uint16_t*)ptr)); break;
                             case GrassFieldType::U32:    push(GrassValue::Num((double)*(uint32_t*)ptr)); break;
                             case GrassFieldType::INT:    push(GrassValue::Num((double)*(int32_t*)ptr)); break;
@@ -1306,7 +1370,6 @@ void GrassVM::execute(size_t start_ip) {
                         uint8_t* ptr = inst->data + fd.offset;
                         switch (fd.type) {
                             case GrassFieldType::U8:     *(uint8_t*)ptr  = (uint8_t)val.toNumber(); break;
-                            case GrassFieldType::CHAR:   *(uint8_t*)ptr  = (uint8_t)val.asChar(); break;
                             case GrassFieldType::U16:    *(uint16_t*)ptr = (uint16_t)val.toNumber(); break;
                             case GrassFieldType::U32:    *(uint32_t*)ptr = (uint32_t)val.toNumber(); break;
                             case GrassFieldType::INT:    *(int32_t*)ptr  = (int32_t)val.toNumber(); break;
@@ -1389,12 +1452,7 @@ void GrassVM::execute(size_t start_ip) {
                 *p = *cell->asPtr();
                 if (p->vec) p->vec_idx += i;
                 else if (p->raw) p->raw_off += i * (p->elem_size > 0 ? p->elem_size : 1);
-                else if (p->cell && p->cell->is_array() && p->cell->asArray()) {
-                    p->vec = &p->cell->asArray()->elements;
-                    p->vec_idx = i;
-                    p->elem_size = 8;
-                    p->cell = nullptr;
-                } else p->cell += i;
+                else p->cell += i;
             } else if (cell && cell->is_str() && cell->asCStr()) {
                 const char* s = cell->asCStr();
                 p->raw = (uint8_t*)s;
@@ -1402,7 +1460,7 @@ void GrassVM::execute(size_t start_ip) {
                 p->raw_off = i;
                 p->elem_size = 1;
                 p->is_scalar_u8 = true;
-                p->scalar_kind = 10;
+                p->scalar_kind = 1;
             }
             push(GrassValue::Ptr(p));
         }
@@ -1435,10 +1493,9 @@ void GrassVM::execute(size_t start_ip) {
                         p->raw = ptr;
                         p->raw_size = fd.size;
                         p->elem_size = (int64_t)fd.size;
-                        p->is_scalar_u8 = (fd.type == GrassFieldType::U8 || fd.type == GrassFieldType::CHAR);
+                        p->is_scalar_u8 = (fd.type == GrassFieldType::U8);
                         switch (fd.type) {
                             case GrassFieldType::U8:     p->scalar_kind = 1; break;
-                            case GrassFieldType::CHAR:   p->scalar_kind = 10; break;
                             case GrassFieldType::U16:    p->scalar_kind = 2; break;
                             case GrassFieldType::U32:    p->scalar_kind = 3; break;
                             case GrassFieldType::INT:    p->scalar_kind = 4; break;
@@ -1487,14 +1544,13 @@ void GrassVM::execute(size_t start_ip) {
                         push(GrassValue::Str(s ? s : ""));
                         break;
                     }
-                    case 10: push(GrassValue::Char((char)*(uint8_t*)rp)); break;
                     default: push(GrassValue::Num((double)*(uint8_t*)rp)); break;
                 }
             } else {
                 push(GrassValue::Num(0.0));
             }
         } else if (v.is_str() && v.asCStr()) {
-            push(GrassValue::Char(v.asCStr()[0]));
+            push(GrassValue::Num((double)(unsigned char)v.asCStr()[0]));
         } else {
             push(GrassValue::Num(0.0));
         }
@@ -1511,12 +1567,8 @@ void GrassVM::execute(size_t start_ip) {
                     (*p->vec)[p->vec_idx] = val;
                 }
             } else if (p->cell) {
-                if (p->cell->is_char()) {
-                    *p->cell = GrassValue::Char(val.asChar());
-                } else {
-                    *p->cell = val;
-                    if (val.is_struct()) p->struct_inst = val.asStruct();
-                }
+                *p->cell = val;
+                if (val.is_struct()) p->struct_inst = val.asStruct();
             } else if (p->raw && p->raw_off >= 0 && (size_t)p->raw_off < p->raw_size) {
                 uint8_t* rp = p->raw + p->raw_off;
                 switch (p->scalar_kind) {
@@ -1533,7 +1585,6 @@ void GrassVM::execute(size_t start_ip) {
                         *(const char**)rp = g_vm_arena.alloc_string(s.c_str(), s.size());
                         break;
                     }
-                    case 10: *(uint8_t*)rp = (uint8_t)val.asChar(); break;
                     default: *(uint8_t*)rp = (uint8_t)val.toNumber(); break;
                 }
             }

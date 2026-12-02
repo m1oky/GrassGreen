@@ -12,6 +12,34 @@ namespace grass::native {
         register_function({ "grass_trim", "disp", str_t, { str_t }, { "s" }, false, false, false, "", backend::TargetABI::Win64 });
     }
 
+    void GrassNativeStdlib::populate_display(ir::IRContext& ctx) {
+        ir::IRType* v_t   = ctx.get_void_type();
+        ir::IRType* i64_t = ctx.get_i64_type();
+        ir::IRType* ptr_t = ctx.get_ptr_type();
+        ir::IRType* str_t = ctx.get_ptr_type(ctx.get_i8_type());
+
+        register_function({ "grass_display_init",      "display", i64_t, { i64_t, i64_t, str_t }, { "w", "h", "title" }, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_display_attach",    "display", i64_t, { ptr_t, ptr_t, i64_t, i64_t, i64_t }, { "lfb_addr", "backbuf_addr", "w", "h", "pitch" }, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_display_width",     "display", i64_t, {}, {}, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_display_height",    "display", i64_t, {}, {}, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_display_rgb",       "display", i64_t, { i64_t, i64_t, i64_t }, { "r", "g", "b" }, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_display_rgba",      "display", i64_t, { i64_t, i64_t, i64_t, i64_t }, { "r", "g", "b", "a" }, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_display_clear",     "display", v_t,   { i64_t }, { "color" }, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_display_pixel",     "display", v_t,   { i64_t, i64_t, i64_t }, { "x", "y", "color" }, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_display_get_pixel", "display", i64_t, { i64_t, i64_t }, { "x", "y" }, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_display_rect",      "display", v_t,   { i64_t, i64_t, i64_t, i64_t, i64_t }, { "x", "y", "w", "h", "color" }, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_display_box",       "display", v_t,   { i64_t, i64_t, i64_t, i64_t, i64_t }, { "x", "y", "w", "h", "color" }, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_display_line",      "display", v_t,   { i64_t, i64_t, i64_t, i64_t, i64_t }, { "x1", "y1", "x2", "y2", "color" }, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_display_text",      "display", v_t,   { i64_t, i64_t, str_t, i64_t }, { "x", "y", "str", "color" }, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_display_blit",      "display", i64_t, { ptr_t, i64_t, i64_t, i64_t, i64_t }, { "src_ptr", "x", "y", "w", "h" }, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_display_grab",      "display", i64_t, { ptr_t, i64_t, i64_t, i64_t, i64_t }, { "dst_ptr", "x", "y", "w", "h" }, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_display_copy",      "display", v_t,   { i64_t, i64_t, i64_t, i64_t, i64_t, i64_t }, { "src_x", "src_y", "dst_x", "dst_y", "w", "h" }, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_display_show",      "display", v_t,   {}, {}, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_display_show_rect", "display", v_t,   { i64_t, i64_t, i64_t, i64_t }, { "x", "y", "w", "h" }, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_display_open",      "display", i64_t, {}, {}, false, true, false, "", backend::TargetABI::Win64 });
+        register_function({ "grass_display_close",     "display", v_t,   {}, {}, false, true, false, "", backend::TargetABI::Win64 });
+    }
+
     void GrassNativeStdlib::populate_game2d(ir::IRContext& ctx) {
         ir::IRType* v_t   = ctx.get_void_type();
         ir::IRType* i64_t = ctx.get_i64_type();

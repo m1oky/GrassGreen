@@ -8,7 +8,7 @@ void GrassSema::registerBuiltinsSys() {
         FunctionSymbol sym;
         sym.name = name;
         sym.return_type = ret;
-        sym.loc = SourceLocation("<builtin>", 0, 0);
+        sym.span = SourceSpan();
         sym.is_builtin = true;
         sym.has_body = true;
         sym.is_variadic = is_variadic;
@@ -106,12 +106,19 @@ void GrassSema::registerBuiltinsSys() {
     add_builtin("port_out8", SemaType::Void(), {SemaType::Int(), SemaType::Int()});
     add_builtin("io_out8", SemaType::Void(), {SemaType::Int(), SemaType::Int()});
     add_builtin("outb", SemaType::Void(), {SemaType::Int(), SemaType::Int()});
+    add_builtin("port_in16", SemaType::Int(), {SemaType::Int()});
+    add_builtin("port_out16", SemaType::Void(), {SemaType::Int(), SemaType::Int()});
+    add_builtin("port_in32", SemaType::Int(), {SemaType::Int()});
+    add_builtin("port_out32", SemaType::Void(), {SemaType::Int(), SemaType::Int()});
     add_builtin("cpu_cli", SemaType::Void(), {});
     add_builtin("cli", SemaType::Void(), {});
     add_builtin("cpu_sti", SemaType::Void(), {});
     add_builtin("sti", SemaType::Void(), {});
     add_builtin("cpu_hlt", SemaType::Void(), {});
+    add_builtin("cpu_halt", SemaType::Void(), {});
     add_builtin("hlt", SemaType::Void(), {});
+    add_builtin("grass_alloc", SemaType::Ptr(SemaType::Int()), {SemaType::Int()});
+    add_builtin("grass_free", SemaType::Void(), {SemaType::Ptr(SemaType::Void())});
 
     // MMIO intrinsics
     add_builtin("mmio_read8", SemaType::Int(), {SemaType::Int()});
@@ -352,12 +359,42 @@ void GrassSema::registerBuiltinsSys() {
 
     add_builtin("inw", SemaType::Int(), {SemaType::Int()});
     add_builtin("inl", SemaType::Int(), {SemaType::Int()});
+    add_builtin("ind", SemaType::Int(), {SemaType::Int()});
     add_builtin("outw", SemaType::Void(), {SemaType::Int(), SemaType::Int()});
     add_builtin("outl", SemaType::Void(), {SemaType::Int(), SemaType::Int()});
+    add_builtin("outd", SemaType::Void(), {SemaType::Int(), SemaType::Int()});
     add_builtin("io_in16", SemaType::Int(), {SemaType::Int()});
     add_builtin("io_in32", SemaType::Int(), {SemaType::Int()});
     add_builtin("io_out16", SemaType::Void(), {SemaType::Int(), SemaType::Int()});
     add_builtin("io_out32", SemaType::Void(), {SemaType::Int(), SemaType::Int()});
+    add_builtin("io_wait", SemaType::Void(), {});
+
+    add_builtin("nop", SemaType::Void(), {});
+    add_builtin("pause", SemaType::Void(), {});
+    add_builtin("read_cr0", SemaType::Int(), {});
+    add_builtin("write_cr0", SemaType::Void(), {SemaType::Int()});
+    add_builtin("read_cr2", SemaType::Int(), {});
+    add_builtin("write_cr2", SemaType::Void(), {SemaType::Int()});
+    add_builtin("read_cr3", SemaType::Int(), {});
+    add_builtin("write_cr3", SemaType::Void(), {SemaType::Int()});
+    add_builtin("read_cr4", SemaType::Int(), {});
+    add_builtin("write_cr4", SemaType::Void(), {SemaType::Int()});
+    add_builtin("lgdt", SemaType::Void(), {SemaType::Any()});
+    add_builtin("lidt", SemaType::Void(), {SemaType::Any()});
+    add_builtin("ltr", SemaType::Void(), {SemaType::Int()});
+    add_builtin("invlpg", SemaType::Void(), {SemaType::Any()});
+    add_builtin("rdtsc", SemaType::Int(), {});
+    add_builtin("cpuid", SemaType::Void(), {SemaType::Int(), SemaType::Int(), SemaType::Any()});
+
+    add_builtin("mb_fb_addr", SemaType::Int(), {});
+    add_builtin("mb_fb_width", SemaType::Int(), {});
+    add_builtin("mb_fb_height", SemaType::Int(), {});
+    add_builtin("mb_fb_pitch", SemaType::Int(), {});
+    add_builtin("mb_fb_bpp", SemaType::Int(), {});
+    add_builtin("mb_mem_kb", SemaType::Int(), {});
+
+    add_builtin("alloc_page", SemaType::Int(), {});
+    add_builtin("free_page", SemaType::Void(), {SemaType::Any()});
 
 
     add_builtin("thread", SemaType::Int(), {SemaType::Any()}, true);

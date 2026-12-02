@@ -13,6 +13,7 @@
 #include <memory>
 
 #include "vm/GrassArena.h"
+#include "frontend/GrassDiagnostic.h"
 
 // Глобальная арена для строк VM (определяется один раз в grassc.cpp)
 extern GrassArena g_vm_arena;
@@ -26,8 +27,6 @@ enum OpCode : uint8_t {
     OP_STORE_VAR     = 0x04,
     OP_POP           = 0x05,
     OP_DEF_VAR       = 0x06,
-    OP_CONST_CHAR    = 0x07,
-    OP_TO_CHAR       = 0x08,
     OP_NOP           = 0x0E,
 
     OP_ADD           = 0x10,
@@ -125,7 +124,6 @@ struct GrassValue {
     uint64_t bits;
 
     // ── Константы NaN-boxing ──
-    static constexpr uint64_t TAG_CHAR   = 0x7FF9000000000000ULL;
     static constexpr uint64_t TAG_PTR    = 0x7FFA000000000000ULL;
     static constexpr uint64_t QNAN       = 0x7FFC000000000000ULL;
     static constexpr uint64_t TAG_STRUCT = 0x7FFB000000000000ULL;
@@ -181,15 +179,8 @@ struct GrassValue {
         return g;
     }
 
-    static GrassValue Char(char c) {
-        GrassValue g;
-        g.bits = TAG_CHAR | (uint64_t)(unsigned char)c;
-        return g;
-    }
-
     // ── Инспекция типа ──
     bool is_nil()    const { return bits == TAG_NIL; }
-    bool is_char()   const { return (bits & 0xFFFF000000000000ULL) == TAG_CHAR; }
     bool is_ptr()    const { return (bits & 0xFFFF000000000000ULL) == TAG_PTR; }
     bool is_str()    const { return (bits & 0xFFFF000000000000ULL) == TAG_STR; }
     bool is_string() const { return is_str(); }
@@ -198,7 +189,7 @@ struct GrassValue {
     bool is_struct() const { return (bits & 0xFFFF000000000000ULL) == TAG_STRUCT; }
     bool is_num()    const {
         uint64_t t = bits & 0xFFFF000000000000ULL;
-        return t != TAG_PTR && t != TAG_NIL && t != TAG_BOOL && t != TAG_STR && t != TAG_ARRAY && t != TAG_STRUCT && t != TAG_CHAR;
+        return t != TAG_PTR && t != TAG_NIL && t != TAG_BOOL && t != TAG_STR && t != TAG_ARRAY && t != TAG_STRUCT;
     }
     bool isNumeric() const {
         if (is_num()) return true;
@@ -235,7 +226,6 @@ struct GrassValue {
     }
 
     double toNumber() const {
-        if (is_char()) return (double)(unsigned char)(bits & 0xFF);
         if (is_str()) {
             const char* s = asCStr();
             if (!s || !*s) return 0.0;
@@ -251,15 +241,6 @@ struct GrassValue {
         double d;
         std::memcpy(&d, &bits, 8);
         return d;
-    }
-
-    char asChar() const {
-        if (is_char()) return (char)(uint8_t)(bits & 0xFF);
-        if (is_str()) {
-            const char* s = asCStr();
-            return s ? s[0] : '\0';
-        }
-        return (char)(uint8_t)(int64_t)toNumber();
     }
 
     std::string toString() const;
@@ -288,7 +269,6 @@ struct GrassArray {
 
 enum class GrassFieldType {
     U8,
-    CHAR,
     U16,
     U32,
     U64,
@@ -307,7 +287,6 @@ struct GrassFieldDef {
     size_t size;
     size_t alignment;
     std::string struct_name;
-    bool is_ptr = false;
 };
 
 struct GrassStructDef {
@@ -318,6 +297,7 @@ struct GrassStructDef {
     size_t total_size = 0;
     size_t alignment = 1;
     bool has_destructor = false;
+    bool is_packed = false;
 };
 
 struct GrassStructInstance {
@@ -326,10 +306,6 @@ struct GrassStructInstance {
 };
 
 inline std::string GrassValue::toString() const {
-    if (is_char()) {
-        char ch = (char)(uint8_t)(bits & 0xFF);
-        return std::string(1, ch);
-    }
     if (is_str()) {
         const char* s = asCStr();
         return s ? std::string(s) : std::string();
@@ -371,7 +347,6 @@ inline std::string GrassValue::toString() const {
 
 inline bool GrassValue::isTruthy() const {
     if (is_nil())  return false;
-    if (is_char()) return (bits & 0xFF) != 0;
     if (is_ptr())  return asPtr() != nullptr;
     if (is_bool()) return (bits & 1) != 0;
     if (is_array()) {
@@ -398,7 +373,6 @@ enum GrassTokenKind {
     TOK_IDENT,
     TOK_NUMBER,
     TOK_STRING,
-    TOK_CHAR,
     TOK_LIB,
     TOK_LBRACE,
     TOK_RBRACE,
@@ -432,6 +406,7 @@ enum GrassTokenKind {
     TOK_SHL,
     TOK_SHR,
     TOK_DOT,
+    TOK_ELLIPSIS,
     TOK_COLON,
     TOK_AMP,
     TOK_PIPE,
@@ -443,82 +418,62 @@ enum GrassTokenKind {
     TOK_USING,
     TOK_AS,
     TOK_SIZEOF,
-    TOK_NULLPTR
+    TOK_NULLPTR,
+    TOK_UNKNOWN
 };
 
-struct SourceLocation {
-    std::string file;
-    int line = 1;
-    int col = 1;
-
-    SourceLocation() = default;
-    SourceLocation(const std::string& f, int l, int c) : file(f), line(l), col(c) {}
-    SourceLocation(int l, int c) : file(""), line(l), col(c) {}
-
-    std::string toString() const {
-        if (file.empty()) return std::to_string(line) + ":" + std::to_string(col);
-        return file + ":" + std::to_string(line) + ":" + std::to_string(col);
-    }
-};
-
-enum class DiagnosticSeverity {
-    Error,
-    Warning,
-    Note
-};
-
-struct SyntaxDiagnostic {
-    DiagnosticSeverity severity = DiagnosticSeverity::Error;
-    SourceLocation loc;
-    std::string message;
-    std::string hint;
-
-    SyntaxDiagnostic() = default;
-    SyntaxDiagnostic(DiagnosticSeverity sev, const SourceLocation& l, const std::string& msg, const std::string& h = "")
-        : severity(sev), loc(l), message(msg), hint(h) {}
-
-    std::string format() const {
-        std::string s = "[";
-        if (severity == DiagnosticSeverity::Error) s += "Error";
-        else if (severity == DiagnosticSeverity::Warning) s += "Warning";
-        else s += "Note";
-        s += "] " + loc.toString() + ": " + message;
-        if (!hint.empty()) {
-            s += " (hint: " + hint + ")";
-        }
-        return s;
-    }
-};
+using SyntaxDiagnostic = Diagnostic;
 
 struct GrassToken {
     GrassTokenKind kind;
     std::string text;
     double num_val;
-    int line;
-    int col;
-    std::string file;
+    SourceSpan span;
 
-    GrassToken(GrassTokenKind k = TOK_EOF, const std::string& t = "", double n = 0.0, int l = 1, int c = 1, const std::string& f = "")
-        : kind(k), text(t), num_val(n), line(l), col(c), file(f) {}
+    GrassToken(GrassTokenKind k = TOK_EOF, const std::string& t = "", double n = 0.0,
+               const SourceSpan& sp = SourceSpan())
+        : kind(k), text(t), num_val(n), span(sp) {}
+
+    GrassToken(GrassTokenKind k, const std::string& t, double n, int l, int c, const std::string& f = "")
+        : kind(k), text(t), num_val(n),
+          span(f.empty() ? 0 : SourceManager::global().registerFile(f),
+               static_cast<uint32_t>(l > 0 ? l : 1),
+               static_cast<uint32_t>(c > 0 ? c : 1),
+               static_cast<uint32_t>(c > 0 ? c : 1) + static_cast<uint32_t>(DiagnosticEngine::countUtf8Codepoints(t))) {}
 
     SourceLocation loc(const std::string& fname = "") const {
-        return SourceLocation(file.empty() ? fname : file, line, col);
+        return SourceLocation(span, fname);
     }
 };
 
 class Lexer {
     std::string src;
     std::string filename;
+    SourceManager* sm_ = nullptr;
+    DiagnosticEngine* diag_ = nullptr;
+    bool lang_ru_ = false;
+    uint32_t file_id_ = 0;
     size_t pos = 0;
-    int line = 1;
+    uint32_t line = 1;
+    uint32_t col = 1;
     size_t line_start_pos = 0;
     bool at_line_start = true;
+    std::vector<Diagnostic> diagnostics_;
 
     static bool isIdentStart(unsigned char c);
     static bool isIdentCont(unsigned char c);
+    void advanceTo(size_t target_pos);
+    void reportLexError(const std::string& code, const SourceSpan& sp,
+                        const std::string& msg_ru, const std::string& msg_en,
+                        const std::string& hint_ru = "", const std::string& hint_en = "");
 
 public:
-    explicit Lexer(const std::string& source, const std::string& fname = "");
+    explicit Lexer(const std::string& source, const std::string& fname = "",
+                   SourceManager* sm = nullptr, DiagnosticEngine* diag = nullptr, bool lang_ru = false);
+    void setLangRu(bool ru) { lang_ru_ = ru; }
+    void setDiagnosticEngine(DiagnosticEngine* diag) { diag_ = diag; }
+    uint32_t fileId() const { return file_id_; }
+    const std::vector<Diagnostic>& getDiagnostics() const { return diagnostics_; }
     std::vector<GrassToken> tokenize();
 };
 
@@ -578,25 +533,16 @@ class BytecodeCompiler {
     std::unordered_map<std::string, bool> dtor_structs_;
     std::unordered_map<std::string, std::string> var_vec_types_;
     std::unordered_map<std::string, std::unordered_map<std::string, int64_t>> enum_types_;
-    std::unordered_map<std::string, int64_t> unscoped_enum_vals_;
     std::unordered_map<std::string, std::unordered_map<std::string, std::string>> struct_field_vecs_;
-    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> struct_field_ptr_vecs_;
-    std::unordered_set<size_t> temp_dummy_;
     std::unordered_map<std::string, std::unordered_set<size_t>> ctor_arities_;
-    std::unordered_map<std::string, std::string> class_bases_;
-    std::unordered_map<std::string, std::unordered_map<std::string, std::string>> static_fields_;
-    std::unordered_map<std::string, std::unordered_set<std::string>> static_methods_;
-    std::unordered_set<std::string> char_vars_;
-    std::unordered_map<std::string, std::unordered_set<std::string>> char_fields_;
-    std::unordered_set<std::string> static_char_vars_;
-    std::unordered_set<std::string> char_ret_funcs_;
-    bool current_fn_returns_char_ = false;
-    struct FieldDefaultInit {
-        std::string field_name;
-        std::vector<GrassToken> expr_tokens;
-        bool is_char = false;
-    };
-    std::unordered_map<std::string, std::vector<FieldDefaultInit>> struct_field_defaults_;
+    std::unordered_map<std::string, std::string> extern_c_funcs_;
+    std::unordered_set<std::string> extern_c_globals_;
+    bool next_struct_is_packed_ = false;
+
+    bool isVMTypeSpecStart(int offset = 0);
+    bool isVMCastAhead(int start_off, int& out_rparen_off);
+    std::string parseVMTypeSpec(bool& out_is_ptr, std::string& out_vec_elem);
+    size_t vmSizeofType(const std::string& type_name, bool is_ptr) const;
 
     void pushVMScope();
     void popVMScope(bool emit_cleanups = true);
@@ -620,9 +566,15 @@ class BytecodeCompiler {
 
     void reportError(int line, const std::string& msg, int col = 1, const std::string& hint = "");
     void reportError(const SourceLocation& loc, const std::string& msg, const std::string& hint = "");
+    void reportError(const SourceSpan& span, const std::string& code, const std::string& msg, const std::string& hint = "");
     void synchronize();
     bool requireLib(const std::string& lib_key, const std::string& display_name, const std::string& feature_desc, int line);
+    bool requireLib(const std::string& lib_key, const std::string& display_name, const std::string& feature_desc, const SourceSpan& span);
     void checkBuiltinLibraryRequirement(const std::string& fn, int line);
+    void checkBuiltinLibraryRequirement(const std::string& fn, const SourceSpan& span);
+    DiagnosticEngine* diag_ = nullptr;
+    bool lang_ru_ = false;
+    std::string tr(const std::string& ru, const std::string& en) const { return lang_ru_ ? ru : en; }
 
     static bool isTypeOrFuncKeyword(const std::string& s);
     static bool isVarKeyword(const std::string& s);
@@ -666,7 +618,10 @@ public:
     bool has_filesystem_struct = false;
     std::vector<SyntaxDiagnostic> diagnostics;
 
-    BytecodeCompiler(const std::vector<GrassToken>& toks, const std::string& fname);
+    BytecodeCompiler(const std::vector<GrassToken>& toks, const std::string& fname,
+                     DiagnosticEngine* diag = nullptr, bool lang_ru = false);
+    void setDiagnosticEngine(DiagnosticEngine* diag) { diag_ = diag; }
+    void setLangRu(bool ru) { lang_ru_ = ru; }
     void compileProgram();
     const std::vector<SyntaxDiagnostic>& getDiagnostics() const { return diagnostics; }
 };
@@ -701,6 +656,7 @@ enum class NodeKind : uint8_t {
     BreakStmt,
     ContinueStmt,
     StreamIOStmt,
+    AsmStmt,
 
     FunctionDecl,
     StructDecl,
@@ -712,22 +668,32 @@ enum class NodeKind : uint8_t {
     Program
 };
 
+struct TypeRef {
+    std::string name;
+    int pointer_depth = 0;
+    bool is_volatile = false;
+    SourceSpan span;
+
+    TypeRef() = default;
+    TypeRef(std::string n, int ptr = 0, const SourceSpan& sp = SourceSpan(), bool vol = false)
+        : name(std::move(n)), pointer_depth(ptr), is_volatile(vol), span(sp) {}
+};
+
 struct ASTNode {
     NodeKind node_kind;
-    SourceLocation loc;
+    SourceSpan span;
     virtual ~ASTNode() = default;
-    explicit ASTNode(NodeKind k, const SourceLocation& l = SourceLocation()) : node_kind(k), loc(l) {}
+    explicit ASTNode(NodeKind k, const SourceSpan& sp = SourceSpan()) : node_kind(k), span(sp) {}
 };
 
 struct ExprAST : public ASTNode {
     mutable std::string inferred_type;
-    explicit ExprAST(NodeKind k, const SourceLocation& l = SourceLocation()) : ASTNode(k, l) {}
+    explicit ExprAST(NodeKind k, const SourceSpan& sp = SourceSpan()) : ASTNode(k, sp) {}
 };
 
 enum class LiteralKind {
     Int,
     Float,
-    Char,
     String,
     Bool,
     Nil,
@@ -740,44 +706,50 @@ struct LiteralExprAST : public ExprAST {
     double num_val = 0.0;
     bool bool_val = false;
 
-    LiteralExprAST(const SourceLocation& l, int64_t val)
-        : ExprAST(NodeKind::LiteralExpr, l), lit_kind(LiteralKind::Int), str_val(std::to_string(val)), num_val((double)val) {}
-    LiteralExprAST(const SourceLocation& l, double val)
-        : ExprAST(NodeKind::LiteralExpr, l), lit_kind(LiteralKind::Float), str_val(std::to_string(val)), num_val(val) {}
-    LiteralExprAST(const SourceLocation& l, char ch)
-        : ExprAST(NodeKind::LiteralExpr, l), lit_kind(LiteralKind::Char), str_val(1, ch), num_val((double)(unsigned char)ch) {}
-    LiteralExprAST(const SourceLocation& l, const std::string& val)
-        : ExprAST(NodeKind::LiteralExpr, l), lit_kind(LiteralKind::String), str_val(val) {}
-    LiteralExprAST(const SourceLocation& l, bool val)
-        : ExprAST(NodeKind::LiteralExpr, l), lit_kind(LiteralKind::Bool), bool_val(val), num_val(val ? 1.0 : 0.0) {}
-    explicit LiteralExprAST(const SourceLocation& l)
-        : ExprAST(NodeKind::LiteralExpr, l), lit_kind(LiteralKind::Nil) {}
-    LiteralExprAST(const SourceLocation& l, std::nullptr_t)
-        : ExprAST(NodeKind::LiteralExpr, l), lit_kind(LiteralKind::Nullptr), str_val("nullptr"), num_val(0.0) {}
+    LiteralExprAST(const SourceSpan& sp, int64_t val)
+        : ExprAST(NodeKind::LiteralExpr, sp), lit_kind(LiteralKind::Int), str_val(std::to_string(val)), num_val((double)val) {}
+    LiteralExprAST(const SourceSpan& sp, double val)
+        : ExprAST(NodeKind::LiteralExpr, sp), lit_kind(LiteralKind::Float), str_val(std::to_string(val)), num_val(val) {}
+    LiteralExprAST(const SourceSpan& sp, const std::string& val)
+        : ExprAST(NodeKind::LiteralExpr, sp), lit_kind(LiteralKind::String), str_val(val) {}
+    LiteralExprAST(const SourceSpan& sp, bool val)
+        : ExprAST(NodeKind::LiteralExpr, sp), lit_kind(LiteralKind::Bool), bool_val(val), num_val(val ? 1.0 : 0.0) {}
+    explicit LiteralExprAST(const SourceSpan& sp)
+        : ExprAST(NodeKind::LiteralExpr, sp), lit_kind(LiteralKind::Nil) {}
+    LiteralExprAST(const SourceSpan& sp, std::nullptr_t)
+        : ExprAST(NodeKind::LiteralExpr, sp), lit_kind(LiteralKind::Nullptr), str_val("nullptr"), num_val(0.0) {}
 };
 
 struct CastExprAST : public ExprAST {
     std::string target_type;
     int target_pointer_depth = 0;
+    TypeRef target_type_ref;
     std::unique_ptr<ExprAST> expr;
     bool is_c_style = false;
 
-    CastExprAST(const SourceLocation& l, const std::string& ttype, int ptr_depth, std::unique_ptr<ExprAST> e, bool c_style = false)
-        : ExprAST(NodeKind::CastExpr, l), target_type(ttype), target_pointer_depth(ptr_depth), expr(std::move(e)), is_c_style(c_style) {}
+    CastExprAST(const SourceSpan& sp, const std::string& ttype, int ptr_depth, std::unique_ptr<ExprAST> e, bool c_style = false,
+                const TypeRef& tref = TypeRef())
+        : ExprAST(NodeKind::CastExpr, sp), target_type(ttype), target_pointer_depth(ptr_depth),
+          target_type_ref(tref.name.empty() ? TypeRef(ttype, ptr_depth, sp) : tref),
+          expr(std::move(e)), is_c_style(c_style) {}
 };
 
 struct SizeofExprAST : public ExprAST {
     std::string type_name;
     int pointer_depth = 0;
+    TypeRef type_ref;
     std::unique_ptr<ExprAST> expr;
 
-    SizeofExprAST(const SourceLocation& l, const std::string& tname, int ptr_depth, std::unique_ptr<ExprAST> e = nullptr)
-        : ExprAST(NodeKind::SizeofExpr, l), type_name(tname), pointer_depth(ptr_depth), expr(std::move(e)) {}
+    SizeofExprAST(const SourceSpan& sp, const std::string& tname, int ptr_depth, std::unique_ptr<ExprAST> e = nullptr,
+                  const TypeRef& tref = TypeRef())
+        : ExprAST(NodeKind::SizeofExpr, sp), type_name(tname), pointer_depth(ptr_depth),
+          type_ref(tref.name.empty() && !tname.empty() ? TypeRef(tname, ptr_depth, sp) : tref),
+          expr(std::move(e)) {}
 };
 
 struct VariableExprAST : public ExprAST {
     std::string name;
-    VariableExprAST(const SourceLocation& l, const std::string& n) : ExprAST(NodeKind::VariableExpr, l), name(n) {}
+    VariableExprAST(const SourceSpan& sp, const std::string& n) : ExprAST(NodeKind::VariableExpr, sp), name(n) {}
 };
 
 struct BinaryExprAST : public ExprAST {
@@ -786,9 +758,9 @@ struct BinaryExprAST : public ExprAST {
     std::unique_ptr<ExprAST> lhs;
     std::unique_ptr<ExprAST> rhs;
 
-    BinaryExprAST(const SourceLocation& l, GrassTokenKind o, const std::string& os,
+    BinaryExprAST(const SourceSpan& sp, GrassTokenKind o, const std::string& os,
                   std::unique_ptr<ExprAST> left, std::unique_ptr<ExprAST> right)
-        : ExprAST(NodeKind::BinaryExpr, l), op(o), op_str(os), lhs(std::move(left)), rhs(std::move(right)) {}
+        : ExprAST(NodeKind::BinaryExpr, sp), op(o), op_str(os), lhs(std::move(left)), rhs(std::move(right)) {}
 };
 
 struct UnaryExprAST : public ExprAST {
@@ -797,9 +769,9 @@ struct UnaryExprAST : public ExprAST {
     std::unique_ptr<ExprAST> operand;
     bool is_prefix = true;
 
-    UnaryExprAST(const SourceLocation& l, GrassTokenKind o, const std::string& os,
+    UnaryExprAST(const SourceSpan& sp, GrassTokenKind o, const std::string& os,
                  std::unique_ptr<ExprAST> opnd, bool prefix = true)
-        : ExprAST(NodeKind::UnaryExpr, l), op(o), op_str(os), operand(std::move(opnd)), is_prefix(prefix) {}
+        : ExprAST(NodeKind::UnaryExpr, sp), op(o), op_str(os), operand(std::move(opnd)), is_prefix(prefix) {}
 };
 
 struct PostfixExprAST : public ExprAST {
@@ -807,17 +779,17 @@ struct PostfixExprAST : public ExprAST {
     std::string op_str;
     std::unique_ptr<ExprAST> operand;
 
-    PostfixExprAST(const SourceLocation& l, GrassTokenKind o, const std::string& os,
+    PostfixExprAST(const SourceSpan& sp, GrassTokenKind o, const std::string& os,
                    std::unique_ptr<ExprAST> opnd)
-        : ExprAST(NodeKind::PostfixExpr, l), op(o), op_str(os), operand(std::move(opnd)) {}
+        : ExprAST(NodeKind::PostfixExpr, sp), op(o), op_str(os), operand(std::move(opnd)) {}
 };
 
 struct CallExprAST : public ExprAST {
     std::string callee;
     std::vector<std::unique_ptr<ExprAST>> args;
 
-    CallExprAST(const SourceLocation& l, const std::string& name, std::vector<std::unique_ptr<ExprAST>> a)
-        : ExprAST(NodeKind::CallExpr, l), callee(name), args(std::move(a)) {}
+    CallExprAST(const SourceSpan& sp, const std::string& name, std::vector<std::unique_ptr<ExprAST>> a)
+        : ExprAST(NodeKind::CallExpr, sp), callee(name), args(std::move(a)) {}
 };
 
 struct MemberAccessExprAST : public ExprAST {
@@ -827,74 +799,80 @@ struct MemberAccessExprAST : public ExprAST {
     bool is_method_call = false;
     std::vector<std::unique_ptr<ExprAST>> method_args;
 
-    MemberAccessExprAST(const SourceLocation& l, std::unique_ptr<ExprAST> obj, const std::string& mem, bool arrow = false)
-        : ExprAST(NodeKind::MemberAccessExpr, l), object(std::move(obj)), member(mem), is_arrow(arrow) {}
+    MemberAccessExprAST(const SourceSpan& sp, std::unique_ptr<ExprAST> obj, const std::string& mem, bool arrow = false)
+        : ExprAST(NodeKind::MemberAccessExpr, sp), object(std::move(obj)), member(mem), is_arrow(arrow) {}
 };
 
 struct IndexExprAST : public ExprAST {
     std::unique_ptr<ExprAST> target;
     std::unique_ptr<ExprAST> index;
 
-    IndexExprAST(const SourceLocation& l, std::unique_ptr<ExprAST> t, std::unique_ptr<ExprAST> idx)
-        : ExprAST(NodeKind::IndexExpr, l), target(std::move(t)), index(std::move(idx)) {}
+    IndexExprAST(const SourceSpan& sp, std::unique_ptr<ExprAST> t, std::unique_ptr<ExprAST> idx)
+        : ExprAST(NodeKind::IndexExpr, sp), target(std::move(t)), index(std::move(idx)) {}
 };
 
 struct ArrayLiteralExprAST : public ExprAST {
     std::vector<std::unique_ptr<ExprAST>> elements;
 
-    ArrayLiteralExprAST(const SourceLocation& l, std::vector<std::unique_ptr<ExprAST>> elems)
-        : ExprAST(NodeKind::ArrayLiteralExpr, l), elements(std::move(elems)) {}
+    ArrayLiteralExprAST(const SourceSpan& sp, std::vector<std::unique_ptr<ExprAST>> elems)
+        : ExprAST(NodeKind::ArrayLiteralExpr, sp), elements(std::move(elems)) {}
 };
 
 struct AllocExprAST : public ExprAST {
     std::string type_name;
+    TypeRef type_ref;
     std::unique_ptr<ExprAST> size_expr;
     std::vector<std::unique_ptr<ExprAST>> ctor_args;
     bool is_new = false;
 
-    AllocExprAST(const SourceLocation& l, const std::string& tname, std::unique_ptr<ExprAST> sz = nullptr,
-                 std::vector<std::unique_ptr<ExprAST>> args = {}, bool nw = false)
-        : ExprAST(NodeKind::AllocExpr, l), type_name(tname), size_expr(std::move(sz)),
-          ctor_args(std::move(args)), is_new(nw) {}
+    AllocExprAST(const SourceSpan& sp, const std::string& tname, std::unique_ptr<ExprAST> sz = nullptr,
+                 std::vector<std::unique_ptr<ExprAST>> args = {}, bool nw = false,
+                 const TypeRef& tref = TypeRef())
+        : ExprAST(NodeKind::AllocExpr, sp), type_name(tname),
+          type_ref(tref.name.empty() ? TypeRef(tname, 0, sp) : tref),
+          size_expr(std::move(sz)), ctor_args(std::move(args)), is_new(nw) {}
 };
 
 struct FreeExprAST : public ExprAST {
     std::unique_ptr<ExprAST> target;
 
-    FreeExprAST(const SourceLocation& l, std::unique_ptr<ExprAST> tgt)
-        : ExprAST(NodeKind::FreeExpr, l), target(std::move(tgt)) {}
+    FreeExprAST(const SourceSpan& sp, std::unique_ptr<ExprAST> tgt)
+        : ExprAST(NodeKind::FreeExpr, sp), target(std::move(tgt)) {}
 };
 
 // Statements
 struct StmtAST : public ASTNode {
-    explicit StmtAST(NodeKind k, const SourceLocation& l = SourceLocation()) : ASTNode(k, l) {}
+    explicit StmtAST(NodeKind k, const SourceSpan& sp = SourceSpan()) : ASTNode(k, sp) {}
 };
 
 struct ExprStmtAST : public StmtAST {
     std::unique_ptr<ExprAST> expr;
 
-    ExprStmtAST(const SourceLocation& l, std::unique_ptr<ExprAST> e)
-        : StmtAST(NodeKind::ExprStmt, l), expr(std::move(e)) {}
+    ExprStmtAST(const SourceSpan& sp, std::unique_ptr<ExprAST> e)
+        : StmtAST(NodeKind::ExprStmt, sp), expr(std::move(e)) {}
 };
 
 struct VarDeclStmtAST : public StmtAST {
     std::string type_name;
     std::string var_name;
     int pointer_depth = 0;
+    TypeRef type_ref;
     bool is_const = false;
-    bool is_final = false;
+    bool is_volatile = false;
+    bool is_extern_c = false;
     std::unique_ptr<ExprAST> init_expr;
     bool is_direct_ctor = false;
     std::vector<std::unique_ptr<ExprAST>> ctor_args;
-    std::vector<std::unique_ptr<VarDeclStmtAST>> extra_decls;
     mutable std::string inferred_type;
 
-    VarDeclStmtAST(const SourceLocation& l, const std::string& tname, const std::string& vname,
+    VarDeclStmtAST(const SourceSpan& sp, const std::string& tname, const std::string& vname,
                    int ptr_depth = 0, bool c = false, std::unique_ptr<ExprAST> init = nullptr,
                    bool direct_ctor = false, std::vector<std::unique_ptr<ExprAST>> cargs = {},
-                   bool fin = false)
-        : StmtAST(NodeKind::VarDeclStmt, l), type_name(tname), var_name(vname), pointer_depth(ptr_depth),
-          is_const(c), is_final(fin), init_expr(std::move(init)), is_direct_ctor(direct_ctor), ctor_args(std::move(cargs)) {}
+                   const TypeRef& tref = TypeRef())
+        : StmtAST(NodeKind::VarDeclStmt, sp), type_name(tname), var_name(vname), pointer_depth(ptr_depth),
+          type_ref(tref.name.empty() ? TypeRef(tname, ptr_depth, sp) : tref),
+          is_const(c), is_volatile(tref.is_volatile),
+          init_expr(std::move(init)), is_direct_ctor(direct_ctor), ctor_args(std::move(cargs)) {}
 };
 
 struct AssignStmtAST : public StmtAST {
@@ -903,15 +881,15 @@ struct AssignStmtAST : public StmtAST {
     std::string op_str;
     std::unique_ptr<ExprAST> value;
 
-    AssignStmtAST(const SourceLocation& l, std::unique_ptr<ExprAST> tgt, GrassTokenKind o, const std::string& os, std::unique_ptr<ExprAST> val)
-        : StmtAST(NodeKind::AssignStmt, l), target(std::move(tgt)), op(o), op_str(os), value(std::move(val)) {}
+    AssignStmtAST(const SourceSpan& sp, std::unique_ptr<ExprAST> tgt, GrassTokenKind o, const std::string& os, std::unique_ptr<ExprAST> val)
+        : StmtAST(NodeKind::AssignStmt, sp), target(std::move(tgt)), op(o), op_str(os), value(std::move(val)) {}
 };
 
 struct BlockStmtAST : public StmtAST {
     std::vector<std::unique_ptr<StmtAST>> statements;
 
-    BlockStmtAST(const SourceLocation& l, std::vector<std::unique_ptr<StmtAST>> stmts = {})
-        : StmtAST(NodeKind::BlockStmt, l), statements(std::move(stmts)) {}
+    BlockStmtAST(const SourceSpan& sp, std::vector<std::unique_ptr<StmtAST>> stmts = {})
+        : StmtAST(NodeKind::BlockStmt, sp), statements(std::move(stmts)) {}
 };
 
 struct IfStmtAST : public StmtAST {
@@ -919,17 +897,17 @@ struct IfStmtAST : public StmtAST {
     std::unique_ptr<StmtAST> then_branch;
     std::unique_ptr<StmtAST> else_branch;
 
-    IfStmtAST(const SourceLocation& l, std::unique_ptr<ExprAST> cond,
+    IfStmtAST(const SourceSpan& sp, std::unique_ptr<ExprAST> cond,
               std::unique_ptr<StmtAST> then_b, std::unique_ptr<StmtAST> else_b = nullptr)
-        : StmtAST(NodeKind::IfStmt, l), condition(std::move(cond)), then_branch(std::move(then_b)), else_branch(std::move(else_b)) {}
+        : StmtAST(NodeKind::IfStmt, sp), condition(std::move(cond)), then_branch(std::move(then_b)), else_branch(std::move(else_b)) {}
 };
 
 struct WhileStmtAST : public StmtAST {
     std::unique_ptr<ExprAST> condition;
     std::unique_ptr<StmtAST> body;
 
-    WhileStmtAST(const SourceLocation& l, std::unique_ptr<ExprAST> cond, std::unique_ptr<StmtAST> b)
-        : StmtAST(NodeKind::WhileStmt, l), condition(std::move(cond)), body(std::move(b)) {}
+    WhileStmtAST(const SourceSpan& sp, std::unique_ptr<ExprAST> cond, std::unique_ptr<StmtAST> b)
+        : StmtAST(NodeKind::WhileStmt, sp), condition(std::move(cond)), body(std::move(b)) {}
 };
 
 struct ForStmtAST : public StmtAST {
@@ -938,32 +916,40 @@ struct ForStmtAST : public StmtAST {
     std::unique_ptr<StmtAST> step;
     std::unique_ptr<StmtAST> body;
 
-    ForStmtAST(const SourceLocation& l, std::unique_ptr<StmtAST> i, std::unique_ptr<ExprAST> cond,
+    ForStmtAST(const SourceSpan& sp, std::unique_ptr<StmtAST> i, std::unique_ptr<ExprAST> cond,
                std::unique_ptr<StmtAST> s, std::unique_ptr<StmtAST> b)
-        : StmtAST(NodeKind::ForStmt, l), init(std::move(i)), condition(std::move(cond)), step(std::move(s)), body(std::move(b)) {}
+        : StmtAST(NodeKind::ForStmt, sp), init(std::move(i)), condition(std::move(cond)), step(std::move(s)), body(std::move(b)) {}
 };
 
 struct ReturnStmtAST : public StmtAST {
     std::unique_ptr<ExprAST> value;
 
-    ReturnStmtAST(const SourceLocation& l, std::unique_ptr<ExprAST> val = nullptr)
-        : StmtAST(NodeKind::ReturnStmt, l), value(std::move(val)) {}
+    ReturnStmtAST(const SourceSpan& sp, std::unique_ptr<ExprAST> val = nullptr)
+        : StmtAST(NodeKind::ReturnStmt, sp), value(std::move(val)) {}
 };
 
 struct BreakStmtAST : public StmtAST {
-    explicit BreakStmtAST(const SourceLocation& l) : StmtAST(NodeKind::BreakStmt, l) {}
+    explicit BreakStmtAST(const SourceSpan& sp) : StmtAST(NodeKind::BreakStmt, sp) {}
 };
 
 struct ContinueStmtAST : public StmtAST {
-    explicit ContinueStmtAST(const SourceLocation& l) : StmtAST(NodeKind::ContinueStmt, l) {}
+    explicit ContinueStmtAST(const SourceSpan& sp) : StmtAST(NodeKind::ContinueStmt, sp) {}
 };
 
 struct StreamIOStmtAST : public StmtAST {
     bool is_output = true;
     std::vector<std::unique_ptr<ExprAST>> operands;
 
-    StreamIOStmtAST(const SourceLocation& l, bool out, std::vector<std::unique_ptr<ExprAST>> ops)
-        : StmtAST(NodeKind::StreamIOStmt, l), is_output(out), operands(std::move(ops)) {}
+    StreamIOStmtAST(const SourceSpan& sp, bool out, std::vector<std::unique_ptr<ExprAST>> ops)
+        : StmtAST(NodeKind::StreamIOStmt, sp), is_output(out), operands(std::move(ops)) {}
+};
+
+struct AsmStmtAST : public StmtAST {
+    std::vector<std::string> instructions;
+    bool has_string_lines = false;
+
+    AsmStmtAST(const SourceSpan& sp, std::vector<std::string> instrs, bool str_lines = false)
+        : StmtAST(NodeKind::AsmStmt, sp), instructions(std::move(instrs)), has_string_lines(str_lines) {}
 };
 
 // Declarations
@@ -971,10 +957,13 @@ struct ParamDecl {
     std::string type_name;
     std::string name;
     int pointer_depth = 0;
-    SourceLocation loc;
+    TypeRef type_ref;
+    SourceSpan span;
 
-    ParamDecl(const std::string& t, const std::string& n, int ptr, const SourceLocation& l)
-        : type_name(t), name(n), pointer_depth(ptr), loc(l) {}
+    ParamDecl(const std::string& t, const std::string& n, int ptr, const SourceSpan& sp,
+              const TypeRef& tref = TypeRef())
+        : type_name(t), name(n), pointer_depth(ptr),
+          type_ref(tref.name.empty() ? TypeRef(t, ptr, sp) : tref), span(sp) {}
 };
 
 enum class AccessLevel : uint8_t {
@@ -988,30 +977,34 @@ struct FieldDecl {
     std::string type_name;
     std::string name;
     int pointer_depth = 0;
-    SourceLocation loc;
+    TypeRef type_ref;
+    SourceSpan span;
     AccessLevel access = AccessLevel::Default;
     bool is_final = false;
     bool is_static = false;
-    bool has_init = false;
 
-    FieldDecl(const std::string& t, const std::string& n, int ptr, const SourceLocation& l,
-              AccessLevel acc = AccessLevel::Default, bool fin = false, bool st = false, bool init = false)
-        : type_name(t), name(n), pointer_depth(ptr), loc(l), access(acc), is_final(fin), is_static(st), has_init(init) {}
+    FieldDecl(const std::string& t, const std::string& n, int ptr, const SourceSpan& sp,
+              AccessLevel acc = AccessLevel::Default, bool fin = false, bool st = false,
+              const TypeRef& tref = TypeRef())
+        : type_name(t), name(n), pointer_depth(ptr),
+          type_ref(tref.name.empty() ? TypeRef(t, ptr, sp) : tref),
+          span(sp), access(acc), is_final(fin), is_static(st) {}
 };
 
 struct DeclAST : public ASTNode {
-    explicit DeclAST(NodeKind k, const SourceLocation& l = SourceLocation()) : ASTNode(k, l) {}
+    explicit DeclAST(NodeKind k, const SourceSpan& sp = SourceSpan()) : ASTNode(k, sp) {}
 };
 
 struct MemberInitAST {
     std::string member_name;
     std::vector<std::unique_ptr<ExprAST>> args;
-    SourceLocation loc;
+    SourceSpan span;
 };
 
 struct FunctionDeclAST : public DeclAST {
     std::string return_type;
     int return_pointer_depth = 0;
+    TypeRef return_type_ref;
     std::string name;
     std::vector<ParamDecl> params;
     std::unique_ptr<BlockStmtAST> body;
@@ -1022,14 +1015,19 @@ struct FunctionDeclAST : public DeclAST {
     bool is_final = false;
     bool is_override = false;
     bool is_static = false;
+    bool is_extern_c = false;
+    bool is_export_c = false;
+    bool is_variadic = false;
     AccessLevel access = AccessLevel::Default;
     std::vector<MemberInitAST> member_inits;
 
-    FunctionDeclAST(const SourceLocation& l, const std::string& ret_type, int ret_ptr,
+    FunctionDeclAST(const SourceSpan& sp, const std::string& ret_type, int ret_ptr,
                     const std::string& n, std::vector<ParamDecl> p,
                     std::unique_ptr<BlockStmtAST> b, bool method = false, bool virt = false,
-                    bool dtor = false, bool ctor = false, AccessLevel acc = AccessLevel::Default)
-        : DeclAST(NodeKind::FunctionDecl, l), return_type(ret_type), return_pointer_depth(ret_ptr),
+                    bool dtor = false, bool ctor = false, AccessLevel acc = AccessLevel::Default,
+                    const TypeRef& ret_tref = TypeRef())
+        : DeclAST(NodeKind::FunctionDecl, sp), return_type(ret_type), return_pointer_depth(ret_ptr),
+          return_type_ref(ret_tref.name.empty() ? TypeRef(ret_type, ret_ptr, sp) : ret_tref),
           name(n), params(std::move(p)), body(std::move(b)),
           is_method(method), is_virtual(virt), is_destructor(dtor), is_constructor(ctor), access(acc) {}
 };
@@ -1037,7 +1035,7 @@ struct FunctionDeclAST : public DeclAST {
 struct EnumEntryAST {
     std::string name;
     int64_t value = 0;
-    SourceLocation loc;
+    SourceSpan span;
 };
 
 struct EnumDeclAST : public DeclAST {
@@ -1045,32 +1043,31 @@ struct EnumDeclAST : public DeclAST {
     bool is_scoped = false;
     std::vector<EnumEntryAST> entries;
 
-    EnumDeclAST(const SourceLocation& l, const std::string& n, bool scoped, std::vector<EnumEntryAST> e)
-        : DeclAST(NodeKind::EnumDecl, l), name(n), is_scoped(scoped), entries(std::move(e)) {}
+    EnumDeclAST(const SourceSpan& sp, const std::string& n, bool scoped, std::vector<EnumEntryAST> e)
+        : DeclAST(NodeKind::EnumDecl, sp), name(n), is_scoped(scoped), entries(std::move(e)) {}
 };
 
 struct StructDeclAST : public DeclAST {
     std::string name;
+    bool is_packed = false;
     std::vector<FieldDecl> fields;
     std::vector<std::unique_ptr<FunctionDeclAST>> methods;
 
-    StructDeclAST(const SourceLocation& l, const std::string& n,
-                  std::vector<FieldDecl> f, std::vector<std::unique_ptr<FunctionDeclAST>> m)
-        : DeclAST(NodeKind::StructDecl, l), name(n), fields(std::move(f)), methods(std::move(m)) {}
+    StructDeclAST(const SourceSpan& sp, const std::string& n,
+                  std::vector<FieldDecl> f, std::vector<std::unique_ptr<FunctionDeclAST>> m,
+                  bool packed = false)
+        : DeclAST(NodeKind::StructDecl, sp), name(n), is_packed(packed), fields(std::move(f)), methods(std::move(m)) {}
 };
 
 struct ClassDeclAST : public DeclAST {
     std::string name;
     std::string base_class;
-    bool is_final = false;
     std::vector<FieldDecl> fields;
     std::vector<std::unique_ptr<FunctionDeclAST>> methods;
 
-    ClassDeclAST(const SourceLocation& l, const std::string& n, const std::string& base,
-                 std::vector<FieldDecl> f, std::vector<std::unique_ptr<FunctionDeclAST>> m,
-                 bool fin = false)
-        : DeclAST(NodeKind::ClassDecl, l), name(n), base_class(base), is_final(fin),
-          fields(std::move(f)), methods(std::move(m)) {}
+    ClassDeclAST(const SourceSpan& sp, const std::string& n, const std::string& base,
+                 std::vector<FieldDecl> f, std::vector<std::unique_ptr<FunctionDeclAST>> m)
+        : DeclAST(NodeKind::ClassDecl, sp), name(n), base_class(base), fields(std::move(f)), methods(std::move(m)) {}
 };
 
 struct ModuleDeclAST : public DeclAST {
@@ -1080,8 +1077,8 @@ struct ModuleDeclAST : public DeclAST {
     std::vector<std::unique_ptr<ClassDeclAST>> classes;
     std::vector<std::unique_ptr<EnumDeclAST>> enums;
 
-    ModuleDeclAST(const SourceLocation& l, const std::string& n)
-        : DeclAST(NodeKind::ModuleDecl, l), name(n) {}
+    ModuleDeclAST(const SourceSpan& sp, const std::string& n)
+        : DeclAST(NodeKind::ModuleDecl, sp), name(n) {}
 };
 
 struct NamespaceDeclAST : public DeclAST {
@@ -1089,18 +1086,18 @@ struct NamespaceDeclAST : public DeclAST {
     std::vector<std::unique_ptr<DeclAST>> declarations;
     std::vector<std::unique_ptr<StmtAST>> statements;
 
-    NamespaceDeclAST(const SourceLocation& l, const std::string& n,
+    NamespaceDeclAST(const SourceSpan& sp, const std::string& n,
                      std::vector<std::unique_ptr<DeclAST>> d,
                      std::vector<std::unique_ptr<StmtAST>> s = {})
-        : DeclAST(NodeKind::NamespaceDecl, l), name(n), declarations(std::move(d)), statements(std::move(s)) {}
+        : DeclAST(NodeKind::NamespaceDecl, sp), name(n), declarations(std::move(d)), statements(std::move(s)) {}
 };
 
 struct UsingDeclAST : public DeclAST {
     std::string path;
     bool is_namespace = true;
 
-    UsingDeclAST(const SourceLocation& l, const std::string& p, bool ns)
-        : DeclAST(NodeKind::UsingDecl, l), path(p), is_namespace(ns) {}
+    UsingDeclAST(const SourceSpan& sp, const std::string& p, bool ns)
+        : DeclAST(NodeKind::UsingDecl, sp), path(p), is_namespace(ns) {}
 };
 
 struct ProgramAST : public ASTNode {
@@ -1109,8 +1106,9 @@ struct ProgramAST : public ASTNode {
     std::vector<std::unique_ptr<StmtAST>> statements;
     std::vector<SyntaxDiagnostic> diagnostics;
     bool is_strict = false;
+    bool uses_vdpp = false;
 
-    explicit ProgramAST(const SourceLocation& l = SourceLocation()) : ASTNode(NodeKind::Program, l) {}
+    explicit ProgramAST(const SourceSpan& sp = SourceSpan()) : ASTNode(NodeKind::Program, sp) {}
 };
 
 // ============================================================================
@@ -1122,11 +1120,15 @@ private:
     std::vector<GrassToken> tokens;
     size_t cur = 0;
     std::string filename;
+    SourceManager* sm_ = nullptr;
+    DiagnosticEngine* diag_ = nullptr;
+    bool lang_ru_ = false;
     std::vector<SyntaxDiagnostic> diagnostics;
     std::unordered_set<std::string> custom_types;
     std::unordered_set<std::string> enum_types;
     int error_count = 0;
     int parser_depth_ = 0;
+    int pending_gt_count_ = 0;
     static constexpr int MAX_ERRORS = 100;
     static constexpr int MAX_PARSER_DEPTH = 512;
 
@@ -1138,6 +1140,10 @@ private:
     bool checkIdent(const std::string& name) const;
     bool isAtEnd() const;
 
+    std::string tr(const std::string& ru, const std::string& en) const { return lang_ru_ ? ru : en; }
+    SourceSpan missingTokenSpanAfterPrev() const;
+    bool isSyncBoundaryOnNewLine() const;
+    void reportError(const SourceSpan& span, const std::string& code, const std::string& msg, const std::string& hint = "");
     void reportError(const SourceLocation& loc, const std::string& msg, const std::string& hint = "");
     void synchronize();
 
@@ -1163,7 +1169,9 @@ private:
     std::unique_ptr<BlockStmtAST> parseBlock();
     bool isUIDSLBlockStart() const;
     std::unique_ptr<StmtAST> parseUIDSLBlock(bool is_window);
-    std::unique_ptr<StmtAST> parseVarDecl(const std::string& type_name, int ptr_depth, bool is_const, bool is_final = false);
+    std::unique_ptr<StmtAST> parseVarDecl(const std::string& type_name, int ptr_depth, bool is_const,
+                                          const SourceSpan& start_span = SourceSpan(),
+                                          const TypeRef& tref = TypeRef());
     std::unique_ptr<StmtAST> parseIf();
     std::unique_ptr<StmtAST> parseWhile();
     std::unique_ptr<StmtAST> parseFor();
@@ -1171,10 +1179,12 @@ private:
     std::unique_ptr<StmtAST> parseStreamIO(bool is_output);
 
     std::unique_ptr<DeclAST> parseDeclaration();
-    std::unique_ptr<FunctionDeclAST> parseFunction(const std::string& ret_type, int ret_ptr, const std::string& name);
+    std::unique_ptr<FunctionDeclAST> parseFunction(const std::string& ret_type, int ret_ptr, const std::string& name,
+                                                   const SourceSpan& decl_start = SourceSpan(),
+                                                   const TypeRef& ret_tref = TypeRef());
     std::unique_ptr<FunctionDeclAST> parseConstructor(const std::string& class_name, AccessLevel access);
-    std::unique_ptr<StructDeclAST> parseStruct();
-    std::unique_ptr<ClassDeclAST> parseClass(bool is_final_prefix = false);
+    std::unique_ptr<StructDeclAST> parseStruct(bool is_packed = false);
+    std::unique_ptr<ClassDeclAST> parseClass();
     std::unique_ptr<EnumDeclAST> parseEnum();
     std::unique_ptr<ModuleDeclAST> parseModule();
     std::unique_ptr<NamespaceDeclAST> parseNamespace();
@@ -1182,11 +1192,16 @@ private:
 
     bool isTypeName(const std::string& s) const;
     bool isTypeStart(size_t offset = 0) const;
-    bool parseTypeSpec(std::string& out_type, int& out_ptr_depth);
+    bool consumeClosingAngle(SourceSpan& end_sp);
+    bool isCastTypeAhead(size_t start_off, size_t& out_rparen_off) const;
+    bool parseTypeSpec(std::string& out_type, int& out_ptr_depth, TypeRef* out_ref = nullptr);
     static bool isVarKeyword(const std::string& s);
 
 public:
-    explicit GrassParser(const std::vector<GrassToken>& toks, const std::string& fname = "");
+    explicit GrassParser(const std::vector<GrassToken>& toks, const std::string& fname = "",
+                         DiagnosticEngine* diag = nullptr, SourceManager* sm = nullptr, bool lang_ru = false);
+    void setLangRu(bool ru) { lang_ru_ = ru; }
+    void setDiagnosticEngine(DiagnosticEngine* diag) { diag_ = diag; }
     std::unique_ptr<ProgramAST> parseProgram();
     const std::vector<SyntaxDiagnostic>& getDiagnostics() const { return diagnostics; }
     bool hasErrors() const { return !diagnostics.empty(); }

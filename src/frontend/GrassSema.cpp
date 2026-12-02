@@ -3,7 +3,8 @@
 
 namespace grass::sema {
 
-GrassSema::GrassSema() {
+GrassSema::GrassSema(DiagnosticEngine* diag, bool lang_ru)
+    : lang_ru_(lang_ru), diag_(diag) {
     registerBuiltins();
 }
 
@@ -24,12 +25,99 @@ void GrassSema::exitScope() {
     }
 }
 
+void GrassSema::reportError(const SourceSpan& span, const std::string& code, const std::string& msg, const std::string& hint) {
+    SourceManager* sm = diag_ ? diag_->sourceManager() : &SourceManager::global();
+    Diagnostic d(DiagnosticSeverity::Error, DiagnosticStage::Semantic, code, span, msg, hint, sm);
+    diagnostics_.push_back(d);
+    if (diag_) diag_->report(d);
+}
+
+void GrassSema::reportWarning(const SourceSpan& span, const std::string& code, const std::string& msg, const std::string& hint) {
+    SourceManager* sm = diag_ ? diag_->sourceManager() : &SourceManager::global();
+    Diagnostic d(DiagnosticSeverity::Warning, DiagnosticStage::Semantic, code, span, msg, hint, sm);
+    diagnostics_.push_back(d);
+    if (diag_) diag_->report(d);
+}
+
 void GrassSema::reportError(const SourceLocation& loc, const std::string& msg, const std::string& hint) {
-    diagnostics_.emplace_back(DiagnosticSeverity::Error, loc, msg, hint);
+    reportError(loc.span, "E200", msg, hint);
 }
 
 void GrassSema::reportWarning(const SourceLocation& loc, const std::string& msg, const std::string& hint) {
-    diagnostics_.emplace_back(DiagnosticSeverity::Warning, loc, msg, hint);
+    reportWarning(loc.span, "W200", msg, hint);
+}
+
+std::vector<std::string> GrassSema::collectVisibleVarCandidates() const {
+    std::vector<std::string> cands;
+    for (Scope* s = current_scope_; s != nullptr; s = s->parent) {
+        for (const auto& kv : s->variables) cands.push_back(kv.first);
+    }
+    for (const StructSymbol* cur = current_struct_; cur != nullptr;
+         cur = cur->base_class.empty() ? nullptr : findStruct(cur->base_class)) {
+        for (const auto& kv : cur->fields) cands.push_back(kv.first);
+    }
+    for (const auto& kv : enums_) {
+        if (!kv.second.is_scoped) {
+            for (const auto& ev : kv.second.values) cands.push_back(ev.first);
+        }
+    }
+    for (const auto& kv : functions_) {
+        cands.push_back(kv.first);
+    }
+    return cands;
+}
+
+std::vector<std::string> GrassSema::collectCallableCandidates() const {
+    std::vector<std::string> cands;
+    cands.reserve(functions_.size() + structs_.size());
+    for (const auto& kv : functions_) cands.push_back(kv.first);
+    for (const auto& kv : structs_) cands.push_back(kv.first);
+    for (const StructSymbol* cur = current_struct_; cur != nullptr;
+         cur = cur->base_class.empty() ? nullptr : findStruct(cur->base_class)) {
+        for (const auto& kv : cur->methods) cands.push_back(kv.first);
+    }
+    return cands;
+}
+
+std::vector<std::string> GrassSema::collectStructFieldCandidates(const StructSymbol* st) const {
+    std::vector<std::string> cands;
+    std::unordered_set<std::string> seen;
+    for (const StructSymbol* cur = st; cur && !seen.count(cur->name);
+         cur = cur->base_class.empty() ? nullptr : findStruct(cur->base_class)) {
+        seen.insert(cur->name);
+        for (const auto& kv : cur->fields) cands.push_back(kv.first);
+    }
+    return cands;
+}
+
+std::vector<std::string> GrassSema::collectStructMethodCandidates(const StructSymbol* st) const {
+    std::vector<std::string> cands;
+    std::unordered_set<std::string> seen;
+    for (const StructSymbol* cur = st; cur && !seen.count(cur->name);
+         cur = cur->base_class.empty() ? nullptr : findStruct(cur->base_class)) {
+        seen.insert(cur->name);
+        for (const auto& kv : cur->methods) cands.push_back(kv.first);
+    }
+    return cands;
+}
+
+std::string GrassSema::hintWithTypo(const std::string& target, const std::vector<std::string>& candidates,
+                                    const std::string& fallback_ru, const std::string& fallback_en) const {
+    std::string typo = DiagnosticEngine::makeTypoHint(target, candidates, lang_ru_);
+    if (!typo.empty()) return typo;
+    return tr(fallback_ru, fallback_en);
+}
+
+void GrassSema::printDiagnostics() const {
+    if (diag_) {
+        diag_->printAll(std::cerr);
+        return;
+    }
+    DiagnosticEngine local_diag(&SourceManager::global(), lang_ru_);
+    for (const auto& d : diagnostics_) {
+        local_diag.report(d);
+    }
+    local_diag.printAll(std::cerr);
 }
 
 bool GrassSema::hasErrors() const {
@@ -37,12 +125,6 @@ bool GrassSema::hasErrors() const {
         if (d.severity == DiagnosticSeverity::Error) return true;
     }
     return false;
-}
-
-void GrassSema::printDiagnostics() const {
-    for (const auto& d : diagnostics_) {
-        std::cerr << d.format() << std::endl;
-    }
 }
 
 std::string GrassSema::mangleName(const std::string& name) {
@@ -187,7 +269,7 @@ const EnumSymbol* GrassSema::findEnum(const std::string& name) const {
     return nullptr;
 }
 
-SemaType GrassSema::resolveType(const std::string& type_name, int ptr_depth, const SourceLocation& loc) {
+SemaType GrassSema::resolveType(const std::string& type_name, int ptr_depth, const SourceSpan& span) {
     SemaType base;
     if ((type_name.rfind("vec<", 0) == 0 || type_name.rfind("vector<", 0) == 0) &&
         type_name.size() >= 6 && type_name.back() == '>') {
@@ -206,7 +288,7 @@ SemaType GrassSema::resolveType(const std::string& type_name, int ptr_depth, con
             inner.pop_back();
             inner = trim(inner);
         }
-        SemaType elem_t = resolveType(inner, inner_ptrs, loc);
+        SemaType elem_t = resolveType(inner, inner_ptrs, span);
         base = SemaType::Vec(elem_t);
     } else if (type_name == "int" || type_name == "int32" || type_name == "int64" ||
         type_name == "i32" || type_name == "i64" ||
@@ -218,10 +300,8 @@ SemaType GrassSema::resolveType(const std::string& type_name, int ptr_depth, con
         type_name == "int8_t" || type_name == "int16_t" ||
         type_name == "uint8" || type_name == "uint16" || type_name == "uint32" || type_name == "uint64" ||
         type_name == "int8" || type_name == "int16" ||
-        type_name == "byte" || type_name == "size_t") {
+        type_name == "char" || type_name == "byte" || type_name == "size_t" || type_name == "usize") {
         base = SemaType::Int();
-    } else if (type_name == "char") {
-        base = SemaType::Char();
     } else if (type_name == "float" || type_name == "double" || type_name == "f32" || type_name == "f64") {
         base = SemaType::Float();
     } else if (type_name == "bool") {
@@ -259,25 +339,77 @@ SemaType GrassSema::resolveType(const std::string& type_name, int ptr_depth, con
     return base;
 }
 
-bool GrassSema::isAssignableTo(const SemaType& src, const SemaType& target) const {
-    if (src.is_assignable_to(target, strict_mode_)) return true;
-    if (src.pointer_depth == target.pointer_depth) {
-        const SemaType* sb = &src;
-        const SemaType* tb = &target;
-        while (sb->element_type && tb->element_type) {
-            sb = sb->element_type.get();
-            tb = tb->element_type.get();
-        }
-        if (sb->kind == SemaTypeKind::Struct && tb->kind == SemaTypeKind::Struct) {
-            std::unordered_set<std::string> visited;
-            const StructSymbol* cur = findStruct(sb->name);
-            while (cur && !visited.count(cur->name)) {
-                if (cur->name == tb->name) return true;
-                visited.insert(cur->name);
-                cur = cur->base_class.empty() ? nullptr : findStruct(cur->base_class);
+bool GrassSema::isCABICompatibleType(const SemaType& type, bool allow_void,
+                                     std::string& reason_ru, std::string& reason_en,
+                                     std::unordered_set<std::string>* visited_structs) const {
+    if (type.is_unknown()) return true;
+    if (type.is_void()) {
+        if (allow_void) return true;
+        reason_ru = "тип 'void' недопустим в качестве значения параметра или глобальной переменной C-ABI";
+        reason_en = "type 'void' is invalid as a C-ABI parameter or variable type";
+        return false;
+    }
+    if (type.is_integral() || type.kind == SemaTypeKind::Float || type.is_bool() || type.is_string()) {
+        return true;
+    }
+    if (type.is_pointer()) {
+        if (type.element_type) {
+            if (type.element_type->is_vec() || type.element_type->kind == SemaTypeKind::Array || type.element_type->is_any()) {
+                reason_ru = "указатель на управляемый объект GrassGreen '" + type.toString() +
+                            "' несовместим с границей C-ABI (extern \"C\" / export \"C\")";
+                reason_en = "pointer to managed GrassGreen object '" + type.toString() +
+                            "' is not compatible with C-ABI boundary";
+                return false;
             }
         }
+        return true;
     }
+    if (type.is_vec()) {
+        reason_ru = "управляемый контейнер '" + type.toString() +
+                    "' не имеет C-совместимого представления; используйте 'ptr<T>' или базовые типы";
+        reason_en = "managed container '" + type.toString() +
+                    "' has no C-compatible ABI layout; use 'ptr<T>' instead";
+        return false;
+    }
+    if (type.kind == SemaTypeKind::Array) {
+        reason_ru = "динамический массив '" + type.toString() +
+                    "' является управляемым объектом GrassGreen и несовместим с C-ABI";
+        reason_en = "managed dynamic array '" + type.toString() +
+                    "' is not compatible with C-ABI";
+        return false;
+    }
+    if (type.is_any()) {
+        reason_ru = "динамический тип 'var'/'auto'/'any' недопустим на границе C-ABI; укажите точный C-тип";
+        reason_en = "dynamic type 'var'/'auto'/'any' is not allowed across C-ABI boundary; specify an explicit C type";
+        return false;
+    }
+    if (type.is_struct()) {
+        const StructSymbol* st = findStruct(type.name);
+        if (!st) return true;
+        if (!st->base_class.empty() || st->has_destructor || st->has_explicit_destructor) {
+            reason_ru = "управляемый класс/структура '" + type.name +
+                        "' (с наследованием или деструктором) несовместим(а) с C-ABI";
+            reason_en = "managed class/struct '" + type.name +
+                        "' with inheritance or destructor is not C-ABI compatible";
+            return false;
+        }
+        std::unordered_set<std::string> local_vis;
+        if (!visited_structs) visited_structs = &local_vis;
+        if (visited_structs->count(st->name)) return true;
+        visited_structs->insert(st->name);
+        for (const std::string& fname : st->field_order) {
+            auto fit = st->fields.find(fname);
+            if (fit == st->fields.end()) continue;
+            if (!isCABICompatibleType(fit->second, false, reason_ru, reason_en, visited_structs)) {
+                reason_ru = "структура '" + type.name + "' содержит несовместимое с C-ABI поле '" + fname + "': " + reason_ru;
+                reason_en = "struct '" + type.name + "' contains non-C-ABI field '" + fname + "': " + reason_en;
+                return false;
+            }
+        }
+        return true;
+    }
+    reason_ru = "тип '" + type.toString() + "' не имеет C-совместимого представления для extern \"C\" / export \"C\"";
+    reason_en = "type '" + type.toString() + "' is not compatible with C-ABI";
     return false;
 }
 
@@ -297,6 +429,7 @@ bool GrassSema::analyze(const ProgramAST& program) {
     if (program.is_strict) {
         strict_mode_ = true;
     }
+    uses_vdpp_ = program.uses_vdpp;
 
     pass1_registerDeclarations(program);
     pass2_checkProgram(program);
@@ -305,7 +438,7 @@ bool GrassSema::analyze(const ProgramAST& program) {
 }
 
 void GrassSema::pass1_registerDeclarations(const ProgramAST& program) {
-    auto register_enums_only = [&](auto& self, const DeclAST* decl) -> void {
+    auto register_decl = [&](auto& self, const DeclAST* decl) -> void {
         if (!decl) return;
         if (decl->node_kind == NodeKind::EnumDecl) {
             auto en = static_cast<const EnumDeclAST*>(decl);
@@ -314,61 +447,39 @@ void GrassSema::pass1_registerDeclarations(const ProgramAST& program) {
             EnumSymbol esym;
             esym.name = qname;
             esym.is_scoped = en->is_scoped;
-            esym.loc = en->loc;
+            esym.span = en->span;
             for (const auto& entry : en->entries) {
                 esym.values[entry.name] = entry.value;
             }
             enums_[qname] = esym;
             if (qname != mname) enums_[mname] = esym;
             if (en->name != qname && !enums_.count(en->name)) enums_[en->name] = esym;
-        } else if (decl->node_kind == NodeKind::NamespaceDecl) {
-            auto ns = static_cast<const NamespaceDeclAST*>(decl);
-            namespace_stack_.push_back(ns->name);
-            for (const auto& d : ns->declarations) self(self, d.get());
-            namespace_stack_.pop_back();
-        } else if (decl->node_kind == NodeKind::ModuleDecl) {
-            auto mod = static_cast<const ModuleDeclAST*>(decl);
-            for (const auto& en : mod->enums) self(self, en.get());
-        }
-    };
-    for (const auto& decl : program.declarations) {
-        register_enums_only(register_enums_only, decl.get());
-    }
-
-    auto register_decl = [&](auto& self, const DeclAST* decl) -> void {
-        if (!decl) return;
-        if (decl->node_kind == NodeKind::EnumDecl) {
-            return; // Already registered in enum pre-pass
         } else if (decl->node_kind == NodeKind::StructDecl) {
             auto st = static_cast<const StructDeclAST*>(decl);
             std::string qname = qualifyName(st->name);
             std::string mname = mangleName(qname);
             StructSymbol sym;
             sym.name = qname;
-            sym.loc = st->loc;
+            sym.span = st->span;
+            sym.is_packed = st->is_packed;
             for (const auto& f : st->fields) {
-                sym.fields[f.name] = resolveType(f.type_name, f.pointer_depth, f.loc);
+                sym.fields[f.name] = resolveType(f.type_name, f.pointer_depth, f.span);
                 sym.field_access[f.name] = f.access;
                 sym.field_order.push_back(f.name);
-                if (f.is_final) sym.final_fields.insert(f.name);
-                if (f.has_init) sym.initialized_final_fields.insert(f.name);
-                if (f.is_static) sym.static_fields.insert(f.name);
             }
             for (const auto& m : st->methods) {
                 FunctionSymbol msym;
                 msym.name = m->name;
                 msym.return_type = (m->is_destructor || m->is_constructor)
                     ? SemaType::Void()
-                    : resolveType(m->return_type, m->return_pointer_depth, m->loc);
-                msym.loc = m->loc;
+                    : resolveType(m->return_type, m->return_pointer_depth, m->span);
+                msym.span = m->span;
                 msym.is_method = true;
                 msym.is_destructor = m->is_destructor;
-                msym.is_constructor = m->is_constructor;
-                msym.is_static = m->is_static;
                 msym.struct_name = qname;
                 msym.has_body = (m->body != nullptr);
                 for (const auto& p : m->params) {
-                    msym.params.emplace_back(p.name, resolveType(p.type_name, p.pointer_depth, p.loc));
+                    msym.params.emplace_back(p.name, resolveType(p.type_name, p.pointer_depth, p.span));
                 }
                 if (m->is_destructor) {
                     sym.has_explicit_destructor = true;
@@ -390,32 +501,26 @@ void GrassSema::pass1_registerDeclarations(const ProgramAST& program) {
             std::string mname = mangleName(qname);
             StructSymbol sym;
             sym.name = qname;
-            sym.loc = cls->loc;
+            sym.span = cls->span;
             sym.base_class = cls->base_class;
-            sym.is_final = cls->is_final;
             for (const auto& f : cls->fields) {
-                sym.fields[f.name] = resolveType(f.type_name, f.pointer_depth, f.loc);
+                sym.fields[f.name] = resolveType(f.type_name, f.pointer_depth, f.span);
                 sym.field_access[f.name] = f.access;
                 sym.field_order.push_back(f.name);
-                if (f.is_final) sym.final_fields.insert(f.name);
-                if (f.has_init) sym.initialized_final_fields.insert(f.name);
-                if (f.is_static) sym.static_fields.insert(f.name);
             }
             for (const auto& m : cls->methods) {
                 FunctionSymbol msym;
                 msym.name = m->name;
                 msym.return_type = (m->is_destructor || m->is_constructor)
                     ? SemaType::Void()
-                    : resolveType(m->return_type, m->return_pointer_depth, m->loc);
-                msym.loc = m->loc;
+                    : resolveType(m->return_type, m->return_pointer_depth, m->span);
+                msym.span = m->span;
                 msym.is_method = true;
                 msym.is_destructor = m->is_destructor;
-                msym.is_constructor = m->is_constructor;
-                msym.is_static = m->is_static;
                 msym.struct_name = qname;
                 msym.has_body = (m->body != nullptr);
                 for (const auto& p : m->params) {
-                    msym.params.emplace_back(p.name, resolveType(p.type_name, p.pointer_depth, p.loc));
+                    msym.params.emplace_back(p.name, resolveType(p.type_name, p.pointer_depth, p.span));
                 }
                 if (m->is_destructor) {
                     sym.has_explicit_destructor = true;
@@ -437,11 +542,14 @@ void GrassSema::pass1_registerDeclarations(const ProgramAST& program) {
             std::string mname = mangleName(qname);
             FunctionSymbol sym;
             sym.name = qname;
-            sym.return_type = resolveType(fn->return_type, fn->return_pointer_depth, fn->loc);
-            sym.loc = fn->loc;
+            sym.return_type = resolveType(fn->return_type, fn->return_pointer_depth, fn->span);
+            sym.span = fn->span;
             sym.has_body = (fn->body != nullptr);
+            sym.is_extern_c = fn->is_extern_c;
+            sym.is_export_c = fn->is_export_c;
+            sym.is_variadic = fn->is_variadic;
             for (const auto& p : fn->params) {
-                sym.params.emplace_back(p.name, resolveType(p.type_name, p.pointer_depth, p.loc));
+                sym.params.emplace_back(p.name, resolveType(p.type_name, p.pointer_depth, p.span));
             }
             functions_[qname] = sym;
             if (qname != mname) functions_[mname] = sym;

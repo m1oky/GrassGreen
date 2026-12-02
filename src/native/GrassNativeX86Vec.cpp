@@ -31,6 +31,57 @@ namespace grass::codegen {
                     encoder.out_dx_al();
                     break;
                 }
+                if (inst->callee_name == "port_in16" || inst->callee_name == "io_in16" || inst->callee_name == "inw") {
+                    backend::Reg p = load_val(inst->operands[0], backend::Reg::RDX);
+                    if (p != backend::Reg::RDX) encoder.mov_rr(backend::Reg::RDX, p);
+                    encoder.in_ax_dx();
+                    encoder.movzx_rr16(backend::Reg::RAX, backend::Reg::AX);
+                    if (inst->result_id != ir::kInvalidValueId) {
+                        store_val(inst->result_id, backend::Reg::RAX);
+                    }
+                    break;
+                }
+                if (inst->callee_name == "port_out16" || inst->callee_name == "io_out16" || inst->callee_name == "outw") {
+                    backend::Reg p = load_val(inst->operands[0], backend::Reg::RDX);
+                    backend::Reg v = load_val(inst->operands[1], backend::Reg::RAX);
+                    if (v == backend::Reg::RDX && p != backend::Reg::RDX) {
+                        encoder.xchg_rr(backend::Reg::RDX, p);
+                        encoder.mov_rr(backend::Reg::RAX, p);
+                    } else {
+                        if (p != backend::Reg::RDX) encoder.mov_rr(backend::Reg::RDX, p);
+                        if (v != backend::Reg::RAX) encoder.mov_rr(backend::Reg::RAX, v);
+                    }
+                    encoder.out_dx_ax();
+                    break;
+                }
+                if (inst->callee_name == "port_in32" || inst->callee_name == "io_in32" || inst->callee_name == "inl" || inst->callee_name == "ind") {
+                    backend::Reg p = load_val(inst->operands[0], backend::Reg::RDX);
+                    if (p != backend::Reg::RDX) encoder.mov_rr(backend::Reg::RDX, p);
+                    encoder.in_eax_dx();
+                    if (inst->result_id != ir::kInvalidValueId) {
+                        store_val(inst->result_id, backend::Reg::RAX);
+                    }
+                    break;
+                }
+                if (inst->callee_name == "port_out32" || inst->callee_name == "io_out32" || inst->callee_name == "outl" || inst->callee_name == "outd") {
+                    backend::Reg p = load_val(inst->operands[0], backend::Reg::RDX);
+                    backend::Reg v = load_val(inst->operands[1], backend::Reg::RAX);
+                    if (v == backend::Reg::RDX && p != backend::Reg::RDX) {
+                        encoder.xchg_rr(backend::Reg::RDX, p);
+                        encoder.mov_rr(backend::Reg::RAX, p);
+                    } else {
+                        if (p != backend::Reg::RDX) encoder.mov_rr(backend::Reg::RDX, p);
+                        if (v != backend::Reg::RAX) encoder.mov_rr(backend::Reg::RAX, v);
+                    }
+                    encoder.out_dx_eax();
+                    break;
+                }
+                if (inst->callee_name == "io_wait") {
+                    encoder.mov_ri32(backend::Reg::EDX, 0x80);
+                    encoder.xor_rr(backend::Reg::RAX, backend::Reg::RAX);
+                    encoder.out_dx_al();
+                    break;
+                }
                 if (inst->callee_name == "cpu_cli" || inst->callee_name == "cli") {
                     encoder.cli();
                     break;
@@ -39,8 +90,90 @@ namespace grass::codegen {
                     encoder.sti();
                     break;
                 }
-                if (inst->callee_name == "cpu_hlt" || inst->callee_name == "hlt") {
+                if (inst->callee_name == "cpu_hlt" || inst->callee_name == "cpu_halt" || inst->callee_name == "hlt") {
                     encoder.hlt();
+                    break;
+                }
+                if (inst->callee_name == "nop") {
+                    encoder.nop();
+                    break;
+                }
+                if (inst->callee_name == "pause") {
+                    encoder.pause();
+                    break;
+                }
+                if (inst->callee_name == "read_cr0" || inst->callee_name == "read_cr2" ||
+                    inst->callee_name == "read_cr3" || inst->callee_name == "read_cr4") {
+                    uint8_t cr = (inst->callee_name == "read_cr0") ? 0 :
+                                 (inst->callee_name == "read_cr2") ? 2 :
+                                 (inst->callee_name == "read_cr3") ? 3 : 4;
+                    encoder.mov_r_cr(backend::Reg::RAX, cr);
+                    if (inst->result_id != ir::kInvalidValueId) {
+                        store_val(inst->result_id, backend::Reg::RAX);
+                    }
+                    break;
+                }
+                if ((inst->callee_name == "write_cr0" || inst->callee_name == "write_cr2" ||
+                     inst->callee_name == "write_cr3" || inst->callee_name == "write_cr4") && !inst->operands.empty()) {
+                    uint8_t cr = (inst->callee_name == "write_cr0") ? 0 :
+                                 (inst->callee_name == "write_cr2") ? 2 :
+                                 (inst->callee_name == "write_cr3") ? 3 : 4;
+                    backend::Reg v = load_val(inst->operands[0], backend::Reg::RAX);
+                    encoder.mov_cr_r(cr, v);
+                    break;
+                }
+                if (inst->callee_name == "lgdt" && !inst->operands.empty()) {
+                    backend::Reg p = load_val(inst->operands[0], backend::Reg::RAX);
+                    if (p != backend::Reg::RAX) encoder.mov_rr(backend::Reg::RAX, p);
+                    encoder.lgdt_rax();
+                    break;
+                }
+                if (inst->callee_name == "lidt" && !inst->operands.empty()) {
+                    backend::Reg p = load_val(inst->operands[0], backend::Reg::RAX);
+                    if (p != backend::Reg::RAX) encoder.mov_rr(backend::Reg::RAX, p);
+                    encoder.lidt_rax();
+                    break;
+                }
+                if (inst->callee_name == "ltr" && !inst->operands.empty()) {
+                    backend::Reg s = load_val(inst->operands[0], backend::Reg::RAX);
+                    if (s != backend::Reg::RAX) encoder.mov_rr(backend::Reg::RAX, s);
+                    encoder.ltr_ax();
+                    break;
+                }
+                if (inst->callee_name == "invlpg" && !inst->operands.empty()) {
+                    backend::Reg a = load_val(inst->operands[0], backend::Reg::RAX);
+                    if (a != backend::Reg::RAX) encoder.mov_rr(backend::Reg::RAX, a);
+                    encoder.invlpg_rax();
+                    break;
+                }
+                if (inst->callee_name == "rdtsc" && inst->operands.empty()) {
+                    encoder.rdtsc();
+                    encoder.shl_ri(backend::Reg::RDX, 32);
+                    encoder.or_rr(backend::Reg::RAX, backend::Reg::RDX);
+                    if (inst->result_id != ir::kInvalidValueId) {
+                        store_val(inst->result_id, backend::Reg::RAX);
+                    }
+                    break;
+                }
+                if (inst->callee_name == "cpuid" && inst->operands.size() >= 3) {
+                    backend::Reg r_out = load_val(inst->operands[2], backend::Reg::R11);
+                    if (r_out != backend::Reg::R11) encoder.mov_rr(backend::Reg::R11, r_out);
+                    backend::Reg r_leaf = load_val(inst->operands[0], backend::Reg::R10);
+                    if (r_leaf != backend::Reg::R10) encoder.mov_rr(backend::Reg::R10, r_leaf);
+                    backend::Reg r_sub = load_val(inst->operands[1], backend::Reg::RCX);
+                    if (r_sub != backend::Reg::RCX) encoder.mov_rr(backend::Reg::RCX, r_sub);
+                    encoder.mov_rr(backend::Reg::RAX, backend::Reg::R10);
+                    encoder.push_r(backend::Reg::RBX);
+                    encoder.cpuid();
+                    backend::LabelId skip_store = encoder.create_label();
+                    encoder.test_rr(backend::Reg::R11, backend::Reg::R11);
+                    encoder.jcc_short_label(backend::CondCode::Z, skip_store);
+                    encoder.mov_mr(backend::mem(backend::Reg::R11, 0, 4), backend::Reg::EAX);
+                    encoder.mov_mr(backend::mem(backend::Reg::R11, 4, 4), backend::Reg::EBX);
+                    encoder.mov_mr(backend::mem(backend::Reg::R11, 8, 4), backend::Reg::ECX);
+                    encoder.mov_mr(backend::mem(backend::Reg::R11, 12, 4), backend::Reg::EDX);
+                    encoder.bind_label(skip_store);
+                    encoder.pop_r(backend::Reg::RBX);
                     break;
                 }
                 if (inst->callee_name == "memory_barrier" || inst->callee_name == "read_barrier" || inst->callee_name == "write_barrier") {
@@ -108,10 +241,20 @@ namespace grass::codegen {
                     break;
                 }
 
-                // Check if callee is a string/global symbol in rodata or writable data
-                if (rodata_symbols.count(inst->callee_name) || module.data_globals.count(inst->callee_name)) {
-                    encoder.lea_symbol(backend::Reg::RAX, inst->callee_name);
-                    store_val(inst->result_id, backend::Reg::RAX);
+                // Check if callee takes address of an internal function (__get_fn_ptr_<name>)
+                if (inst->callee_name.rfind("__get_fn_ptr_", 0) == 0) {
+                    std::string target_sym = inst->callee_name.substr(13);
+                    backend::Reg r_ret = (options_.arch == TargetArch::X86_64) ? backend::Reg::RAX : backend::Reg::EAX;
+                    encoder.lea_symbol(r_ret, target_sym);
+                    store_val(inst->result_id, r_ret);
+                    break;
+                }
+
+                // Check if callee is a string/global symbol in rodata, writable data, or extern "C" global
+                if (rodata_symbols.count(inst->callee_name) || module.data_globals.count(inst->callee_name) || module.extern_globals.count(inst->callee_name)) {
+                    backend::Reg r_ret = (options_.arch == TargetArch::X86_64) ? backend::Reg::RAX : backend::Reg::EAX;
+                    encoder.lea_symbol(r_ret, inst->callee_name);
+                    store_val(inst->result_id, r_ret);
                     break;
                 }
 
@@ -170,6 +313,18 @@ namespace grass::codegen {
                     }
                 }
 
+                if (options_.abi == TargetABI::SysV64) {
+                    const ir::IRFunction* callee_fn = module.get_function(inst->callee_name);
+                    if (callee_fn && callee_fn->is_variadic) {
+                        int32_t xmm_cnt = 0;
+                        for (size_t i = 0; i < inst->operands.size() && i < arg_regs.size(); ++i) {
+                            ir::IRType* at = fn->get_value(inst->operands[i]).type;
+                            if (at && at->is_floating_point()) xmm_cnt++;
+                        }
+                        if (xmm_cnt > 8) xmm_cnt = 8;
+                        encoder.mov_ri32(backend::Reg::EAX, xmm_cnt);
+                    }
+                }
                 encoder.call_extern(inst->callee_name);
 
                 if (inst->result_id != ir::kInvalidValueId) {
@@ -217,6 +372,12 @@ namespace grass::codegen {
                     }
                 }
                 encoder.jmp_label(epilogue_label);
+                break;
+            }
+            case ir::IROp::InlineAsm: {
+                if (!inst->asm_bytes.empty()) {
+                    encoder.emit_raw(inst->asm_bytes.data(), inst->asm_bytes.size());
+                }
                 break;
             }
             case ir::IROp::FAdd: {

@@ -80,6 +80,15 @@ namespace GrassFFI {
                 } else {
                     raw[i] = 0;
                 }
+            } else if (gv.is_ptr()) {
+                GrassVMPtr* p = gv.asPtr();
+                if (!p) raw[i] = 0;
+                else if (p->raw) raw[i] = (uintptr_t)(p->raw + p->raw_off);
+                else if (p->struct_inst && p->struct_inst->data) raw[i] = (uintptr_t)p->struct_inst->data;
+                else raw[i] = (uintptr_t)p->cell;
+            } else if (gv.is_struct()) {
+                GrassStructInstance* st = gv.asStruct();
+                raw[i] = st ? (uintptr_t)st->data : 0;
             } else if (gv.is_bool()) {
                 raw[i] = gv.isTruthy() ? 1 : 0;
             } else if (gv.is_nil()) {

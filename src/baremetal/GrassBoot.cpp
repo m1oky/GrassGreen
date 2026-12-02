@@ -536,7 +536,7 @@ namespace GrassBoot {
         const uint32_t KERNEL_HEADER_ADDR = 0x00100000;
         const uint32_t KERNEL_ENTRY_ADDR  = 0x00100040; // Entry point
 
-        bin_data.resize(0x40, 0);
+        bin_data.resize(0x80, 0);
 
         write_u32_le(bin_data, 0x00, MULTIBOOT_MAGIC);
         write_u32_le(bin_data, 0x04, MULTIBOOT_FLAGS);
@@ -547,22 +547,34 @@ namespace GrassBoot {
         write_u32_le(bin_data, 0x18, 0);
         write_u32_le(bin_data, 0x1C, KERNEL_ENTRY_ADDR);
 
-        // 1.2. Multiboot 2 Header (смещение 0x20..0x3F)
+        // 1.1b. Jump trampoline at 0x40 (0x00100040 -> 0x00100080) over Multiboot 2 header
+        bin_data[0x40] = 0xE9; // jmp rel32 (target = 0x80, next ip = 0x45 -> rel32 = 0x3B)
+        write_u32_le(bin_data, 0x41, 0x0000003B);
+        bin_data[0x45] = 0x90; bin_data[0x46] = 0x90; bin_data[0x47] = 0x90;
+
+        // 1.2. Multiboot 2 Header (8-byte aligned at 0x48..0x77) with LFB Framebuffer tag
         const uint32_t MB2_MAGIC = 0xE85250D6;
         const uint32_t MB2_ARCH = 0; // i386
-        const uint32_t MB2_LEN = 24;
+        const uint32_t MB2_LEN = 48; // 16 header + 24 fb tag (20+4 align) + 8 end tag
         const uint32_t MB2_CHECKSUM = (uint32_t)(-(int64_t)(MB2_MAGIC + MB2_ARCH + MB2_LEN));
-        write_u32_le(bin_data, 0x20, MB2_MAGIC);
-        write_u32_le(bin_data, 0x24, MB2_ARCH);
-        write_u32_le(bin_data, 0x28, MB2_LEN);
-        write_u32_le(bin_data, 0x2C, MB2_CHECKSUM);
-        write_u16_le(bin_data, 0x30, 0);
-        write_u16_le(bin_data, 0x32, 0);
-        write_u32_le(bin_data, 0x34, 8);
-        write_u32_le(bin_data, 0x38, 0);
-        write_u32_le(bin_data, 0x3C, 0);
+        write_u32_le(bin_data, 0x48, MB2_MAGIC);
+        write_u32_le(bin_data, 0x4C, MB2_ARCH);
+        write_u32_le(bin_data, 0x50, MB2_LEN);
+        write_u32_le(bin_data, 0x54, MB2_CHECKSUM);
+        // Tag 5: Framebuffer request (type=5, flags=1 optional, size=20, 1024x768x32)
+        write_u16_le(bin_data, 0x58, 5);
+        write_u16_le(bin_data, 0x5A, 1);
+        write_u32_le(bin_data, 0x5C, 20);
+        write_u32_le(bin_data, 0x60, 1024);
+        write_u32_le(bin_data, 0x64, 768);
+        write_u32_le(bin_data, 0x68, 32);
+        write_u32_le(bin_data, 0x6C, 0); // align to 8 bytes
+        // End tag (type=0, flags=0, size=8)
+        write_u16_le(bin_data, 0x70, 0);
+        write_u16_le(bin_data, 0x72, 0);
+        write_u32_le(bin_data, 0x74, 8);
 
-        // 1.3. Точка входа ядра в 32-битном Protected Mode (смещение 0x40 / 0x00100040)
+        // 1.3. Точка входа init ядра в 32-битном Protected Mode (смещение 0x80 / 0x00100080)
         // cli, cld
         append_u8(bin_data, 0xFA);
         append_u8(bin_data, 0xFC);
@@ -579,6 +591,19 @@ namespace GrassBoot {
         append_u8(bin_data, 0x89); append_u8(bin_data, 0x1D);
         append_u32(bin_data, 0x00090004);
 
+        // Initialize default Multiboot LFB & Memory table at 0x00090010..0x0009002F
+        // [0x00090010] u64 fb_addr = 0xE0000000; [0x00090018] u32 w=1024; [0x0009001C] u32 h=768
+        // [0x00090020] u32 pitch=4096; [0x00090024] u32 bpp=32; [0x00090028] u64 mem_kb=131072
+        append_u8(bin_data, 0xC7); append_u8(bin_data, 0x05); append_u32(bin_data, 0x00090010); append_u32(bin_data, 0xE0000000);
+        append_u8(bin_data, 0xC7); append_u8(bin_data, 0x05); append_u32(bin_data, 0x00090014); append_u32(bin_data, 0);
+        append_u8(bin_data, 0xC7); append_u8(bin_data, 0x05); append_u32(bin_data, 0x00090018); append_u32(bin_data, 1024);
+        append_u8(bin_data, 0xC7); append_u8(bin_data, 0x05); append_u32(bin_data, 0x0009001C); append_u32(bin_data, 768);
+        append_u8(bin_data, 0xC7); append_u8(bin_data, 0x05); append_u32(bin_data, 0x00090020); append_u32(bin_data, 4096);
+        append_u8(bin_data, 0xC7); append_u8(bin_data, 0x05); append_u32(bin_data, 0x00090024); append_u32(bin_data, 32);
+        append_u8(bin_data, 0xC7); append_u8(bin_data, 0x05); append_u32(bin_data, 0x00090028); append_u32(bin_data, 131072);
+        append_u8(bin_data, 0xC7); append_u8(bin_data, 0x05); append_u32(bin_data, 0x0009002C); append_u32(bin_data, 0);
+        append_u8(bin_data, 0xC7); append_u8(bin_data, 0x05); append_u32(bin_data, 0x00091020); append_u32(bin_data, 128);
+
         // --- 1.4. Dynamic Heap Initialization (0x00200000..0x07FFFFFF, 126 MB) ---
         // KernelBlockHeader: magic (0x47474D4D), size (0x07DFFFF8), is_free (1), next (0), prev (0)
         append_u8(bin_data, 0xC7); append_u8(bin_data, 0x05); append_u32(bin_data, 0x00200000); append_u32(bin_data, 0x47474D4D);
@@ -587,26 +612,96 @@ namespace GrassBoot {
         append_u8(bin_data, 0xC7); append_u8(bin_data, 0x05); append_u32(bin_data, 0x0020000C); append_u32(bin_data, 0);
         append_u8(bin_data, 0xC7); append_u8(bin_data, 0x05); append_u32(bin_data, 0x00200010); append_u32(bin_data, 0);
 
-        // --- Hardware Subsystem Auto-Detection (0x00091020..0x000910FF) ---
-        // 1. RAM Detection from Multiboot Info
-        append_u8(bin_data, 0x8B); append_u8(bin_data, 0x15); append_u32(bin_data, 0x00090004); // mov edx, [0x00090004]
+        // --- Hardware Subsystem Auto-Detection (0x00091020..0x000910FF + 0x00090010..2F) ---
+        // 1. RAM & Framebuffer Detection from Multiboot 1 or Multiboot 2 Info
+        append_u8(bin_data, 0x8B); append_u8(bin_data, 0x15); append_u32(bin_data, 0x00090004); // mov edx, [0x00090004] (mbi)
         append_u8(bin_data, 0x85); append_u8(bin_data, 0xD2);                                   // test edx, edx
-        size_t jz_fb_ram = bin_data.size(); append_u8(bin_data, 0x74); append_u8(bin_data, 0x00);
-        append_u8(bin_data, 0x8A); append_u8(bin_data, 0x02);                                   // mov al, [edx] (flags)
-        append_u8(bin_data, 0xA8); append_u8(bin_data, 0x01);                                   // test al, 1
-        size_t jz_fb_ram2 = bin_data.size(); append_u8(bin_data, 0x74); append_u8(bin_data, 0x00);
-        append_u8(bin_data, 0x8B); append_u8(bin_data, 0x42); append_u8(bin_data, 0x04);       // mov eax, [edx + 4] (mem_lower)
-        append_u8(bin_data, 0x03); append_u8(bin_data, 0x42); append_u8(bin_data, 0x08);       // add eax, [edx + 8] (mem_upper)
-        append_u8(bin_data, 0x05); append_u32(bin_data, 1024);                                  // add eax, 1024
-        append_u8(bin_data, 0xC1); append_u8(bin_data, 0xE8); append_u8(bin_data, 0x0A);       // shr eax, 10 (KB -> MB)
-        append_u8(bin_data, 0xA3); append_u32(bin_data, 0x00091020);                            // mov [0x00091020], eax (total MB)
-        size_t jmp_ram_done = bin_data.size(); append_u8(bin_data, 0xEB); append_u8(bin_data, 0x00);
+        size_t jz_no_mbi = bin_data.size(); append_u8(bin_data, 0x0F); append_u8(bin_data, 0x84); append_u32(bin_data, 0);
+        append_u8(bin_data, 0xA1); append_u32(bin_data, 0x00090000);                            // mov eax, [0x00090000] (magic)
+        append_u8(bin_data, 0x3D); append_u32(bin_data, 0x36D76289);                            // cmp eax, 0x36D76289 (MB2)
+        size_t je_mb2 = bin_data.size(); append_u8(bin_data, 0x0F); append_u8(bin_data, 0x84); append_u32(bin_data, 0);
 
-        bin_data[jz_fb_ram + 1] = (uint8_t)(bin_data.size() - (jz_fb_ram + 2));
-        bin_data[jz_fb_ram2 + 1] = (uint8_t)(bin_data.size() - (jz_fb_ram2 + 2));
-        append_u8(bin_data, 0xC7); append_u8(bin_data, 0x05); append_u32(bin_data, 0x00091020); append_u32(bin_data, 128); // fallback 128 MB
+        // -- Multiboot 1 path --
+        append_u8(bin_data, 0x8B); append_u8(bin_data, 0x02);                                   // mov eax, [edx] (flags)
+        append_u8(bin_data, 0xA8); append_u8(bin_data, 0x01);                                   // test al, 1 (meminfo)
+        size_t jz_mb1_nomem = bin_data.size(); append_u8(bin_data, 0x74); append_u8(bin_data, 0x00);
+        append_u8(bin_data, 0x8B); append_u8(bin_data, 0x42); append_u8(bin_data, 0x04);       // mov eax, [edx + 4]
+        append_u8(bin_data, 0x03); append_u8(bin_data, 0x42); append_u8(bin_data, 0x08);       // add eax, [edx + 8]
+        append_u8(bin_data, 0x05); append_u32(bin_data, 1024);                                  // add eax, 1024 (KB)
+        append_u8(bin_data, 0xA3); append_u32(bin_data, 0x00090028);                            // mov [0x00090028], eax (mem_kb)
+        append_u8(bin_data, 0xC1); append_u8(bin_data, 0xE8); append_u8(bin_data, 0x0A);       // shr eax, 10 (MB)
+        append_u8(bin_data, 0xA3); append_u32(bin_data, 0x00091020);                            // mov [0x00091020], eax
+        bin_data[jz_mb1_nomem + 1] = (uint8_t)(bin_data.size() - (jz_mb1_nomem + 2));
 
-        bin_data[jmp_ram_done + 1] = (uint8_t)(bin_data.size() - (jmp_ram_done + 2));
+        // MB1 Framebuffer (bit 12 = 0x1000)
+        append_u8(bin_data, 0xF7); append_u8(bin_data, 0x02); append_u32(bin_data, 0x00001000); // test dword [edx], 0x1000
+        size_t jz_mb1_nofb = bin_data.size(); append_u8(bin_data, 0x74); append_u8(bin_data, 0x00);
+        append_u8(bin_data, 0x8B); append_u8(bin_data, 0x42); append_u8(bin_data, 88);         // mov eax, [edx+88]
+        append_u8(bin_data, 0xA3); append_u32(bin_data, 0x00090010);
+        append_u8(bin_data, 0x8B); append_u8(bin_data, 0x42); append_u8(bin_data, 92);         // mov eax, [edx+92]
+        append_u8(bin_data, 0xA3); append_u32(bin_data, 0x00090014);
+        append_u8(bin_data, 0x8B); append_u8(bin_data, 0x42); append_u8(bin_data, 96);         // pitch
+        append_u8(bin_data, 0xA3); append_u32(bin_data, 0x00090020);
+        append_u8(bin_data, 0x8B); append_u8(bin_data, 0x42); append_u8(bin_data, 100);        // width
+        append_u8(bin_data, 0xA3); append_u32(bin_data, 0x00090018);
+        append_u8(bin_data, 0x8B); append_u8(bin_data, 0x42); append_u8(bin_data, 104);        // height
+        append_u8(bin_data, 0xA3); append_u32(bin_data, 0x0009001C);
+        append_u8(bin_data, 0x0F); append_u8(bin_data, 0xB6); append_u8(bin_data, 0x42); append_u8(bin_data, 108); // bpp
+        append_u8(bin_data, 0xA3); append_u32(bin_data, 0x00090024);
+        bin_data[jz_mb1_nofb + 1] = (uint8_t)(bin_data.size() - (jz_mb1_nofb + 2));
+        size_t jmp_mb_done1 = bin_data.size(); append_u8(bin_data, 0xE9); append_u32(bin_data, 0);
+
+        // -- Multiboot 2 path --
+        uint32_t mb2_pos = (uint32_t)bin_data.size();
+        write_u32_le(bin_data, je_mb2 + 2, mb2_pos - (uint32_t)(je_mb2 + 6));
+        append_u8(bin_data, 0x8D); append_u8(bin_data, 0x72); append_u8(bin_data, 0x08);       // lea esi, [edx+8]
+        append_u8(bin_data, 0x8B); append_u8(bin_data, 0xFA);                                   // mov edi, edx
+        append_u8(bin_data, 0x03); append_u8(bin_data, 0x3A);                                   // add edi, [edx] (end ptr)
+        size_t mb2_loop = bin_data.size();
+        append_u8(bin_data, 0x39); append_u8(bin_data, 0xFE);                                   // cmp esi, edi
+        size_t jae_mb2_done = bin_data.size(); append_u8(bin_data, 0x73); append_u8(bin_data, 0x00);
+        append_u8(bin_data, 0x8B); append_u8(bin_data, 0x06);                                   // mov eax, [esi] (type)
+        append_u8(bin_data, 0x85); append_u8(bin_data, 0xC0);                                   // test eax, eax
+        size_t jz_mb2_done = bin_data.size(); append_u8(bin_data, 0x74); append_u8(bin_data, 0x00);
+        // Tag 4: Basic Meminfo
+        append_u8(bin_data, 0x83); append_u8(bin_data, 0xF8); append_u8(bin_data, 4);          // cmp eax, 4
+        size_t jne_t4 = bin_data.size(); append_u8(bin_data, 0x75); append_u8(bin_data, 0x00);
+        append_u8(bin_data, 0x8B); append_u8(bin_data, 0x4E); append_u8(bin_data, 8);          // mov ecx, [esi+8]
+        append_u8(bin_data, 0x03); append_u8(bin_data, 0x4E); append_u8(bin_data, 12);         // add ecx, [esi+12]
+        append_u8(bin_data, 0x81); append_u8(bin_data, 0xC1); append_u32(bin_data, 1024);      // add ecx, 1024
+        append_u8(bin_data, 0x89); append_u8(bin_data, 0x0D); append_u32(bin_data, 0x00090028); // mem_kb
+        append_u8(bin_data, 0xC1); append_u8(bin_data, 0xE9); append_u8(bin_data, 10);         // shr ecx, 10
+        append_u8(bin_data, 0x89); append_u8(bin_data, 0x0D); append_u32(bin_data, 0x00091020); // total MB
+        bin_data[jne_t4 + 1] = (uint8_t)(bin_data.size() - (jne_t4 + 2));
+        // Tag 8: Framebuffer Info
+        append_u8(bin_data, 0x83); append_u8(bin_data, 0xF8); append_u8(bin_data, 8);          // cmp eax, 8
+        size_t jne_t8 = bin_data.size(); append_u8(bin_data, 0x75); append_u8(bin_data, 0x00);
+        append_u8(bin_data, 0x8B); append_u8(bin_data, 0x4E); append_u8(bin_data, 8);
+        append_u8(bin_data, 0x89); append_u8(bin_data, 0x0D); append_u32(bin_data, 0x00090010); // fb_addr lo
+        append_u8(bin_data, 0x8B); append_u8(bin_data, 0x4E); append_u8(bin_data, 12);
+        append_u8(bin_data, 0x89); append_u8(bin_data, 0x0D); append_u32(bin_data, 0x00090014); // fb_addr hi
+        append_u8(bin_data, 0x8B); append_u8(bin_data, 0x4E); append_u8(bin_data, 16);
+        append_u8(bin_data, 0x89); append_u8(bin_data, 0x0D); append_u32(bin_data, 0x00090020); // pitch
+        append_u8(bin_data, 0x8B); append_u8(bin_data, 0x4E); append_u8(bin_data, 20);
+        append_u8(bin_data, 0x89); append_u8(bin_data, 0x0D); append_u32(bin_data, 0x00090018); // width
+        append_u8(bin_data, 0x8B); append_u8(bin_data, 0x4E); append_u8(bin_data, 24);
+        append_u8(bin_data, 0x89); append_u8(bin_data, 0x0D); append_u32(bin_data, 0x0009001C); // height
+        append_u8(bin_data, 0x0F); append_u8(bin_data, 0xB6); append_u8(bin_data, 0x4E); append_u8(bin_data, 28); // bpp
+        append_u8(bin_data, 0x89); append_u8(bin_data, 0x0D); append_u32(bin_data, 0x00090024);
+        bin_data[jne_t8 + 1] = (uint8_t)(bin_data.size() - (jne_t8 + 2));
+        // Advance esi = esi + ((tag.size + 7) & ~7)
+        append_u8(bin_data, 0x8B); append_u8(bin_data, 0x4E); append_u8(bin_data, 4);          // mov ecx, [esi+4]
+        append_u8(bin_data, 0x83); append_u8(bin_data, 0xC1); append_u8(bin_data, 7);          // add ecx, 7
+        append_u8(bin_data, 0x83); append_u8(bin_data, 0xE1); append_u8(bin_data, 0xF8);       // and ecx, ~7
+        append_u8(bin_data, 0x01); append_u8(bin_data, 0xCE);                                   // add esi, ecx
+        append_u8(bin_data, 0xEB); append_u8(bin_data, (uint8_t)((int)mb2_loop - (int)(bin_data.size() + 1)));
+
+        uint32_t mb_done = (uint32_t)bin_data.size();
+        bin_data[jae_mb2_done + 1] = (uint8_t)(mb_done - (jae_mb2_done + 2));
+        bin_data[jz_mb2_done + 1]  = (uint8_t)(mb_done - (jz_mb2_done + 2));
+        write_u32_le(bin_data, jz_no_mbi + 2, mb_done - (uint32_t)(jz_no_mbi + 6));
+        write_u32_le(bin_data, jmp_mb_done1 + 1, mb_done - (uint32_t)(jmp_mb_done1 + 5));
+
         append_u8(bin_data, 0xC7); append_u8(bin_data, 0x05); append_u32(bin_data, 0x00091024); append_u32(bin_data, 4); // used RAM = 4 MB
         append_u8(bin_data, 0xA1); append_u32(bin_data, 0x00091020);                            // mov eax, [0x00091020]
         append_u8(bin_data, 0x83); append_u8(bin_data, 0xE8); append_u8(bin_data, 0x04);       // sub eax, 4
@@ -6521,6 +6616,39 @@ namespace GrassBoot {
     for (int i = 0; i < argc; ++i) append_u8(bin_data, 0x58);
     append_u8(bin_data, 0x0F); append_u8(bin_data, 0x31);
     append_u8(bin_data, 0x50);
+} else if (fn == "mb_fb_addr") {
+    for (int i = 0; i < argc; ++i) append_u8(bin_data, 0x58);
+    append_u8(bin_data, 0xFF); append_u8(bin_data, 0x35); append_u32(bin_data, 0x00090010);
+} else if (fn == "mb_fb_width") {
+    for (int i = 0; i < argc; ++i) append_u8(bin_data, 0x58);
+    append_u8(bin_data, 0xFF); append_u8(bin_data, 0x35); append_u32(bin_data, 0x00090018);
+} else if (fn == "mb_fb_height") {
+    for (int i = 0; i < argc; ++i) append_u8(bin_data, 0x58);
+    append_u8(bin_data, 0xFF); append_u8(bin_data, 0x35); append_u32(bin_data, 0x0009001C);
+} else if (fn == "mb_fb_pitch") {
+    for (int i = 0; i < argc; ++i) append_u8(bin_data, 0x58);
+    append_u8(bin_data, 0xFF); append_u8(bin_data, 0x35); append_u32(bin_data, 0x00090020);
+} else if (fn == "mb_fb_bpp") {
+    for (int i = 0; i < argc; ++i) append_u8(bin_data, 0x58);
+    append_u8(bin_data, 0x0F); append_u8(bin_data, 0xB6); append_u8(bin_data, 0x05); append_u32(bin_data, 0x00090024);
+    append_u8(bin_data, 0x50);
+} else if (fn == "mb_mem_kb") {
+    for (int i = 0; i < argc; ++i) append_u8(bin_data, 0x58);
+    append_u8(bin_data, 0xFF); append_u8(bin_data, 0x35); append_u32(bin_data, 0x00090028);
+} else if (fn == "io_wait") {
+    for (int i = 0; i < argc; ++i) append_u8(bin_data, 0x58);
+    append_u8(bin_data, 0xBA); append_u32(bin_data, 0x80);
+    append_u8(bin_data, 0x30); append_u8(bin_data, 0xC0);
+    append_u8(bin_data, 0xEE);
+    append_u8(bin_data, 0x6A); append_u8(bin_data, 1);
+} else if (fn == "nop") {
+    for (int i = 0; i < argc; ++i) append_u8(bin_data, 0x58);
+    append_u8(bin_data, 0x90);
+    append_u8(bin_data, 0x6A); append_u8(bin_data, 1);
+} else if (fn == "pause") {
+    for (int i = 0; i < argc; ++i) append_u8(bin_data, 0x58);
+    append_u8(bin_data, 0xF3); append_u8(bin_data, 0x90);
+    append_u8(bin_data, 0x6A); append_u8(bin_data, 1);
 } else if (fn == "reboot" || fn == "hw_reboot") {
     for (int i = 0; i < argc; ++i) append_u8(bin_data, 0x58);
     append_u8(bin_data, 0xE8);

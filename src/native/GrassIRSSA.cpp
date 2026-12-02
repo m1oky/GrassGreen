@@ -204,6 +204,7 @@ namespace grass::ir {
         for (auto& bb : fn.blocks) {
             for (auto& inst : bb->instructions) {
                 if (inst->op != IROp::Alloca) continue;
+                if (inst->is_volatile) continue;
                 if (!inst->allocated_type ||
                     (!inst->allocated_type->is_numeric() &&
                      !inst->allocated_type->is_pointer() &&
@@ -215,6 +216,10 @@ namespace grass::ir {
                 bool promotable = true;
                 const auto& users = fn.get_value(inst->result_id).users;
                 for (IRInst* u : users) {
+                    if (u->is_volatile) {
+                        promotable = false;
+                        break;
+                    }
                     if (u->op == IROp::Load) {
                         if (u->operands.empty() || u->operands[0] != inst->result_id) {
                             promotable = false;

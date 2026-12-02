@@ -7,7 +7,9 @@
 #include <fstream>
 #include <sstream>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstring>
 
 #if defined(_WIN32)
 #include <commctrl.h>
@@ -42,6 +44,29 @@ namespace GrassGUI {
     int freestanding_fb_pitch = 800 * 4;
 
     bool vd_plus_mode = true;
+    GuiRendererKind requested_renderer_kind = GuiRendererKind::Auto;
+    GlassBlurParams window_blur;
+    uint8_t window_bg_alpha = 255;
+    vector<int> container_stack;
+    vector<Scene3DData> g_scenes3d;
+    map<string, MeshData3D> g_mesh_cache;
+    int current_scene3d_idx = -1;
+    int current_s3d_submode = 0; // 0=scene, 1=camera, 2=sun, 3=light, 4=obj
+    int current_s3d_light_idx = -1;
+    int current_s3d_obj_idx = -1;
+    int g_last_mouse_x = 0;
+    int g_last_mouse_y = 0;
+    bool g_orbit_dragging = false;
+    int g_orbit_drag_mode = 0; // 1=orbit, 2=pan
+    int g_orbit_scene_idx = -1;
+    int g_orbit_last_x = 0;
+    int g_orbit_last_y = 0;
+    ULONGLONG g_last_spin_tick = 0;
+    double g_anim_time_sec = 0.0;
+    CpuLegacyRenderer g_cpu_legacy_renderer;
+    GpuVdppRenderer g_gpu_vdpp_renderer;
+    IGuiRenderer* g_current_renderer = nullptr;
+    bool g_gpu_fallback_logged = false;
     int focused_elem_idx = -1;
     float caret_pulse_phase = 0.0f; // Плавная дыхательная анимация каретки
 
@@ -594,6 +619,122 @@ namespace GrassGUI {
 
     bool is_vd_plus_enabled() {
         return vd_plus_mode;
+    }
+
+    void set_renderer_kind(GuiRendererKind kind) {
+        requested_renderer_kind = kind;
+    }
+
+    void set_renderer_kind(const string& engine_name) {
+        string s = trim(engine_name);
+        cleanParentheses(s);
+        s = stripQuotes(s);
+        for (char& c : s) c = (char)::tolower((unsigned char)c);
+        if (s == "vd++" || s == "vdpp" || s == "gpu" || s == "d3d11" || s == "gl") {
+            requested_renderer_kind = GuiRendererKind::GpuVdpp;
+        } else if (s == "vd+" || s == "vdplus" || s == "cpu" || s == "legacy" || s == "interface") {
+            requested_renderer_kind = GuiRendererKind::CpuLegacy;
+        } else {
+            requested_renderer_kind = GuiRendererKind::Auto;
+        }
+    }
+
+    GuiRendererKind get_renderer_kind() {
+        return requested_renderer_kind;
+    }
+
+    string get_active_renderer_name() {
+        if (g_current_renderer) return g_current_renderer->name();
+        if (GrassHAL::is_freestanding() || resolve_active_mode() == SurfaceMode::Freestanding ||
+            requested_renderer_kind == GuiRendererKind::CpuLegacy) {
+            return g_cpu_legacy_renderer.name();
+        }
+        return (requested_renderer_kind == GuiRendererKind::GpuVdpp) ? g_gpu_vdpp_renderer.name() : g_cpu_legacy_renderer.name();
+    }
+
+    bool is_gpu_renderer_active() {
+        return g_current_renderer && g_current_renderer->is_gpu_accelerated();
+    }
+
+    static bool hex_to_rgba(string hex, uint8_t& r, uint8_t& g, uint8_t& b, uint8_t& a, bool& has_alpha) {
+        cleanParentheses(hex);
+        hex = stripQuotes(hex);
+        has_alpha = false;
+        r = 255; g = 255; b = 255; a = 255;
+        if (hex.empty()) return false;
+        if (hex[0] == '#') hex = hex.substr(1);
+        if (hex.length() == 3) {
+            string expanded;
+            for (char c : hex) { expanded += c; expanded += c; }
+            hex = expanded;
+        } else if (hex.length() == 4) {
+            string expanded;
+            for (char c : hex) { expanded += c; expanded += c; }
+            hex = expanded;
+        }
+        if (hex.length() < 6) return false;
+        try {
+            r = (uint8_t)std::stoul(hex.substr(0, 2), nullptr, 16);
+            g = (uint8_t)std::stoul(hex.substr(2, 2), nullptr, 16);
+            b = (uint8_t)std::stoul(hex.substr(4, 2), nullptr, 16);
+            if (hex.length() >= 8) {
+                a = (uint8_t)std::stoul(hex.substr(6, 2), nullptr, 16);
+                has_alpha = true;
+            }
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    static void parse_tint_args(const string& raw, uint8_t& r, uint8_t& g, uint8_t& b, uint8_t& a) {
+        vector<string> parts = split_csv_args(raw);
+        r = 13; g = 17; b = 23; a = 153;
+        if (parts.empty()) return;
+        bool has_a = false;
+        hex_to_rgba(parts[0], r, g, b, a, has_a);
+        if (parts.size() >= 2) {
+            try {
+                float av = std::stof(stripQuotes(parts[1]));
+                if (av <= 1.0f) a = (uint8_t)max(0, min(255, (int)std::lround(av * 255.0f)));
+                else a = (uint8_t)max(0, min(255, (int)std::lround(av)));
+            } catch (...) {}
+        } else if (!has_a) {
+            a = 153;
+        }
+    }
+
+    void set_window_blur(float radius) {
+        window_blur.blur_radius = max(0.0f, min(128.0f, radius));
+    }
+
+    void set_window_blur_passes(int passes) {
+        window_blur.blur_passes = max(1, min(6, passes));
+    }
+
+    void set_window_blur_noise(float amount) {
+        window_blur.blur_noise = max(0.0f, min(1.0f, amount));
+    }
+
+    void set_window_blur_vibrancy(float factor) {
+        window_blur.blur_vibrancy = max(0.5f, min(2.0f, factor));
+    }
+
+    void set_window_blur_tint(const string& rgba_or_args) {
+        parse_tint_args(rgba_or_args, window_blur.tint_r, window_blur.tint_g, window_blur.tint_b, window_blur.tint_a);
+        window_blur.has_tint = true;
+    }
+
+    GlassBlurParams get_window_blur_params() {
+        return window_blur;
+    }
+
+    bool is_element_visible_in_state(const UIElement& elem, const string& active_tab) {
+        if (!elem.is_visible) return false;
+        if (elem.tab_name.empty() || elem.tab_name == "all" || elem.tab_name == "global" || elem.tab_name == "__global__") {
+            return true;
+        }
+        return elem.tab_name == active_tab;
     }
 
     void set_freestanding_framebuffer(uint64_t physical_addr, int width, int height, int pitch) {
@@ -1164,8 +1305,8 @@ using namespace std;
         }
     }
 
-        int base_design_w = 1140;
-    int base_design_h = 760;
+    int base_design_w = 640;
+    int base_design_h = 480;
 
     void apply_responsive_scaling(int new_w, int new_h) {
         if (new_w <= 0 || new_h <= 0) return;
@@ -1175,78 +1316,86 @@ using namespace std;
         float scale_y = (float)new_h / (float)base_design_h;
         float scale_uniform = min(scale_x, scale_y);
 
-        int content_offset_x = (int)((new_w - (base_design_w * scale_uniform)) / 2.0f);
-        int content_offset_y = (int)((new_h - (base_design_h * scale_uniform)) / 2.0f);
-        if (content_offset_x < 0) content_offset_x = 0;
-        if (content_offset_y < 0) content_offset_y = 0;
+        int content_offset_x = max(0, (int)((new_w - (base_design_w * scale_uniform)) / 2.0f));
+        int content_offset_y = max(0, (int)((new_h - (base_design_h * scale_uniform)) / 2.0f));
+        bool is_desktop_demo = (base_design_w == 1140 && base_design_h == 760);
 
         for (auto& elem : elements) {
-            if (elem.orig_design_w < 0) {
-                elem.orig_design_x = elem.x;
-                elem.orig_design_y = elem.y;
-                elem.orig_design_w = elem.w;
-                elem.orig_design_h = elem.h;
-                elem.orig_design_f_size = elem.f_size;
+            if (elem.orig_design_x < 0) elem.orig_design_x = elem.x;
+            if (elem.orig_design_y < 0) elem.orig_design_y = elem.y;
+            if (elem.orig_design_w < 0) elem.orig_design_w = elem.w;
+            if (elem.orig_design_h < 0) elem.orig_design_h = elem.h;
+            if (elem.orig_design_f_size < 0) elem.orig_design_f_size = elem.f_size;
+            if (elem.orig_design_radius < 0) elem.orig_design_radius = elem.radius;
+
+            if (is_desktop_demo) {
+                // 1. Full-width bars (e.g. top status bar)
+                if (elem.orig_design_w >= base_design_w - 30) {
+                    elem.x = 0;
+                    elem.w = new_w;
+                    elem.y = 0;
+                    elem.h = max(34, (int)(elem.orig_design_h * scale_uniform));
+                    continue;
+                }
+
+                // 2. Right-anchored status elements in top bar (wifi, volume, battery, user, clock)
+                if (elem.orig_design_y < 45 && elem.orig_design_x > base_design_w - 450) {
+                    int dist_from_right = base_design_w - elem.orig_design_x;
+                    elem.x = new_w - (int)(dist_from_right * scale_uniform);
+                    elem.y = (int)(elem.orig_design_y * scale_uniform);
+                    elem.w = max(4, (int)(elem.orig_design_w * scale_uniform));
+                    elem.h = max(4, (int)(elem.orig_design_h * scale_uniform));
+                    elem.f_size = max(8, (int)(elem.orig_design_f_size * scale_uniform));
+                    if (elem.orig_design_radius > 0) elem.radius = max(1, (int)(elem.orig_design_radius * scale_uniform));
+                    continue;
+                }
+
+                // 3. Top-right toast notification
+                if (elem.orig_design_y < 120 && elem.orig_design_x > base_design_w - 450) {
+                    int dist_from_right = base_design_w - elem.orig_design_x;
+                    elem.x = new_w - (int)(dist_from_right * scale_uniform) - (int)(20 * scale_uniform);
+                    elem.y = (int)(elem.orig_design_y * scale_uniform);
+                    elem.w = max(4, (int)(elem.orig_design_w * scale_uniform));
+                    elem.h = max(4, (int)(elem.orig_design_h * scale_uniform));
+                    elem.f_size = max(8, (int)(elem.orig_design_f_size * scale_uniform));
+                    if (elem.orig_design_radius > 0) elem.radius = max(1, (int)(elem.orig_design_radius * scale_uniform));
+                    continue;
+                }
+
+                // 4. Bottom floating dock (anchored to bottom center)
+                if (elem.orig_design_y >= 650) {
+                    int dock_center_offset = elem.orig_design_x - (base_design_w / 2);
+                    elem.x = (new_w / 2) + (int)(dock_center_offset * scale_uniform);
+                    elem.y = new_h - (int)((base_design_h - elem.orig_design_y) * scale_uniform) - (int)(16 * scale_uniform);
+                    elem.w = max(4, (int)(elem.orig_design_w * scale_uniform));
+                    elem.h = max(4, (int)(elem.orig_design_h * scale_uniform));
+                    elem.f_size = max(8, (int)(elem.orig_design_f_size * scale_uniform));
+                    if (elem.orig_design_radius > 0) elem.radius = max(1, (int)(elem.orig_design_radius * scale_uniform));
+                    continue;
+                }
             }
 
-            // 1. Full-width bars (e.g. top status bar)
-            if (elem.orig_design_w >= base_design_w - 30) {
-                elem.x = 0;
-                elem.w = new_w;
-                elem.y = 0;
-                elem.h = max(34, (int)(elem.orig_design_h * scale_uniform));
-                continue;
-            }
-
-            // 2. Right-anchored status elements in top bar (wifi, volume, battery, user, clock)
-            if (elem.orig_design_y < 45 && elem.orig_design_x > base_design_w - 450) {
-                int dist_from_right = base_design_w - elem.orig_design_x;
-                elem.x = new_w - (int)(dist_from_right * scale_uniform);
-                elem.y = (int)(elem.orig_design_y * scale_uniform);
-                elem.w = (int)(elem.orig_design_w * scale_uniform);
-                elem.h = (int)(elem.orig_design_h * scale_uniform);
-                elem.f_size = max(11, (int)(elem.orig_design_f_size * scale_uniform));
-                continue;
-            }
-
-            // 3. Top-right toast notification
-            if (elem.orig_design_y < 120 && elem.orig_design_x > base_design_w - 450) {
-                int dist_from_right = base_design_w - elem.orig_design_x;
-                elem.x = new_w - (int)(dist_from_right * scale_uniform) - (int)(20 * scale_uniform);
-                elem.y = (int)(elem.orig_design_y * scale_uniform);
-                elem.w = (int)(elem.orig_design_w * scale_uniform);
-                elem.h = (int)(elem.orig_design_h * scale_uniform);
-                elem.f_size = max(11, (int)(elem.orig_design_f_size * scale_uniform));
-                continue;
-            }
-
-            // 4. Bottom floating dock (anchored to bottom center)
-            if (elem.orig_design_y >= 650) {
-                int dock_center_offset = elem.orig_design_x - (base_design_w / 2);
-                elem.x = (new_w / 2) + (int)(dock_center_offset * scale_uniform);
-                elem.y = new_h - (int)((base_design_h - elem.orig_design_y) * scale_uniform) - (int)(16 * scale_uniform);
-                elem.w = (int)(elem.orig_design_w * scale_uniform);
-                elem.h = (int)(elem.orig_design_h * scale_uniform);
-                elem.f_size = max(11, (int)(elem.orig_design_f_size * scale_uniform));
-                continue;
-            }
-
-            // 5. Main cards and general elements: proportional uniform scaling & centering
+            // 5. Uniform proportional scaling for widgets, containers, and font sizes
+            int min_dim = elem.is_scene3d ? 16 : 4;
             elem.x = content_offset_x + (int)(elem.orig_design_x * scale_uniform);
             elem.y = content_offset_y + (int)(elem.orig_design_y * scale_uniform);
-            elem.w = (int)(elem.orig_design_w * scale_uniform);
-            elem.h = (int)(elem.orig_design_h * scale_uniform);
-            elem.f_size = max(11, (int)(elem.orig_design_f_size * scale_uniform));
+            elem.w = max(min_dim, (int)(elem.orig_design_w * scale_uniform));
+            elem.h = max(min_dim, (int)(elem.orig_design_h * scale_uniform));
+            elem.f_size = max(8, (int)(elem.orig_design_f_size * scale_uniform));
+            if (elem.orig_design_radius > 0) {
+                elem.radius = max(1, (int)(elem.orig_design_radius * scale_uniform));
+            }
         }
     }
 
     // --- Адаптивное управление таймером отрисовки (без холостого 60 FPS спина) ---
     static UINT g_active_timer_ms = 0;
     static ULONGLONG g_last_caret_toggle_tick = 0;
+    static std::atomic<bool> g_is_resizing{false};
 
     static UINT compute_desired_timer_ms(HWND hwnd) {
         bool iconic = (hwnd && IsIconic(hwnd));
-        if (!iconic && particles_active) {
+        if (!iconic && (particles_active || window_blur.blur_radius > 0.01f || window_is_glass)) {
             return 16;
         }
         bool has_active_anim = false;
@@ -1259,6 +1408,20 @@ using namespace std;
                     has_active_anim = true;
                     break;
                 }
+                if (elem.hover_tilt_max > 0.01f &&
+                    (elem.is_hovered || fabsf(elem.cur_tilt_x - elem.target_tilt_x) > 0.02f || fabsf(elem.cur_tilt_y - elem.target_tilt_y) > 0.02f)) {
+                    has_active_anim = true;
+                    break;
+                }
+                if (elem.is_scene3d && elem.scene3d_index >= 0 && elem.scene3d_index < (int)g_scenes3d.size()) {
+                    for (const auto& obj : g_scenes3d[elem.scene3d_index].objects) {
+                        if (obj.visible && (fabsf(obj.spin.x) > 0.001f || fabsf(obj.spin.y) > 0.001f || fabsf(obj.spin.z) > 0.001f)) {
+                            has_active_anim = true;
+                            break;
+                        }
+                    }
+                    if (has_active_anim) break;
+                }
             }
         }
         if (has_active_anim) return 16;
@@ -1270,7 +1433,7 @@ using namespace std;
         };
 
         for (const auto& t : g_window_timers) {
-            if (t.callback_ip != 0 && t.interval_ms > 0) {
+            if ((t.callback_ip != 0 || t.native_callback != nullptr) && t.interval_ms > 0) {
                 consider((UINT)t.interval_ms);
             }
         }
@@ -1292,6 +1455,164 @@ using namespace std;
             SetTimer(hwnd, 1, desired, NULL);
         }
         g_active_timer_ms = desired;
+    }
+
+    static void fire_on_click(const UIElement& elem) {
+        if (elem.native_on_click) {
+            elem.native_on_click();
+        } else if (elem.on_click_ip != 0 && g_vm_callback_runner) {
+            g_vm_callback_runner(elem.on_click_ip);
+        }
+    }
+
+    static void fire_on_change(const UIElement& elem) {
+        if (elem.native_on_change) {
+            elem.native_on_change();
+        } else if (elem.on_change_ip != 0 && g_vm_callback_runner) {
+            g_vm_callback_runner(elem.on_change_ip);
+        }
+    }
+
+    static void render_window_now(HWND hwnd, HDC hdc) {
+        if (!hwnd || !IsWindow(hwnd)) return;
+        static bool s_in_render_now = false;
+        if (s_in_render_now) return;
+        s_in_render_now = true;
+
+        RECT cr;
+        GetClientRect(hwnd, &cr);
+        int cw = max(1, (int)(cr.right - cr.left));
+        int ch = max(1, (int)(cr.bottom - cr.top));
+
+        POINT cursorPt = { 0, 0 };
+        GetCursorPos(&cursorPt);
+        ScreenToClient(hwnd, &cursorPt);
+
+        SurfaceMode active_mode = resolve_active_mode();
+        bool is_modern_frameless = (active_mode == SurfaceMode::Borderless) ||
+                                   (app_border_radius > 0) ||
+                                   (current_header_style != HeaderStyle::Native);
+
+        GuiRenderState state;
+        state.hwnd = hwnd;
+        state.width = cw;
+        state.height = ch;
+        state.bg_color = bg_color;
+        state.bg_alpha = window_bg_alpha;
+        state.window_is_glass = window_is_glass;
+        state.app_border_radius = app_border_radius;
+        state.win_border_width = win_border_width;
+        state.win_border_color = win_border_color;
+        state.header_style = current_header_style;
+        state.header_bg_color = header_bg_color;
+        state.has_custom_header_color = has_custom_header_color;
+        state.header_txt_color = header_txt_color;
+        state.header_bar_height = header_bar_height;
+        state.header_buttons_mode = header_buttons_mode;
+        state.header_buttons_pos = header_buttons_pos;
+        state.header_buttons_offset = header_buttons_offset;
+        state.header_title_align = header_title_align;
+        state.window_title = window_title;
+        state.is_modern_frameless = is_modern_frameless;
+        state.is_maximized = (IsZoomed(hwnd) != FALSE);
+        state.cursor_x = cursorPt.x;
+        state.cursor_y = cursorPt.y;
+        state.window_blur = window_blur;
+        state.particles_active = particles_active;
+        state.particle_color = particle_color;
+        state.caret_pulse_phase = caret_pulse_phase;
+        state.hovered_tooltip = g_hovered_tooltip;
+        state.tooltip_x = g_hovered_tooltip_pt.x;
+        state.tooltip_y = g_hovered_tooltip_pt.y;
+        state.particles = &g_particles;
+        state.elements = &elements;
+        state.scenes3d = &g_scenes3d;
+        state.time_sec = (float)g_anim_time_sec;
+        state.active_tab = current_active_tab;
+        state.bg_image_path = bg_image_path;
+        state.bg_image_ptr = (void*)pBgImage;
+        state.active_surface_mode = active_mode;
+        state.freestanding_fb_addr = freestanding_fb_addr;
+        state.freestanding_fb_pitch = freestanding_fb_pitch;
+
+        bool force_cpu = (state.active_surface_mode == SurfaceMode::Freestanding) ||
+                         GrassHAL::is_freestanding() ||
+                         (requested_renderer_kind == GuiRendererKind::CpuLegacy);
+
+        bool rendered = false;
+        if (!force_cpu && requested_renderer_kind == GuiRendererKind::GpuVdpp) {
+            if (g_current_renderer != &g_gpu_vdpp_renderer) {
+                if (g_gpu_vdpp_renderer.initialize(hwnd, cw, ch)) {
+                    g_current_renderer = &g_gpu_vdpp_renderer;
+                } else {
+                    if (!g_gpu_fallback_logged) {
+                        g_gpu_fallback_logged = true;
+                        std::cerr << "[GrassGUI]: GPU backend unavailable; falling back to CpuLegacyRenderer.\n";
+                    }
+                    g_current_renderer = &g_cpu_legacy_renderer;
+                }
+            }
+            if (g_current_renderer && g_current_renderer->is_gpu_accelerated()) {
+                rendered = g_current_renderer->render_frame(state, (void*)hdc);
+                if (!rendered) {
+                    g_gpu_vdpp_renderer.shutdown();
+                    g_current_renderer = &g_cpu_legacy_renderer;
+                }
+            }
+        }
+
+        if (!rendered && hdc) {
+            g_current_renderer = &g_cpu_legacy_renderer;
+            g_cpu_legacy_renderer.initialize(hwnd, cw, ch);
+            g_cpu_legacy_renderer.render_frame(state, (void*)hdc);
+        }
+
+        s_in_render_now = false;
+    }
+
+    static bool hit_test_ui_element(const UIElement& elem, int mx, int my) {
+        if (elem.w <= 0 || elem.h <= 0) return false;
+        if (elem.has_25d_transform() || (elem.parent_idx >= 0 && elem.parent_idx < (int)elements.size() && elements[elem.parent_idx].has_25d_transform())) {
+            UI25DQuad q = compute_element_25d_quad(elem, &elements);
+            return point_in_25d_quad((float)mx, (float)my, q);
+        }
+        return (mx >= elem.x && mx <= elem.x + elem.w && my >= elem.y && my <= elem.y + elem.h);
+    }
+
+    static void init_camera_orbit_if_needed(Scene3DCamera& cam) {
+        if (cam.orbit_init) return;
+        float dx = cam.pos.x - cam.look.x;
+        float dy = cam.pos.y - cam.look.y;
+        float dz = cam.pos.z - cam.look.z;
+        cam.orbit_dist = max(0.5f, sqrtf(dx * dx + dy * dy + dz * dz));
+        cam.orbit_pitch = asinf(max(-0.98f, min(0.98f, dy / cam.orbit_dist)));
+        cam.orbit_yaw = atan2f(dx, dz);
+        cam.orbit_init = true;
+    }
+
+    static void apply_camera_orbit_pos(Scene3DCamera& cam) {
+        float cp = cosf(cam.orbit_pitch);
+        cam.pos.x = cam.look.x + cam.orbit_dist * cp * sinf(cam.orbit_yaw);
+        cam.pos.y = cam.look.y + cam.orbit_dist * sinf(cam.orbit_pitch);
+        cam.pos.z = cam.look.z + cam.orbit_dist * cp * cosf(cam.orbit_yaw);
+    }
+
+    static void sync_window_round_rgn(HWND hwnd, int w, int h) {
+        if (!hwnd) return;
+        SurfaceMode active_mode = resolve_active_mode();
+        bool is_modern_frameless = (active_mode == SurfaceMode::Borderless) ||
+                                   (app_border_radius > 0) ||
+                                   (current_header_style != HeaderStyle::Native);
+        if (!is_modern_frameless || app_border_radius <= 0 || IsZoomed(hwnd)) {
+            SetWindowRgn(hwnd, NULL, TRUE);
+            return;
+        }
+        if (w > 0 && h > 0) {
+            HRGN rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, app_border_radius * 2, app_border_radius * 2);
+            if (rgn && !SetWindowRgn(hwnd, rgn, TRUE)) {
+                DeleteObject(rgn);
+            }
+        }
     }
 
     // --- Обработчик оконных сообщений Win32 ---
@@ -1320,9 +1641,12 @@ using namespace std;
             }
 
             case WM_TIMER: {
-                if (wp == 1) {
+                if (wp == 1 && !g_is_resizing.load(std::memory_order_acquire)) {
                     bool iconic = IsIconic(hwnd);
                     uint64_t now_ticks = GetTickCount64();
+                    float dt_sec = (g_last_spin_tick == 0) ? 0.016f : max(0.001f, min(0.05f, (float)(now_ticks - g_last_spin_tick) * 0.001f));
+                    g_last_spin_tick = now_ticks;
+                    g_anim_time_sec += (double)dt_sec;
                     bool need_redraw = false;
 
                     if (!iconic && particles_active) {
@@ -1353,9 +1677,13 @@ using namespace std;
                     // Обновление реактивных таймеров every(ms)
                     if (!g_window_timers.empty()) {
                         for (auto& t : g_window_timers) {
-                            if (t.callback_ip != 0 && (now_ticks - t.last_tick >= (uint64_t)t.interval_ms)) {
+                            if ((t.callback_ip != 0 || t.native_callback != nullptr) &&
+                                (now_ticks - t.last_tick >= (uint64_t)t.interval_ms)) {
                                 t.last_tick = now_ticks;
-                                if (g_vm_callback_runner) {
+                                if (t.native_callback) {
+                                    t.native_callback();
+                                    if (!iconic) need_redraw = true;
+                                } else if (t.callback_ip != 0 && g_vm_callback_runner) {
                                     g_vm_callback_runner(t.callback_ip);
                                     if (!iconic) need_redraw = true;
                                 }
@@ -1398,11 +1726,44 @@ using namespace std;
                                     need_redraw = true;
                                 }
                             }
+                            if (elem.hover_tilt_max > 0.01f) {
+                                float nx = elem.cur_tilt_x + (elem.target_tilt_x - elem.cur_tilt_x) * 0.22f;
+                                float ny = elem.cur_tilt_y + (elem.target_tilt_y - elem.cur_tilt_y) * 0.22f;
+                                if (fabsf(nx - elem.cur_tilt_x) > 0.005f || fabsf(ny - elem.cur_tilt_y) > 0.005f ||
+                                    fabsf(elem.target_tilt_x - elem.cur_tilt_x) > 0.02f || fabsf(elem.target_tilt_y - elem.cur_tilt_y) > 0.02f) {
+                                    elem.cur_tilt_x = (fabsf(elem.target_tilt_x - nx) < 0.02f) ? elem.target_tilt_x : nx;
+                                    elem.cur_tilt_y = (fabsf(elem.target_tilt_y - ny) < 0.02f) ? elem.target_tilt_y : ny;
+                                    need_redraw = true;
+                                }
+                            }
+                            if (elem.is_scene3d && elem.scene3d_index >= 0 && elem.scene3d_index < (int)g_scenes3d.size()) {
+                                Scene3DData& sc = g_scenes3d[elem.scene3d_index];
+                                for (auto& obj : sc.objects) {
+                                    if (!obj.visible) continue;
+                                    if (fabsf(obj.spin.x) > 0.001f || fabsf(obj.spin.y) > 0.001f || fabsf(obj.spin.z) > 0.001f) {
+                                        obj.rot.x = fmodf(obj.rot.x + obj.spin.x * dt_sec, 360.0f);
+                                        obj.rot.y = fmodf(obj.rot.y + obj.spin.y * dt_sec, 360.0f);
+                                        obj.rot.z = fmodf(obj.rot.z + obj.spin.z * dt_sec, 360.0f);
+                                        need_redraw = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (!iconic && (window_blur.blur_radius > 0.01f || window_is_glass)) {
+                        if (g_current_renderer && g_current_renderer->is_gpu_accelerated()) {
+                            invalidate_backdrop_cache();
+                            need_redraw = true;
                         }
                     }
 
                     if (need_redraw && !iconic) {
-                        InvalidateRect(hwnd, NULL, FALSE);
+                        if (g_current_renderer && g_current_renderer->is_gpu_accelerated()) {
+                            render_window_now(hwnd, NULL);
+                        } else {
+                            InvalidateRect(hwnd, NULL, FALSE);
+                        }
                     }
                     sync_render_timer(hwnd);
                 }
@@ -1410,8 +1771,30 @@ using namespace std;
             }
 
             case WM_NCCALCSIZE: {
+                if (is_modern_frameless && wp == TRUE) {
+                    if (IsZoomed(hwnd)) {
+                        NCCALCSIZE_PARAMS* ncp = (NCCALCSIZE_PARAMS*)lp;
+                        HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                        MONITORINFO mi = { sizeof(MONITORINFO) };
+                        if (GetMonitorInfoW(hMon, &mi)) {
+                            ncp->rgrc[0] = mi.rcWork;
+                        }
+                    }
+                    return 0; // Вся область окна — клиентская, системная рамка не рисуется!
+                }
+                return DefWindowProcW(hwnd, uMsg, wp, lp);
+            }
+
+            case WM_NCACTIVATE: {
                 if (is_modern_frameless) {
-                    if (wp == TRUE) return 0; // Вся область окна — клиентская!
+                    return TRUE; // Отключает перерисовку классической рамки Win32 при смене фокуса
+                }
+                return DefWindowProcW(hwnd, uMsg, wp, lp);
+            }
+
+            case WM_NCPAINT: {
+                if (is_modern_frameless) {
+                    return 0; // Отключает стандартную неклиентскую рамку
                 }
                 return DefWindowProcW(hwnd, uMsg, wp, lp);
             }
@@ -1440,13 +1823,18 @@ using namespace std;
                 POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
                 ScreenToClient(hwnd, &pt);
 
+                RECT clRc;
+                GetClientRect(hwnd, &clRc);
+                int cw = max(1, (int)(clRc.right - clRc.left));
+                int ch = max(1, (int)(clRc.bottom - clRc.top));
+
                 // Если окно не распахнуто на весь экран — обрабатываем 8px рамку для плавного изменения размера
                 if (!IsZoomed(hwnd)) {
                     const int bSize = 8;
-                    bool on_left   = (pt.x < bSize);
-                    bool on_right  = (pt.x >= win_w - bSize);
-                    bool on_top    = (pt.y < bSize);
-                    bool on_bottom = (pt.y >= win_h - bSize);
+                    bool on_left   = (pt.x >= 0 && pt.x < bSize);
+                    bool on_right  = (pt.x >= cw - bSize && pt.x <= cw);
+                    bool on_top    = (pt.y >= 0 && pt.y < bSize);
+                    bool on_bottom = (pt.y >= ch - bSize && pt.y <= ch);
 
                     if (on_top && on_left)     return HTTOPLEFT;
                     if (on_top && on_right)    return HTTOPRIGHT;
@@ -1456,6 +1844,16 @@ using namespace std;
                     if (on_right)  return HTRIGHT;
                     if (on_top)    return HTTOP;
                     if (on_bottom) return HTBOTTOM;
+                }
+
+                // Нативное перетаскивание за заголовок (исключая кнопки управления окном)
+                if (current_header_style != HeaderStyle::None && pt.y >= 0 && pt.y < header_bar_height) {
+                    HeaderLayout hl = compute_header_layout(cw);
+                    bool over_sys_btns = (header_buttons_mode != "none") &&
+                                         (pt.x >= hl.btn_start_x - 6 && pt.x <= hl.btn_start_x + hl.btn_w + 6);
+                    if (!over_sys_btns && !(GetKeyState(VK_SHIFT) & 0x8000) && !(GetKeyState(VK_CONTROL) & 0x8000)) {
+                        return HTCAPTION;
+                    }
                 }
 
                 return HTCLIENT;
@@ -1468,40 +1866,49 @@ using namespace std;
                 int new_w = LOWORD(lp);
                 int new_h = HIWORD(lp);
                 if (new_w > 0 && new_h > 0) {
+                    bool prev_resizing = g_is_resizing.exchange(true, std::memory_order_acq_rel);
+
                     // Адаптивное масштабирование и распределение частиц на весь экран
                     update_particles_for_size(new_w, new_h);
 
                     win_w = new_w;
                     win_h = new_h;
                     apply_responsive_scaling(new_w, new_h);
+                    sync_window_round_rgn(hwnd, new_w, new_h);
+                    if (g_current_renderer) {
+                        g_current_renderer->resize(new_w, new_h);
+                    }
 
+                    float u_scale = min((float)new_w / (float)max(1, base_design_w),
+                                        (float)new_h / (float)max(1, base_design_h));
                     for (auto& elem : elements) {
                         if (elem.align == 1 || (window_auto_center_elements && elem.align != 2 && elem.align != 3)) {
                             elem.x = (win_w - elem.w) / 2;
                         } else if (elem.align == 3) {
-                            int margin = (int)(24 * (g_auto_size_display ? get_dpi_scale() : 1.0f));
+                            int margin = max(8, (int)(24.0f * u_scale));
                             elem.x = win_w - elem.w - margin;
                         }
                     }
 
-                    if (app_border_radius > 0) {
-                        if (wp == SIZE_MAXIMIZED) {
-                            SetWindowRgn(hwnd, NULL, TRUE);
+                    invalidate_backdrop_cache();
+                    g_is_resizing.store(prev_resizing, std::memory_order_release);
+                    if (!prev_resizing) {
+                        if (g_current_renderer && g_current_renderer->is_gpu_accelerated()) {
+                            render_window_now(hwnd, NULL);
                         } else {
-                            HRGN hRgn = CreateRoundRectRgn(0, 0, win_w + 1, win_h + 1, app_border_radius * 2, app_border_radius * 2);
-                            if (hRgn) SetWindowRgn(hwnd, hRgn, TRUE);
+                            InvalidateRect(hwnd, NULL, FALSE);
                         }
                     }
-
-                    InvalidateRect(hwnd, NULL, FALSE);
                 }
                 sync_render_timer(hwnd);
                 return 0;
             }
 
             case WM_LBUTTONDBLCLK: {
-                int mx = LOWORD(lp);
-                int my = HIWORD(lp);
+                int mx = (short)LOWORD(lp);
+                int my = (short)HIWORD(lp);
+                g_last_mouse_x = mx;
+                g_last_mouse_y = my;
                 if (is_modern_frameless && current_header_style != HeaderStyle::None && my < header_bar_height) {
                     HeaderLayout hl = compute_header_layout(win_w);
                     bool on_btns = (mx >= hl.btn_start_x - 4 && mx <= hl.btn_start_x + hl.btn_w + 4);
@@ -1517,6 +1924,31 @@ using namespace std;
                 BringWindowToTop(hwnd);
                 SetForegroundWindow(hwnd);
                 SetWindowPos(hwnd, (window_is_topmost || window_z_index > 0) ? HWND_TOPMOST : HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+                int mx = (short)LOWORD(lp), my = (short)HIWORD(lp);
+                g_last_mouse_x = mx; g_last_mouse_y = my;
+                for (int i = (int)elements.size() - 1; i >= 0; --i) {
+                    const auto& elem = elements[i];
+                    if (is_elem_visible(elem) && elem.is_scene3d && elem.scene3d_index >= 0 &&
+                        elem.scene3d_index < (int)g_scenes3d.size() && hit_test_ui_element(elem, mx, my)) {
+                        if (g_scenes3d[elem.scene3d_index].camera.orbit_enabled) {
+                            g_orbit_dragging = true;
+                            g_orbit_drag_mode = 2; // pan
+                            g_orbit_scene_idx = elem.scene3d_index;
+                            g_orbit_last_x = mx; g_orbit_last_y = my;
+                            SetCapture(hwnd);
+                            return 0;
+                        }
+                    }
+                }
+                break;
+            }
+
+            case WM_MBUTTONUP: {
+                if (g_orbit_dragging) {
+                    g_orbit_dragging = false;
+                    ReleaseCapture();
+                    return 0;
+                }
                 break;
             }
 
@@ -1525,8 +1957,9 @@ using namespace std;
                 SetForegroundWindow(hwnd);
                 SetWindowPos(hwnd, (window_is_topmost || window_z_index > 0) ? HWND_TOPMOST : HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
 
-                int mx = LOWORD(lp);
-                int my = HIWORD(lp);
+                int mx = (short)LOWORD(lp);
+                int my = (short)HIWORD(lp);
+                g_last_mouse_x = mx; g_last_mouse_y = my;
                 if (is_modern_frameless && current_header_style != HeaderStyle::None && my < header_bar_height) {
                     HeaderLayout hl = compute_header_layout(win_w);
                     if (mx >= hl.btn_start_x - 10 && mx <= hl.btn_start_x + hl.btn_w + 10) {
@@ -1537,10 +1970,29 @@ using namespace std;
                         return 0;
                     }
                 }
+                for (int i = (int)elements.size() - 1; i >= 0; --i) {
+                    const auto& elem = elements[i];
+                    if (is_elem_visible(elem) && elem.is_scene3d && elem.scene3d_index >= 0 &&
+                        elem.scene3d_index < (int)g_scenes3d.size() && hit_test_ui_element(elem, mx, my)) {
+                        if (g_scenes3d[elem.scene3d_index].camera.orbit_enabled) {
+                            g_orbit_dragging = true;
+                            g_orbit_drag_mode = 1; // orbit
+                            g_orbit_scene_idx = elem.scene3d_index;
+                            g_orbit_last_x = mx; g_orbit_last_y = my;
+                            SetCapture(hwnd);
+                            return 0;
+                        }
+                    }
+                }
                 break;
             }
 
             case WM_RBUTTONUP: {
+                if (g_orbit_dragging) {
+                    g_orbit_dragging = false;
+                    ReleaseCapture();
+                    return 0;
+                }
                 if (is_dragging_header_buttons) {
                     is_dragging_header_buttons = false;
                     ReleaseCapture();
@@ -1550,12 +2002,35 @@ using namespace std;
             }
 
             case WM_MOUSEMOVE: {
-                int mx = LOWORD(lp);
-                int my = HIWORD(lp);
+                int mx = (short)LOWORD(lp);
+                int my = (short)HIWORD(lp);
+                g_last_mouse_x = mx;
+                g_last_mouse_y = my;
                 bool need_redraw = false;
                 bool is_hand = false;
                 bool is_ibeam = false;
                 bool is_no = false;
+
+                if (g_orbit_dragging && g_orbit_scene_idx >= 0 && g_orbit_scene_idx < (int)g_scenes3d.size()) {
+                    Scene3DCamera& cam = g_scenes3d[g_orbit_scene_idx].camera;
+                    init_camera_orbit_if_needed(cam);
+                    int dx = mx - g_orbit_last_x;
+                    int dy = my - g_orbit_last_y;
+                    g_orbit_last_x = mx; g_orbit_last_y = my;
+                    if (g_orbit_drag_mode == 1) {
+                        cam.orbit_yaw -= (float)dx * 0.0085f;
+                        cam.orbit_pitch = max(-1.45f, min(1.45f, cam.orbit_pitch + (float)dy * 0.0085f));
+                        apply_camera_orbit_pos(cam);
+                    } else if (g_orbit_drag_mode == 2) {
+                        float sy = sinf(cam.orbit_yaw), cy = cosf(cam.orbit_yaw);
+                        float pan_s = cam.orbit_dist * 0.002f;
+                        cam.look.x += (-cy * (float)dx) * pan_s;
+                        cam.look.z += (sy * (float)dx) * pan_s;
+                        cam.look.y += ((float)dy) * pan_s;
+                        apply_camera_orbit_pos(cam);
+                    }
+                    need_redraw = true;
+                }
 
                 if (is_dragging_header_buttons) {
                     header_buttons_offset = drag_buttons_initial_offset + (mx - drag_buttons_start_x);
@@ -1568,9 +2043,7 @@ using namespace std;
                     if (elem.type == "slider" && elem.is_slider_dragging) {
                         float pct = max(0.0f, min(1.0f, (float)(mx - elem.x) / (float)elem.w));
                         elem.slider_val = elem.slider_min + pct * (elem.slider_max - elem.slider_min);
-                        if (elem.on_change_ip != 0 && g_vm_callback_runner) {
-                            g_vm_callback_runner(elem.on_change_ip);
-                        }
+                        fire_on_change(elem);
                         need_redraw = true;
                     }
                 }
@@ -1594,7 +2067,24 @@ using namespace std;
 
                 for (auto& elem : elements) {
                     if (!is_elem_visible(elem)) continue;
-                    bool inside = (mx >= elem.x && mx <= elem.x + elem.w && my >= elem.y && my <= elem.y + elem.h);
+                    bool inside = hit_test_ui_element(elem, mx, my);
+                    if (elem.hover_tilt_max > 0.01f) {
+                        if (inside) {
+                            float cx = elem.x + elem.w * 0.5f;
+                            float cy = elem.y + elem.h * 0.5f;
+                            float nx = max(-1.0f, min(1.0f, (mx - cx) / max(1.0f, elem.w * 0.5f)));
+                            float ny = max(-1.0f, min(1.0f, (my - cy) / max(1.0f, elem.h * 0.5f)));
+                            elem.target_tilt_x = -ny * elem.hover_tilt_max;
+                            elem.target_tilt_y = nx * elem.hover_tilt_max;
+                        } else {
+                            elem.target_tilt_x = 0.0f;
+                            elem.target_tilt_y = 0.0f;
+                        }
+                        if (fabsf(elem.target_tilt_x - elem.cur_tilt_x) > 0.02f || fabsf(elem.target_tilt_y - elem.cur_tilt_y) > 0.02f) {
+                            sync_render_timer(hwnd);
+                            need_redraw = true;
+                        }
+                    }
                     if (elem.is_hovered != inside) {
                         elem.is_hovered = inside;
                         need_redraw = true;
@@ -1641,8 +2131,10 @@ using namespace std;
                 SetForegroundWindow(hwnd);
                 SetWindowPos(hwnd, (window_is_topmost || window_z_index > 0) ? HWND_TOPMOST : HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
 
-                int mx = LOWORD(lp);
-                int my = HIWORD(lp);
+                int mx = (short)LOWORD(lp);
+                int my = (short)HIWORD(lp);
+                g_last_mouse_x = mx;
+                g_last_mouse_y = my;
 
                 // 1. Обработка шапки окна: системные кнопки и перетаскивание
                 if (is_modern_frameless && current_header_style != HeaderStyle::None && my < header_bar_height) {
@@ -1714,19 +2206,37 @@ using namespace std;
                 bool hit_button = false;
 
                 for (int i = (int)elements.size() - 1; i >= 0; --i) {
-                    auto& elem = elements[i];
-                    if (!is_elem_visible(elem)) continue;
-                    if (elem.is_disabled) continue;
+                    if (i >= (int)elements.size()) continue;
+                    if (!is_elem_visible(elements[i])) continue;
+                    if (elements[i].is_disabled) continue;
 
-                    if (mx >= elem.x && mx <= elem.x + elem.w && my >= elem.y && my <= elem.y + elem.h) {
-                        if (elem.type == "button") {
+                    if (hit_test_ui_element(elements[i], mx, my)) {
+                        if (elements[i].is_scene3d) {
                             hit_button = true;
-                            elem.is_pressed = true;
-                            if (elem.has_click_synth) {
-                                GrassAudio::synth_play(elem.click_synth_wave, elem.click_synth_freq, elem.click_synth_dur, elem.click_synth_vol);
-                            } else if (elem.has_click_sound_file) {
-                                GrassAudio::play_sound_effect(elem.click_sound_file);
-                            } else if (elem.click_sound) {
+                            int s3d_idx = elements[i].scene3d_index;
+                            if (s3d_idx >= 0 && s3d_idx < (int)g_scenes3d.size()) {
+                                if (g_scenes3d[s3d_idx].camera.orbit_enabled) {
+                                    g_orbit_dragging = true;
+                                    g_orbit_drag_mode = 1;
+                                    g_orbit_scene_idx = s3d_idx;
+                                    g_orbit_last_x = mx; g_orbit_last_y = my;
+                                    SetCapture(hwnd);
+                                }
+                            }
+                            UIElement elem_copy = elements[i];
+                            fire_on_click(elem_copy);
+                            InvalidateRect(hwnd, NULL, FALSE);
+                            break;
+                        }
+                        if (elements[i].type == "button") {
+                            hit_button = true;
+                            elements[i].is_pressed = true;
+                            UIElement elem_copy = elements[i];
+                            if (elem_copy.has_click_synth) {
+                                GrassAudio::synth_play(elem_copy.click_synth_wave, elem_copy.click_synth_freq, elem_copy.click_synth_dur, elem_copy.click_synth_vol);
+                            } else if (elem_copy.has_click_sound_file) {
+                                GrassAudio::play_sound_effect(elem_copy.click_sound_file);
+                            } else if (elem_copy.click_sound) {
                                 GrassAudio::tone(950, 12, 25);
                             } else if (g_default_btn_has_synth) {
                                 GrassAudio::synth_play(g_default_btn_synth_wave, g_default_btn_synth_freq, g_default_btn_synth_dur, g_default_btn_synth_vol);
@@ -1734,21 +2244,19 @@ using namespace std;
                                 GrassAudio::play_sound_effect(g_default_btn_sound_file);
                             }
 
-                            // Вызов обработчика клика виртуальной машины GrassGreen
-                            if (elem.on_click_ip != 0 && g_vm_callback_runner) {
-                                g_vm_callback_runner(elem.on_click_ip);
-                            }
+                            // Вызов обработчика клика виртуальной машины / нативного рантайма
+                            fire_on_click(elem_copy);
 
                             // Переключение вкладки (tab switch)
-                            if (elem.has_tab_switch && !elem.target_tab_name.empty()) {
-                                if (elem.click_sound) GrassAudio::tone(640, 20, 35);
-                                switch_tab(elem.target_tab_name);
+                            if (elem_copy.has_tab_switch && !elem_copy.target_tab_name.empty()) {
+                                if (elem_copy.click_sound) GrassAudio::tone(640, 20, 35);
+                                switch_tab(elem_copy.target_tab_name);
                                 InvalidateRect(hwnd, NULL, FALSE);
                                 return 0;
                             }
 
-                            if (elem.has_run_action && !elem.run_target.empty()) {
-                                std::string lower = elem.run_target;
+                            if (elem_copy.has_run_action && !elem_copy.run_target.empty()) {
+                                std::string lower = elem_copy.run_target;
                                 std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
                                 bool is_dangerous = (lower.find("powershell") != std::string::npos ||
                                                      lower.find("cmd.exe") != std::string::npos ||
@@ -1758,21 +2266,21 @@ using namespace std;
                                                      lower.find(".ps1") != std::string::npos ||
                                                      lower.find(".scr") != std::string::npos);
                                 if (!is_dangerous) {
-                                    ShellExecuteA(NULL, "open", elem.run_target.c_str(), NULL, NULL, SW_SHOWNORMAL);
+                                    ShellExecuteA(NULL, "open", elem_copy.run_target.c_str(), NULL, NULL, SW_SHOWNORMAL);
                                 }
                             }
-                            if (elem.has_switch_event && !elem.switch_target.empty()) {
-                                pending_switch_file = elem.switch_target;
+                            if (elem_copy.has_switch_event && !elem_copy.switch_target.empty()) {
+                                pending_switch_file = elem_copy.switch_target;
                                 PostMessage(hwnd, WM_CLOSE, 0, 0);
                                 return 0;
                             }
-                            if (elem.has_click_action) {
+                            if (elem_copy.has_click_action) {
                                 wstring transfer_text = L"";
-                                if (!elem.target_input_id.empty()) {
+                                if (!elem_copy.target_input_id.empty()) {
                                     for (auto& inp : elements) {
-                                        if (inp.id == elem.target_input_id && inp.type == "enter") {
+                                        if (inp.id == elem_copy.target_input_id && inp.type == "enter") {
                                             transfer_text = inp.text;
-                                            if (elem.trigger_clear_on_click) {
+                                            if (elem_copy.trigger_clear_on_click) {
                                                 inp.text.clear();
                                                 inp.caret_pos = 0;
                                                 input_values_utf8[inp.id] = "";
@@ -1781,9 +2289,9 @@ using namespace std;
                                         }
                                     }
                                 }
-                                if (!elem.target_label_id.empty() && !transfer_text.empty()) {
+                                if (!elem_copy.target_label_id.empty() && !transfer_text.empty()) {
                                     for (auto& lbl : elements) {
-                                        if (lbl.id == elem.target_label_id && lbl.type == "label") {
+                                        if (lbl.id == elem_copy.target_label_id && lbl.type == "label") {
                                             lbl.text = transfer_text;
                                             break;
                                         }
@@ -1792,47 +2300,46 @@ using namespace std;
                             }
                             InvalidateRect(hwnd, NULL, FALSE);
                             break;
-                        } else if (elem.type == "checkbox") {
-                            elem.is_checked = !elem.is_checked;
-                            if (elem.has_click_synth) {
-                                GrassAudio::synth_play(elem.click_synth_wave, elem.click_synth_freq, elem.click_synth_dur, elem.click_synth_vol);
-                            } else if (elem.has_click_sound_file) {
-                                GrassAudio::play_sound_effect(elem.click_sound_file);
-                            } else if (elem.click_sound) {
+                        } else if (elements[i].type == "checkbox") {
+                            elements[i].is_checked = !elements[i].is_checked;
+                            UIElement elem_copy = elements[i];
+                            if (elem_copy.has_click_synth) {
+                                GrassAudio::synth_play(elem_copy.click_synth_wave, elem_copy.click_synth_freq, elem_copy.click_synth_dur, elem_copy.click_synth_vol);
+                            } else if (elem_copy.has_click_sound_file) {
+                                GrassAudio::play_sound_effect(elem_copy.click_sound_file);
+                            } else if (elem_copy.click_sound) {
                                 GrassAudio::tone(800, 10, 20);
                             }
-                            if (elem.on_change_ip != 0 && g_vm_callback_runner) {
-                                g_vm_callback_runner(elem.on_change_ip);
-                            }
+                            fire_on_change(elem_copy);
                             InvalidateRect(hwnd, NULL, FALSE);
                             break;
-                        } else if (elem.type == "slider") {
+                        } else if (elements[i].type == "slider") {
+                            auto& elem = elements[i];
                             elem.is_slider_dragging = true;
                             SetCapture(hwnd);
-                            float pct = max(0.0f, min(1.0f, (float)(mx - elem.x) / (float)elem.w));
+                            float pct = max(0.0f, min(1.0f, (float)(mx - elem.x) / (float)max(1, elem.w)));
                             elem.slider_val = elem.slider_min + pct * (elem.slider_max - elem.slider_min);
-                            if (elem.has_click_synth) {
-                                GrassAudio::synth_play(elem.click_synth_wave, elem.click_synth_freq, elem.click_synth_dur, elem.click_synth_vol);
-                            } else if (elem.has_click_sound_file) {
-                                GrassAudio::play_sound_effect(elem.click_sound_file);
+                            UIElement elem_copy = elem;
+                            if (elem_copy.has_click_synth) {
+                                GrassAudio::synth_play(elem_copy.click_synth_wave, elem_copy.click_synth_freq, elem_copy.click_synth_dur, elem_copy.click_synth_vol);
+                            } else if (elem_copy.has_click_sound_file) {
+                                GrassAudio::play_sound_effect(elem_copy.click_sound_file);
                             }
-                            if (elem.on_change_ip != 0 && g_vm_callback_runner) {
-                                g_vm_callback_runner(elem.on_change_ip);
-                            }
+                            fire_on_change(elem_copy);
                             InvalidateRect(hwnd, NULL, FALSE);
                             break;
-                        } else if (elem.type == "list") {
+                        } else if (elements[i].type == "list") {
                             int item_h = 24;
-                            int clicked_idx = (my - elem.y - 4 + elem.list_scroll_y) / item_h;
-                            if (clicked_idx >= 0 && clicked_idx < (int)elem.list_items.size()) {
-                                elem.list_selected_idx = clicked_idx;
-                                if (elem.on_change_ip != 0 && g_vm_callback_runner) {
-                                    g_vm_callback_runner(elem.on_change_ip);
-                                }
+                            int clicked_idx = (my - elements[i].y - 4 + elements[i].list_scroll_y) / item_h;
+                            if (clicked_idx >= 0 && clicked_idx < (int)elements[i].list_items.size()) {
+                                elements[i].list_selected_idx = clicked_idx;
+                                UIElement elem_copy = elements[i];
+                                fire_on_change(elem_copy);
                                 InvalidateRect(hwnd, NULL, FALSE);
                             }
                             break;
-                        } else if (elem.type == "enter") {
+                        } else if (elements[i].type == "enter") {
+                            auto& elem = elements[i];
                             hit_input = true;
                             if (focused_elem_idx != i) {
                                 if (focused_elem_idx >= 0 && focused_elem_idx < (int)elements.size()) {
@@ -1870,6 +2377,10 @@ using namespace std;
             }
 
             case WM_LBUTTONUP: {
+                if (g_orbit_dragging) {
+                    g_orbit_dragging = false;
+                    ReleaseCapture();
+                }
                 if (is_dragging_header_buttons) {
                     is_dragging_header_buttons = false;
                     ReleaseCapture();
@@ -1890,8 +2401,22 @@ using namespace std;
                 GetCursorPos(&pt);
                 ScreenToClient(hwnd, &pt);
                 short zDelta = GET_WHEEL_DELTA_WPARAM(wp);
-                for (auto& elem : elements) {
-                    if (is_elem_visible(elem) && elem.type == "list" && pt.x >= elem.x && pt.x <= elem.x + elem.w && pt.y >= elem.y && pt.y <= elem.y + elem.h) {
+                for (int i = (int)elements.size() - 1; i >= 0; --i) {
+                    auto& elem = elements[i];
+                    if (!is_elem_visible(elem)) continue;
+                    if (elem.is_scene3d && elem.scene3d_index >= 0 && elem.scene3d_index < (int)g_scenes3d.size() &&
+                        hit_test_ui_element(elem, pt.x, pt.y)) {
+                        Scene3DCamera& cam = g_scenes3d[elem.scene3d_index].camera;
+                        if (cam.orbit_enabled) {
+                            init_camera_orbit_if_needed(cam);
+                            float factor = (zDelta > 0) ? 0.88f : 1.12f;
+                            cam.orbit_dist = max(0.8f, min(150.0f, cam.orbit_dist * factor));
+                            apply_camera_orbit_pos(cam);
+                            InvalidateRect(hwnd, NULL, FALSE);
+                            return 0;
+                        }
+                    }
+                    if (elem.type == "list" && hit_test_ui_element(elem, pt.x, pt.y)) {
                         elem.list_scroll_y = max(0, elem.list_scroll_y - (zDelta / 120) * 24);
                         InvalidateRect(hwnd, NULL, FALSE);
                         return 0;
@@ -1910,9 +2435,7 @@ using namespace std;
                                 elem.caret_pos--;
                                 caret_pulse_phase = 0.0f;
                                 if (!elem.id.empty()) input_values_utf8[elem.id] = wstring_to_utf8(elem.text);
-                                if (elem.on_change_ip != 0 && g_vm_callback_runner) {
-                                    g_vm_callback_runner(elem.on_change_ip);
-                                }
+                                fire_on_change(elem);
                                 InvalidateRect(hwnd, NULL, FALSE);
                             }
                         } else if (wp >= 32) {
@@ -1920,9 +2443,7 @@ using namespace std;
                             elem.caret_pos++;
                             caret_pulse_phase = 0.0f;
                             if (!elem.id.empty()) input_values_utf8[elem.id] = wstring_to_utf8(elem.text);
-                            if (elem.on_change_ip != 0 && g_vm_callback_runner) {
-                                g_vm_callback_runner(elem.on_change_ip);
-                            }
+                            fire_on_change(elem);
                             InvalidateRect(hwnd, NULL, FALSE);
                         }
                     }
@@ -1948,554 +2469,52 @@ using namespace std;
                 break;
             }
 
+            case WM_ENTERSIZEMOVE: {
+                sync_render_timer(hwnd);
+                return 0;
+            }
+
+            case WM_MOVING: {
+                if (g_current_renderer && g_current_renderer->is_gpu_accelerated() &&
+                    (window_blur.blur_radius > 0.01f || window_is_glass)) {
+                    invalidate_backdrop_cache();
+                }
+                return TRUE;
+            }
+
+            case WM_WINDOWPOSCHANGED: {
+                LRESULT res = DefWindowProcW(hwnd, uMsg, wp, lp);
+                WINDOWPOS* wpos = (WINDOWPOS*)lp;
+                if (wpos && g_current_renderer && g_current_renderer->is_gpu_accelerated() &&
+                    (window_blur.blur_radius > 0.01f || window_is_glass) &&
+                    !(wpos->flags & SWP_NOMOVE)) {
+                    invalidate_backdrop_cache();
+                }
+                return res;
+            }
+
+            case WM_MOVE: {
+                if (g_current_renderer && g_current_renderer->is_gpu_accelerated() &&
+                    (window_blur.blur_radius > 0.01f || window_is_glass)) {
+                    invalidate_backdrop_cache();
+                }
+                return 0;
+            }
+
+            case WM_EXITSIZEMOVE: {
+                if (g_current_renderer && g_current_renderer->is_gpu_accelerated() &&
+                    (window_blur.blur_radius > 0.01f || window_is_glass)) {
+                    invalidate_backdrop_cache();
+                    render_window_now(hwnd, NULL);
+                }
+                sync_render_timer(hwnd);
+                return 0;
+            }
+
             case WM_PAINT: {
                 PAINTSTRUCT ps;
                 HDC hdc = BeginPaint(hwnd, &ps);
-
-                RECT cr;
-                GetClientRect(hwnd, &cr);
-                int cw = cr.right - cr.left;
-                int ch = cr.bottom - cr.top;
-
-                HDC memDC = CreateCompatibleDC(hdc);
-                BITMAPINFO bmi = {};
-                bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-                bmi.bmiHeader.biWidth = cw;
-                bmi.bmiHeader.biHeight = -ch;
-                bmi.bmiHeader.biPlanes = 1;
-                bmi.bmiHeader.biBitCount = 32;
-                bmi.bmiHeader.biCompression = DIB_RGB_COLORS;
-
-                void* pVirtualPixels = NULL;
-                HBITMAP hBitmap = CreateDIBSection(memDC, &bmi, DIB_RGB_COLORS, &pVirtualPixels, NULL, 0);
-                HBITMAP hOldBitmap = (HBITMAP)SelectObject(memDC, hBitmap);
-
-                {
-                    Graphics graphics(memDC);
-                    graphics.SetSmoothingMode(SmoothingMode::SmoothingModeHighQuality);
-                    graphics.SetTextRenderingHint(TextRenderingHint::TextRenderingHintClearTypeGridFit);
-                    graphics.SetInterpolationMode(InterpolationMode::InterpolationModeHighQualityBicubic);
-                    graphics.SetPixelOffsetMode(PixelOffsetMode::PixelOffsetModeHighQuality);
-
-                    GraphicsPath winPath;
-                    if (app_border_radius > 0) {
-                        MakeRoundedRectPath(winPath, 0, 0, (REAL)cw, (REAL)ch, (REAL)app_border_radius);
-                        graphics.SetClip(&winPath);
-                    }
-
-                    // 1. Отрисовка фонового холста
-                    if (pBgImage && pBgImage->GetLastStatus() == Ok) {
-                        graphics.DrawImage(pBgImage, 0, 0, cw, ch);
-                    } else {
-                        RectF bgRect(0, 0, (REAL)cw, (REAL)ch);
-                        Color topBg(255, min(255, GetRValue(bg_color) + 5), min(255, GetGValue(bg_color) + 5), min(255, GetBValue(bg_color) + 6));
-                        Color botBg(255, GetRValue(bg_color), GetGValue(bg_color), GetBValue(bg_color));
-                        LinearGradientBrush bgGrad(bgRect, topBg, botBg, 90.0f);
-                        graphics.FillRectangle(&bgGrad, bgRect);
-                    }
-
-                    // 2. Отрисовка живых частиц (Particle Engine)
-                    if (particles_active && !g_particles.empty()) {
-                        for (const auto& p : g_particles) {
-                            BYTE pa = (BYTE)max(0.0f, min(255.0f, p.alpha));
-                            SolidBrush pBrush(Color(pa, GetRValue(particle_color), GetGValue(particle_color), GetBValue(particle_color)));
-                            graphics.FillEllipse(&pBrush, p.x - p.size * 0.5f, p.y - p.size * 0.5f, p.size, p.size);
-                        }
-                    }
-
-                    // 3. Отрисовка кастомной шапки окна (VD+ Header System)
-                    if (is_modern_frameless && current_header_style != HeaderStyle::None) {
-                        REAL hH = (REAL)header_bar_height;
-                        RectF hRect(0, 0, (REAL)cw, hH);
-
-                        if (current_header_style == HeaderStyle::Emerald) {
-                            Color c1(255, 6, 78, 59);  // #064e3b
-                            Color c2(255, 2, 44, 34);  // #022c22
-                            LinearGradientBrush emGrad(hRect, c1, c2, 90.0f);
-                            graphics.FillRectangle(&emGrad, hRect);
-                        } else if (current_header_style == HeaderStyle::Glass) {
-                            // Настоящий CSS Glassmorphism: акриловый градиент + верхний зеркальный блик
-                            Color gTop(220, 30, 41, 59); // Slate 800
-                            Color gBot(190, 15, 23, 42); // Slate 900
-                            LinearGradientBrush glassGrad(hRect, gTop, gBot, 90.0f);
-                            graphics.FillRectangle(&glassGrad, hRect);
-
-                            // Зеркальный блик сверху шапки
-                            Pen glassSpec(Color(70, 255, 255, 255), 1.0f);
-                            graphics.DrawLine(&glassSpec, 0.0f, 1.0f, (REAL)cw, 1.0f);
-                        } else {
-                            // Modern / Dots
-                            Color hCol = has_custom_header_color ?
-                                Color(255, GetRValue(header_bg_color), GetGValue(header_bg_color), GetBValue(header_bg_color)) :
-                                Color(255, 15, 23, 42);
-                            SolidBrush headerBrush(hCol);
-                            graphics.FillRectangle(&headerBrush, hRect);
-                        }
-
-                        // Разделительная полоса под шапкой
-                        Pen divPen(Color(160, 39, 39, 42), 1.0f);
-                        graphics.DrawLine(&divPen, 0.0f, hH, (REAL)cw, hH);
-
-                        FontFamily hFontFam(L"Segoe UI");
-                        Gdiplus::Font hFont(&hFontFam, 12, FontStyleBold, UnitPixel);
-                        RectF layoutRect(0, 0, 10000.0f, (REAL)header_bar_height);
-                        RectF titleBounds;
-                        StringFormat sfmt(StringFormat::GenericTypographic());
-                        graphics.MeasureString(window_title.c_str(), -1, &hFont, layoutRect, &sfmt, &titleBounds);
-
-                        HeaderLayout hl = compute_header_layout(cw, titleBounds.Width);
-
-                        POINT cursorPt;
-                        GetCursorPos(&cursorPt);
-                        ScreenToClient(hwnd, &cursorPt);
-
-                        if (current_header_style == HeaderStyle::Dots || current_header_style == HeaderStyle::Minimal) {
-                            // ── СТИЛЬ DOTS / MAC: 3 цветные круглые точки ──
-                            int dotY = (header_bar_height - 12) / 2;
-                            bool closeHover = (cursorPt.y >= dotY - 2 && cursorPt.y <= dotY + 14 && cursorPt.x >= hl.dot_red_x - 2 && cursorPt.x <= hl.dot_red_x + 14);
-                            bool minHover   = (cursorPt.y >= dotY - 2 && cursorPt.y <= dotY + 14 && cursorPt.x >= hl.dot_yel_x - 2 && cursorPt.x <= hl.dot_yel_x + 14);
-                            bool maxHover   = (cursorPt.y >= dotY - 2 && cursorPt.y <= dotY + 14 && cursorPt.x >= hl.dot_grn_x - 2 && cursorPt.x <= hl.dot_grn_x + 14);
-
-                            SolidBrush redDot(closeHover ? Color(255, 248, 113, 113) : Color(255, 239, 68, 68));   // #ef4444
-                            SolidBrush yelDot(minHover ? Color(255, 251, 191, 36) : Color(255, 245, 158, 11));    // #f59e0b
-                            SolidBrush grnDot(maxHover ? Color(255, 52, 211, 153) : Color(255, 16, 185, 129));    // #10b981
-
-                            graphics.FillEllipse(&redDot, hl.dot_red_x, dotY, 12, 12);
-                            graphics.FillEllipse(&yelDot, hl.dot_yel_x, dotY, 12, 12);
-                            graphics.FillEllipse(&grnDot, hl.dot_grn_x, dotY, 12, 12);
-
-                            // Символы внутри точек при наведении (как в macOS)
-                            if (closeHover) {
-                                Pen symPen(Color(180, 0, 0, 0), 1.2f);
-                                graphics.DrawLine(&symPen, (REAL)hl.dot_red_x + 3.0f, (REAL)dotY + 3.0f, (REAL)hl.dot_red_x + 9.0f, (REAL)dotY + 9.0f);
-                                graphics.DrawLine(&symPen, (REAL)hl.dot_red_x + 9.0f, (REAL)dotY + 3.0f, (REAL)hl.dot_red_x + 3.0f, (REAL)dotY + 9.0f);
-                            }
-                            if (minHover) {
-                                Pen symPen(Color(180, 0, 0, 0), 1.2f);
-                                graphics.DrawLine(&symPen, (REAL)hl.dot_yel_x + 3.0f, (REAL)dotY + 6.0f, (REAL)hl.dot_yel_x + 9.0f, (REAL)dotY + 6.0f);
-                            }
-                            if (maxHover) {
-                                Pen symPen(Color(180, 0, 0, 0), 1.2f);
-                                if (IsZoomed(hwnd)) {
-                                    graphics.DrawLine(&symPen, (REAL)hl.dot_grn_x + 3.0f, (REAL)dotY + 6.0f, (REAL)hl.dot_grn_x + 9.0f, (REAL)dotY + 6.0f);
-                                } else {
-                                    graphics.DrawLine(&symPen, (REAL)hl.dot_grn_x + 3.0f, (REAL)dotY + 6.0f, (REAL)hl.dot_grn_x + 9.0f, (REAL)dotY + 6.0f);
-                                    graphics.DrawLine(&symPen, (REAL)hl.dot_grn_x + 6.0f, (REAL)dotY + 3.0f, (REAL)hl.dot_grn_x + 6.0f, (REAL)dotY + 9.0f);
-                                }
-                            }
-
-                            SolidBrush hTxtBrush(Color(255, GetRValue(header_txt_color), GetGValue(header_txt_color), GetBValue(header_txt_color)));
-                            graphics.DrawString(window_title.c_str(), -1, &hFont, PointF(hl.title_x, (REAL)((header_bar_height - 16) / 2)), &hTxtBrush);
-                        } else {
-                            // ── СТИЛЬ MODERN / EMERALD / GLASS: изумрудный логотип + стильные кнопки ──
-                            if (hl.resolved_pos == "right") {
-                                SolidBrush dotBrush(Color(255, 34, 197, 94));
-                                graphics.FillEllipse(&dotBrush, 16, (header_bar_height - 9) / 2, 9, 9);
-                            }
-
-                            SolidBrush hTxtBrush(Color(255, GetRValue(header_txt_color), GetGValue(header_txt_color), GetBValue(header_txt_color)));
-                            graphics.DrawString(window_title.c_str(), -1, &hFont, PointF(hl.title_x, (REAL)((header_bar_height - 16) / 2)), &hTxtBrush);
-
-                            if (header_buttons_mode != "none") {
-                                REAL minMidY = (REAL)(header_bar_height / 2);
-
-                                // Кнопка Свернуть [-]
-                                bool minHov = (cursorPt.y >= hl.btn_y && cursorPt.y <= hl.btn_y + hl.btn_h && cursorPt.x >= hl.min_btn_x && cursorPt.x <= hl.min_btn_x + hl.btn_size_w);
-                                if (minHov) {
-                                    GraphicsPath minP;
-                                    MakeRoundedRectPath(minP, (REAL)hl.min_btn_x, (REAL)hl.btn_y, (REAL)hl.btn_size_w, (REAL)hl.btn_h, 6.0f);
-                                    SolidBrush hMin(Color(60, 255, 255, 255));
-                                    graphics.FillPath(&hMin, &minP);
-                                }
-                                Pen ctrlPen(minHov ? Color(255, 255, 255, 255) : Color(255, 161, 161, 170), 2.0f);
-                                graphics.DrawLine(&ctrlPen, (REAL)hl.min_btn_x + 11.0f, minMidY, (REAL)hl.min_btn_x + 25.0f, minMidY);
-
-                                // Кнопка Развернуть [□]
-                                bool maxHov = (cursorPt.y >= hl.btn_y && cursorPt.y <= hl.btn_y + hl.btn_h && cursorPt.x >= hl.max_btn_x && cursorPt.x <= hl.max_btn_x + hl.btn_size_w);
-                                if (maxHov) {
-                                    GraphicsPath maxP;
-                                    MakeRoundedRectPath(maxP, (REAL)hl.max_btn_x, (REAL)hl.btn_y, (REAL)hl.btn_size_w, (REAL)hl.btn_h, 6.0f);
-                                    SolidBrush hMax(Color(60, 255, 255, 255));
-                                    graphics.FillPath(&hMax, &maxP);
-                                }
-                                Pen maxPen(maxHov ? Color(255, 255, 255, 255) : Color(255, 161, 161, 170), 1.5f);
-                                REAL maxMidX = (REAL)hl.max_btn_x + (REAL)hl.btn_size_w / 2.0f;
-                                if (IsZoomed(hwnd)) {
-                                    graphics.DrawRectangle(&maxPen, maxMidX - 4.0f, minMidY - 6.0f, 9.0f, 9.0f);
-                                    graphics.DrawRectangle(&maxPen, maxMidX - 6.0f, minMidY - 4.0f, 9.0f, 9.0f);
-                                } else {
-                                    graphics.DrawRectangle(&maxPen, maxMidX - 5.0f, minMidY - 5.0f, 10.0f, 10.0f);
-                                }
-
-                                // Кнопка Закрыть [X]
-                                bool closeHov = (cursorPt.y >= hl.btn_y && cursorPt.y <= hl.btn_y + hl.btn_h && cursorPt.x >= hl.cls_btn_x && cursorPt.x <= hl.cls_btn_x + hl.btn_size_w);
-                                if (closeHov) {
-                                    GraphicsPath clsP;
-                                    MakeRoundedRectPath(clsP, (REAL)hl.cls_btn_x, (REAL)hl.btn_y, (REAL)hl.btn_size_w, (REAL)hl.btn_h, 6.0f);
-                                    SolidBrush hClose(Color(230, 239, 68, 68)); // Red 500
-                                    graphics.FillPath(&hClose, &clsP);
-                                }
-                                Pen clsPen(closeHov ? Color(255, 255, 255, 255) : Color(255, 161, 161, 170), 2.0f);
-                                REAL cMidX = (REAL)hl.cls_btn_x + (REAL)hl.btn_size_w / 2.0f;
-                                graphics.DrawLine(&clsPen, cMidX - 5.0f, minMidY - 5.0f, cMidX + 5.0f, minMidY + 5.0f);
-                                graphics.DrawLine(&clsPen, cMidX + 5.0f, minMidY - 5.0f, cMidX - 5.0f, minMidY + 5.0f);
-                            }
-                        }
-                    }
-
-                    // 4. Отрисовка элементов активной вкладки через композитор VD+
-                    for (auto& elem : elements) {
-                        // Фильтр вкладок (Tabs System): постоянный каркас или текущая вкладка
-                        if (!is_elem_visible(elem)) {
-                            continue;
-                        }
-
-                        REAL ex = (REAL)elem.x;
-                        REAL ey = (REAL)elem.y;
-                        REAL ew = (REAL)elem.w;
-                        REAL eh = (REAL)elem.h;
-                        REAL er = (REAL)elem.radius;
-
-                        // Динамическая анимация пульсации (pulse)
-                        if (elem.animated && elem.anim_type == "pulse") {
-                            float pScale = 1.0f + 0.03f * sinf(elem.pulse_phase);
-                            REAL oldW = ew, oldH = eh;
-                            ew *= pScale; eh *= pScale;
-                            ex -= (ew - oldW) * 0.5f;
-                            ey -= (eh - oldH) * 0.5f;
-                        }
-
-                        if (elem.has_shadow) {
-                            DrawVDSoftShadow(graphics, ex, ey, ew, eh, er, elem.shadow_blur, elem.shadow_color);
-                        }
-
-                        if (elem.has_glow || (elem.animated && elem.anim_type == "glow")) {
-                            int gRad = elem.glow_radius;
-                            if (elem.animated && elem.anim_type == "glow") {
-                                gRad = (int)(elem.glow_radius * (0.8f + 0.4f * sinf(elem.pulse_phase)));
-                            }
-                            DrawVDGlow(graphics, ex, ey, ew, eh, er, gRad, elem.glow_color);
-                        }
-
-                        GraphicsPath path;
-                        MakeRoundedRectPath(path, ex, ey, ew, eh, er);
-
-                        if (elem.type == "button") {
-                            RectF bRect(ex, ey, ew, eh);
-                            Color c1, c2;
-                            if (elem.has_gradient) {
-                                c1 = Color(255, GetRValue(elem.grad_color1), GetGValue(elem.grad_color1), GetBValue(elem.grad_color1));
-                                c2 = Color(255, GetRValue(elem.grad_color2), GetGValue(elem.grad_color2), GetBValue(elem.grad_color2));
-                            } else if (elem.has_custom_btn_color) {
-                                c1 = Color(255, GetRValue(elem.btn_color), GetGValue(elem.btn_color), GetBValue(elem.btn_color));
-                                c2 = Color(255, max(0, GetRValue(elem.btn_color) - 20), max(0, GetGValue(elem.btn_color) - 20), max(0, GetBValue(elem.btn_color) - 20));
-                            } else {
-                                c1 = Color(255, 34, 197, 94);
-                                c2 = Color(255, 22, 163, 74);
-                            }
-
-                            if (elem.is_hovered) {
-                                if (elem.has_hover_color) {
-                                    c1 = Color(255, GetRValue(elem.hover_color), GetGValue(elem.hover_color), GetBValue(elem.hover_color));
-                                    c2 = Color(255, max(0, GetRValue(elem.hover_color) - 15), max(0, GetGValue(elem.hover_color) - 15), max(0, GetBValue(elem.hover_color) - 15));
-                                } else {
-                                    c1 = Color(255, min(255, c1.GetR() + 25), min(255, c1.GetG() + 25), min(255, c1.GetB() + 25));
-                                    c2 = Color(255, min(255, c2.GetR() + 25), min(255, c2.GetG() + 25), min(255, c2.GetB() + 25));
-                                }
-                                DrawVDGlow(graphics, ex, ey, ew, eh, er, 6, RGB(34, 197, 94));
-                            }
-
-                            if (elem.is_pressed) {
-                                if (elem.has_active_color) {
-                                    c1 = Color(255, GetRValue(elem.active_color), GetGValue(elem.active_color), GetBValue(elem.active_color));
-                                    c2 = c1;
-                                } else {
-                                    c1 = Color(255, max(0, c1.GetR() - 30), max(0, c1.GetG() - 30), max(0, c1.GetB() - 30));
-                                    c2 = Color(255, max(0, c2.GetR() - 30), max(0, c2.GetG() - 30), max(0, c2.GetB() - 30));
-                                }
-                            }
-
-                            LinearGradientBrush btnBrush(bRect, c1, c2, elem.grad_angle);
-                            graphics.FillPath(&btnBrush, &path);
-
-                            REAL bWidth = (REAL)max(1, elem.border_width);
-                            Color bColor = elem.has_border ?
-                                Color(255, GetRValue(elem.border_color), GetGValue(elem.border_color), GetBValue(elem.border_color)) :
-                                (elem.is_hovered ? Color(90, 255, 255, 255) : Color(25, 255, 255, 255));
-                            DrawSmoothRoundedBorder(graphics, ex, ey, ew, eh, er, bWidth, bColor);
-
-                            FontFamily fontFamily(elem.f_style.c_str());
-                            Gdiplus::Font font(&fontFamily, (REAL)elem.f_size, elem.font_bold ? FontStyleBold : FontStyleRegular, UnitPixel);
-                            SolidBrush textBrush(Color(255, GetRValue(elem.txt_color), GetGValue(elem.txt_color), GetBValue(elem.txt_color)));
-                            StringFormat format;
-                            format.SetAlignment(StringAlignmentCenter);
-                            format.SetLineAlignment(StringAlignmentCenter);
-                            RectF textRect(ex + (REAL)elem.pad, ey + (elem.is_pressed ? 1.0f : 0.0f), ew - (REAL)(elem.pad * 2), eh);
-                            graphics.DrawString(elem.text.c_str(), -1, &font, textRect, &format, &textBrush);
-                        }
-                        else if (elem.type == "enter") {
-                            SolidBrush inputBg(Color(255, 24, 24, 27));
-                            graphics.FillPath(&inputBg, &path);
-
-                            REAL bWidth = elem.is_focused ? 2.0f : (REAL)max(1, elem.border_width);
-                            Color inBorder = elem.is_focused ? Color(255, 34, 197, 94) :
-                                (elem.has_border ? Color(255, GetRValue(elem.border_color), GetGValue(elem.border_color), GetBValue(elem.border_color)) : Color(255, 63, 63, 70));
-                            DrawSmoothRoundedBorder(graphics, ex, ey, ew, eh, er, bWidth, inBorder);
-
-                            if (elem.is_focused) {
-                                DrawVDGlow(graphics, ex, ey, ew, eh, er, 4, RGB(34, 197, 94));
-                            }
-
-                            FontFamily fontFamily(elem.f_style.c_str());
-                            Gdiplus::Font font(&fontFamily, (REAL)elem.f_size, elem.font_bold ? FontStyleBold : FontStyleRegular, UnitPixel);
-
-                            REAL padX = (REAL)max(10, elem.pad);
-                            REAL textX = ex + padX;
-                            REAL textY = ey + (eh - (REAL)elem.f_size) / 2.0f - 1.0f;
-
-                            // ── СТРОГАЯ ТИПОГРАФИЧЕСКАЯ СИНХРОНИЗАЦИЯ ТЕКСТА И КАРЕТКИ ──
-                            StringFormat sfmt(StringFormat::GenericTypographic());
-                            sfmt.SetFormatFlags(sfmt.GetFormatFlags() | StringFormatFlagsMeasureTrailingSpaces | StringFormatFlagsNoFitBlackBox);
-
-                            if (elem.text.empty() && !elem.placeholder.empty()) {
-                                SolidBrush phBrush(Color(255, GetRValue(elem.placeholder_color), GetGValue(elem.placeholder_color), GetBValue(elem.placeholder_color)));
-                                graphics.DrawString(elem.placeholder.c_str(), -1, &font, PointF(textX, textY), &sfmt, &phBrush);
-                            } else if (!elem.text.empty()) {
-                                SolidBrush valBrush(Color(255, GetRValue(elem.txt_color), GetGValue(elem.txt_color), GetBValue(elem.txt_color)));
-                                graphics.DrawString(elem.text.c_str(), -1, &font, PointF(textX, textY), &sfmt, &valBrush);
-                            }
-
-                            // ── ПЛАВНАЯ НЕОНОВАЯ ДЫШАЩАЯ КАРЕТКА (НЕ НАЛЕЗАЕТ НА БУКВЫ) ──
-                            if (elem.is_focused) {
-                                REAL caretX = textX;
-                                if (elem.caret_pos > 0 && !elem.text.empty()) {
-                                    wstring prefix = elem.text.substr(0, elem.caret_pos);
-                                    RectF layoutRect(0, 0, 10000.0f, eh);
-                                    RectF boundingBox;
-                                    graphics.MeasureString(prefix.c_str(), -1, &font, layoutRect, &sfmt, &boundingBox);
-                                    caretX += boundingBox.Width + 2.0f; // 2px аккуратный отступ вправо от буквы
-                                } else {
-                                    caretX += 1.0f;
-                                }
-
-                                float pulse = (sinf(caret_pulse_phase) * 0.5f + 0.5f);
-                                BYTE caret_a = (BYTE)(80 + 175 * pulse);
-
-                                // Неоновое микросвечение курсора
-                                Pen caretGlow(Color((BYTE)(caret_a / 4), 34, 197, 94), 4.0f);
-                                graphics.DrawLine(&caretGlow, caretX, textY, caretX, textY + (REAL)elem.f_size + 2.0f);
-
-                                Pen caretPen(Color(caret_a, 34, 197, 94), 2.0f);
-                                graphics.DrawLine(&caretPen, caretX, textY, caretX, textY + (REAL)elem.f_size + 2.0f);
-                            }
-                        }
-                        else if (elem.type == "label" || elem.type == "clock") {
-                            BYTE a = elem.is_glass ? 140 : (BYTE)elem.alpha;
-                            if (elem.has_custom_btn_color || elem.is_glass || elem.radius > 0) {
-                                Color cardBg = elem.is_glass ?
-                                    Color(90, GetRValue(elem.btn_color), GetGValue(elem.btn_color), GetBValue(elem.btn_color)) :
-                                    Color(220, GetRValue(elem.btn_color), GetGValue(elem.btn_color), GetBValue(elem.btn_color));
-                                SolidBrush cardBrush(cardBg);
-                                graphics.FillPath(&cardBrush, &path);
-
-                                if (elem.has_border || elem.border_width > 0) {
-                                    Color cardBorder = elem.has_border ?
-                                        Color(255, GetRValue(elem.border_color), GetGValue(elem.border_color), GetBValue(elem.border_color)) :
-                                        Color(elem.is_glass ? 70 : 180, 39, 39, 42);
-                                    DrawSmoothRoundedBorder(graphics, ex, ey, ew, eh, er, (REAL)max(1, elem.border_width), cardBorder);
-                                }
-                            }
-
-                            FontFamily fontFamily(elem.f_style.c_str());
-                            Gdiplus::Font font(&fontFamily, (REAL)elem.f_size, elem.font_bold ? FontStyleBold : FontStyleRegular, UnitPixel);
-                            SolidBrush textBrush(Color(a, GetRValue(elem.txt_color), GetGValue(elem.txt_color), GetBValue(elem.txt_color)));
-
-                            StringFormat format;
-                            if (elem.align == 1) format.SetAlignment(StringAlignmentCenter);
-                            else if (elem.align == 3) format.SetAlignment(StringAlignmentFar);
-                            else format.SetAlignment(StringAlignmentNear);
-                            format.SetLineAlignment(StringAlignmentCenter);
-
-                            RectF rectF(ex + (REAL)elem.pad, ey, ew - (REAL)(elem.pad * 2), eh);
-                            graphics.DrawString(elem.text.c_str(), -1, &font, rectF, &format, &textBrush);
-                        }
-                        else if (elem.type == "progress") {
-                            // Фоновый трек
-                            SolidBrush progBg(Color(255, 24, 24, 27));
-                            graphics.FillPath(&progBg, &path);
-
-                            // Заполненная часть с градиентом
-                            double pVal = max(0.0, min(100.0, elem.progress_val));
-                            REAL fill_w = ew * (REAL)(pVal / 100.0);
-                            if (fill_w > 2.0f) {
-                                GraphicsPath fillPath;
-                                MakeRoundedRectPath(fillPath, ex, ey, fill_w, eh, er);
-                                if (elem.has_gradient) {
-                                    Color c1(255, GetRValue(elem.grad_color1), GetGValue(elem.grad_color1), GetBValue(elem.grad_color1));
-                                    Color c2(255, GetRValue(elem.grad_color2), GetGValue(elem.grad_color2), GetBValue(elem.grad_color2));
-                                    LinearGradientBrush fillBrush(RectF(ex, ey, fill_w, eh), c1, c2, elem.grad_angle);
-                                    graphics.FillPath(&fillBrush, &fillPath);
-                                } else {
-                                    Color c1(255, 34, 197, 94);
-                                    Color c2(255, 22, 163, 74);
-                                    LinearGradientBrush fillBrush(RectF(ex, ey, fill_w, eh), c1, c2, 90.0f);
-                                    graphics.FillPath(&fillBrush, &fillPath);
-                                }
-                            }
-
-                            // Рамка прогресс-бара
-                            Color inBorder = elem.has_border ?
-                                Color(255, GetRValue(elem.border_color), GetGValue(elem.border_color), GetBValue(elem.border_color)) : Color(255, 63, 63, 70);
-                            DrawSmoothRoundedBorder(graphics, ex, ey, ew, eh, er, (REAL)max(1, elem.border_width), inBorder);
-
-                            // Текст процентов внутри
-                            wstring pText = elem.text.empty() ? (to_wstring((int)pVal) + L"%") : elem.text;
-                            FontFamily fontFamily(elem.f_style.c_str());
-                            Gdiplus::Font font(&fontFamily, (REAL)elem.f_size, FontStyleBold, UnitPixel);
-                            SolidBrush textBrush(Color(255, GetRValue(elem.txt_color), GetGValue(elem.txt_color), GetBValue(elem.txt_color)));
-                            StringFormat format;
-                            format.SetAlignment(StringAlignmentCenter);
-                            format.SetLineAlignment(StringAlignmentCenter);
-                            graphics.DrawString(pText.c_str(), -1, &font, RectF(ex, ey, ew, eh), &format, &textBrush);
-                        }
-                        else if (elem.type == "slider") {
-                            REAL track_y = ey + eh / 2.0f;
-                            REAL track_h = 6.0f;
-                            GraphicsPath trackPath;
-                            MakeRoundedRectPath(trackPath, ex, track_y - track_h / 2.0f, ew, track_h, 3.0f);
-                            SolidBrush trackBg(Color(255, 39, 39, 42));
-                            graphics.FillPath(&trackBg, &trackPath);
-
-                            float pct = (elem.slider_max > elem.slider_min) ? (float)((elem.slider_val - elem.slider_min) / (elem.slider_max - elem.slider_min)) : 0.0f;
-                            pct = max(0.0f, min(1.0f, pct));
-                            REAL fill_w = ew * pct;
-                            if (fill_w > 1.0f) {
-                                GraphicsPath fillTrack;
-                                MakeRoundedRectPath(fillTrack, ex, track_y - track_h / 2.0f, fill_w, track_h, 3.0f);
-                                SolidBrush fillBrush(Color(255, 34, 197, 94));
-                                graphics.FillPath(&fillBrush, &fillTrack);
-                            }
-
-                            // Ползунок (кружок)
-                            REAL thumb_r = 9.0f;
-                            REAL thumb_x = ex + fill_w;
-                            SolidBrush thumbBrush(Color(255, 244, 244, 245));
-                            graphics.FillEllipse(&thumbBrush, thumb_x - thumb_r, track_y - thumb_r, thumb_r * 2.0f, thumb_r * 2.0f);
-                            Pen thumbPen(Color(255, 34, 197, 94), 2.0f);
-                            graphics.DrawEllipse(&thumbPen, thumb_x - thumb_r, track_y - thumb_r, thumb_r * 2.0f, thumb_r * 2.0f);
-                        }
-                        else if (elem.type == "checkbox") {
-                            REAL box_sz = 18.0f;
-                            REAL box_x = ex;
-                            REAL box_y = ey + (eh - box_sz) / 2.0f;
-                            GraphicsPath boxPath;
-                            MakeRoundedRectPath(boxPath, box_x, box_y, box_sz, box_sz, 4.0f);
-                            SolidBrush boxBg(elem.is_checked ? Color(255, 22, 163, 74) : Color(255, 24, 24, 27));
-                            graphics.FillPath(&boxBg, &boxPath);
-                            Pen boxPen(elem.is_checked ? Color(255, 34, 197, 94) : Color(255, 63, 63, 70), 1.5f);
-                            graphics.DrawPath(&boxPen, &boxPath);
-
-                            if (elem.is_checked) {
-                                Pen checkPen(Color(255, 255, 255, 255), 2.2f);
-                                graphics.DrawLine(&checkPen, box_x + 3.5f, box_y + 9.0f, box_x + 7.5f, box_y + 13.5f);
-                                graphics.DrawLine(&checkPen, box_x + 7.5f, box_y + 13.5f, box_x + 14.5f, box_y + 4.5f);
-                            }
-
-                            FontFamily fontFamily(elem.f_style.c_str());
-                            Gdiplus::Font font(&fontFamily, (REAL)elem.f_size, FontStyleRegular, UnitPixel);
-                            SolidBrush textBrush(Color(255, GetRValue(elem.txt_color), GetGValue(elem.txt_color), GetBValue(elem.txt_color)));
-                            StringFormat sfmt;
-                            sfmt.SetLineAlignment(StringAlignmentCenter);
-                            RectF txtRect(ex + box_sz + 8.0f, ey, ew - box_sz - 8.0f, eh);
-                            graphics.DrawString(elem.text.c_str(), -1, &font, txtRect, &sfmt, &textBrush);
-                        }
-                        else if (elem.type == "list") {
-                            SolidBrush listBg(Color(255, 18, 18, 22));
-                            graphics.FillPath(&listBg, &path);
-                            DrawSmoothRoundedBorder(graphics, ex, ey, ew, eh, er, 1.0f, Color(255, 39, 39, 42));
-
-                            graphics.SetClip(&path);
-                            int item_h = 24;
-                            FontFamily fontFamily(elem.f_style.c_str());
-                            Gdiplus::Font font(&fontFamily, (REAL)elem.f_size, FontStyleRegular, UnitPixel);
-
-                            for (size_t li = 0; li < elem.list_items.size(); ++li) {
-                                REAL iy = ey + 4.0f + (REAL)(li * item_h) - (REAL)elem.list_scroll_y;
-                                if (iy + item_h < ey || iy > ey + eh) continue;
-                                bool is_sel = ((int)li == elem.list_selected_idx);
-                                if (is_sel) {
-                                    SolidBrush selBrush(Color(255, 22, 101, 52));
-                                    graphics.FillRectangle(&selBrush, ex + 4.0f, iy, ew - 8.0f, (REAL)item_h);
-                                }
-                                SolidBrush itmBrush(is_sel ? Color(255, 255, 255, 255) : Color(255, 212, 212, 216));
-                                StringFormat sfmt;
-                                sfmt.SetLineAlignment(StringAlignmentCenter);
-                                RectF itmRect(ex + 10.0f, iy, ew - 20.0f, (REAL)item_h);
-                                graphics.DrawString(elem.list_items[li].c_str(), -1, &font, itmRect, &sfmt, &itmBrush);
-                            }
-                            graphics.ResetClip();
-                        }
-                        else if (elem.type == "icon" || elem.type == "svg") {
-                            if (!elem.media_path.empty()) {
-                                wstring ext = elem.media_path.substr(elem.media_path.find_last_of(L".") + 1);
-                                transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
-                                if (ext == L"svg") {
-                                    RenderSVG(graphics, elem.media_path, ex, ey, ew, eh);
-                                } else {
-                                    Image img(elem.media_path.c_str());
-                                    if (img.GetLastStatus() == Ok) {
-                                        graphics.DrawImage(&img, ex, ey, ew, eh);
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // 5. Отрисовка кастомной внешней рамки окна
-                    if (win_border_width > 0) {
-                        graphics.ResetClip();
-                        Color wbColor(255, GetRValue(win_border_color), GetGValue(win_border_color), GetBValue(win_border_color));
-                        DrawSmoothRoundedBorder(graphics, 0, 0, (REAL)cw, (REAL)ch, (REAL)app_border_radius, (REAL)win_border_width, wbColor);
-                    }
-
-                    // 6. Отрисовка всплывающей подсказки (Tooltip)
-                    if (!g_hovered_tooltip.empty()) {
-                        graphics.ResetClip();
-                        FontFamily ttFamily(L"Segoe UI");
-                        Gdiplus::Font ttFont(&ttFamily, 12.0f, FontStyleRegular, UnitPixel);
-                        RectF layoutRect(0, 0, 300.0f, 100.0f);
-                        RectF boundRect;
-                        graphics.MeasureString(g_hovered_tooltip.c_str(), -1, &ttFont, layoutRect, NULL, &boundRect);
-
-                        REAL ttPadX = 8.0f;
-                        REAL ttPadY = 5.0f;
-                        REAL ttW = boundRect.Width + ttPadX * 2.0f;
-                        REAL ttH = boundRect.Height + ttPadY * 2.0f;
-                        REAL ttX = (REAL)g_hovered_tooltip_pt.x + 12.0f;
-                        REAL ttY = (REAL)g_hovered_tooltip_pt.y + 16.0f;
-                        if (ttX + ttW > (REAL)cw - 6.0f) ttX = (REAL)cw - ttW - 6.0f;
-                        if (ttY + ttH > (REAL)ch - 6.0f) ttY = (REAL)g_hovered_tooltip_pt.y - ttH - 6.0f;
-                        if (ttX < 6.0f) ttX = 6.0f;
-                        if (ttY < 6.0f) ttY = 6.0f;
-
-                        GraphicsPath ttPath;
-                        MakeRoundedRectPath(ttPath, ttX, ttY, ttW, ttH, 4.0f);
-                        SolidBrush ttBg(Color(240, 24, 24, 27));
-                        graphics.FillPath(&ttBg, &ttPath);
-                        Pen ttBorder(Color(255, 63, 63, 70), 1.0f);
-                        graphics.DrawPath(&ttBorder, &ttPath);
-
-                        SolidBrush ttTxt(Color(255, 244, 244, 245));
-                        graphics.DrawString(g_hovered_tooltip.c_str(), -1, &ttFont, PointF(ttX + ttPadX, ttY + ttPadY), &ttTxt);
-                    }
-                }
-
-                BitBlt(hdc, 0, 0, cw, ch, memDC, 0, 0, SRCCOPY);
-
-                SelectObject(memDC, hOldBitmap);
-                DeleteObject(hBitmap);
-                DeleteDC(memDC);
-
+                render_window_now(hwnd, hdc);
                 EndPaint(hwnd, &ps);
                 return 0;
             }
@@ -2503,6 +2522,10 @@ using namespace std;
             case WM_DESTROY:
                 KillTimer(hwnd, 1);
                 g_active_timer_ms = 0;
+                if (g_current_renderer) {
+                    g_current_renderer->shutdown();
+                    g_current_renderer = nullptr;
+                }
                 if (pBgImage) { delete pBgImage; pBgImage = NULL; }
                 g_hwnd_main = NULL;
                 PostQuitMessage(0);
@@ -2514,13 +2537,68 @@ using namespace std;
 
 using namespace std;
 
+    static vector<float> parse_floats_list(string s) {
+        cleanParentheses(s);
+        string compact;
+        compact.reserve(s.size());
+        for (size_t i = 0; i < s.size(); ++i) {
+            char c = s[i];
+            if (c == ',') { compact.push_back(' '); continue; }
+            if (c == '-' && i + 1 < s.size() && s[i + 1] == ' ') {
+                size_t j = i + 1;
+                while (j < s.size() && s[j] == ' ') ++j;
+                if (j < s.size() && (isdigit((unsigned char)s[j]) || s[j] == '.')) {
+                    compact.push_back('-');
+                    i = j - 1;
+                    continue;
+                }
+            }
+            compact.push_back(c);
+        }
+        vector<float> out;
+        stringstream ss(compact);
+        float v = 0.0f;
+        while (ss >> v) out.push_back(v);
+        return out;
+    }
+
+    static bool parse_bool_arg(string s) {
+        cleanParentheses(s);
+        s = trim(stripQuotes(s));
+        for (char& c : s) c = (char)::tolower((unsigned char)c);
+        return (s.empty() || s == "true" || s == "1" || s == "yes" || s == "on");
+    }
+
     // --- Публичные функции API ---
 
     void reset() {
+        g_scenes3d.clear();
+        g_mesh_cache.clear();
+        current_scene3d_idx = -1;
+        current_s3d_submode = 0;
+        current_s3d_light_idx = -1;
+        current_s3d_obj_idx = -1;
+        g_last_mouse_x = 0;
+        g_last_mouse_y = 0;
+        g_orbit_dragging = false;
+        g_orbit_drag_mode = 0;
+        g_orbit_scene_idx = -1;
+        g_last_spin_tick = 0;
+        g_anim_time_sec = 0.0;
         window_title = L"GrassGreen UI";
         win_w = 640; win_h = 480;
+        base_design_w = 640; base_design_h = 480;
         bg_color = RGB(9, 9, 11);
+        window_bg_alpha = 255;
         window_is_glass = false;
+        window_blur = GlassBlurParams();
+        requested_renderer_kind = GuiRendererKind::Auto;
+        if (g_current_renderer) {
+            g_current_renderer->shutdown();
+            g_current_renderer = nullptr;
+        }
+        g_gpu_fallback_logged = false;
+        container_stack.clear();
         bg_image_path.clear();
         app_icon_path.clear();
         if (pBgImage) { delete pBgImage; pBgImage = NULL; }
@@ -2616,6 +2694,307 @@ using namespace std;
 
         if (command == "surface") {
             set_surface_mode(inline_arg);
+        }
+        else if (command == "engine" || command == "vd_plus" || command == "vdplus" || command == "vdpp" || command == "vd_pp") {
+            cleanParentheses(inline_arg);
+            string eng = stripQuotes(inline_arg);
+            if (eng.empty()) {
+                if (command == "vdpp" || command == "vd_pp") eng = "vd++";
+                else if (command == "vd_plus" || command == "vdplus") eng = "vd+";
+            }
+            set_renderer_kind(eng);
+        }
+        else if (command == "begin_container") {
+            vector<string> parts = split_csv_args(inline_arg);
+            string ctype = parts.empty() ? "panel" : stripQuotes(parts[0]);
+            UIElement elem;
+            elem.type = ctype;
+            elem.is_container = true;
+            elem.parent_idx = container_stack.empty() ? -1 : container_stack.back();
+            elem.tab_name = current_parsing_tab;
+            elem.radius = 12;
+            elem.w = 320;
+            elem.h = 200;
+            elem.btn_color = RGB(24, 24, 27);
+            elem.bg_alpha = 200;
+            elements.push_back(elem);
+            last_idx = (int)elements.size() - 1;
+            container_stack.push_back(last_idx);
+        }
+        else if (command == "end_container") {
+            if (!container_stack.empty()) container_stack.pop_back();
+            last_idx = container_stack.empty() ? -1 : container_stack.back();
+        }
+        else if (command == "end_elem") {
+            last_idx = container_stack.empty() ? -1 : container_stack.back();
+        }
+        else if (command == "perspective") {
+            auto vals = parse_floats_list(inline_arg);
+            if (!vals.empty() && last_idx != -1) {
+                elements[last_idx].perspective = max(120.0f, vals[0]);
+            }
+        }
+        else if (command == "tilt") {
+            auto vals = parse_floats_list(inline_arg);
+            if (last_idx != -1 && !vals.empty()) {
+                if (vals.size() >= 1) elements[last_idx].rot_x = vals[0];
+                if (vals.size() >= 2) elements[last_idx].rot_y = vals[1];
+                if (vals.size() >= 3) elements[last_idx].rot_z = vals[2];
+            }
+        }
+        else if (command == "rotate-x" || command == "rotate_x") {
+            auto vals = parse_floats_list(inline_arg);
+            if (last_idx != -1 && !vals.empty()) elements[last_idx].rot_x = vals[0];
+        }
+        else if (command == "rotate-y" || command == "rotate_y") {
+            auto vals = parse_floats_list(inline_arg);
+            if (last_idx != -1 && !vals.empty()) elements[last_idx].rot_y = vals[0];
+        }
+        else if (command == "rotate-z" || command == "rotate_z") {
+            auto vals = parse_floats_list(inline_arg);
+            if (last_idx != -1 && !vals.empty()) elements[last_idx].rot_z = vals[0];
+        }
+        else if (command == "depth") {
+            auto vals = parse_floats_list(inline_arg);
+            if (last_idx != -1 && !vals.empty()) elements[last_idx].depth_z = vals[0];
+        }
+        else if (command == "hover-tilt" || command == "hover_tilt") {
+            auto vals = parse_floats_list(inline_arg);
+            if (last_idx != -1 && !vals.empty()) elements[last_idx].hover_tilt_max = max(0.0f, vals[0]);
+        }
+        else if (command == "begin_scene3d") {
+            string sid = stripQuotes(inline_arg);
+            if (sid.empty()) sid = "default";
+            Scene3DData sc;
+            sc.scene_id = sid;
+            g_scenes3d.push_back(sc);
+            current_scene3d_idx = (int)g_scenes3d.size() - 1;
+            current_s3d_submode = 0;
+
+            UIElement elem;
+            elem.type = "scene3d";
+            elem.id = sid;
+            elem.is_scene3d = true;
+            elem.scene3d_index = current_scene3d_idx;
+            elem.parent_idx = container_stack.empty() ? -1 : container_stack.back();
+            elem.tab_name = current_parsing_tab;
+            elem.w = 640;
+            elem.h = 360;
+            elem.radius = 12;
+            elements.push_back(elem);
+            last_idx = (int)elements.size() - 1;
+            container_stack.push_back(last_idx);
+        }
+        else if (command == "end_scene3d") {
+            if (!container_stack.empty()) container_stack.pop_back();
+            last_idx = container_stack.empty() ? -1 : container_stack.back();
+            current_scene3d_idx = -1;
+            current_s3d_submode = 0;
+        }
+        else if (command.rfind("s3d_", 0) == 0 && current_scene3d_idx >= 0 && current_scene3d_idx < (int)g_scenes3d.size()) {
+            Scene3DData& sc = g_scenes3d[current_scene3d_idx];
+            if (command == "s3d_begin_camera") { current_s3d_submode = 1; }
+            else if (command == "s3d_end_camera") { current_s3d_submode = 0; }
+            else if (command == "s3d_begin_sun") { current_s3d_submode = 2; }
+            else if (command == "s3d_end_sun") { current_s3d_submode = 0; }
+            else if (command == "s3d_begin_light") {
+                Scene3DLight l;
+                l.id = stripQuotes(inline_arg);
+                if (l.id.empty()) l.id = "light_" + to_string(sc.lights.size());
+                if (sc.lights.size() < 8) {
+                    sc.lights.push_back(l);
+                    current_s3d_light_idx = (int)sc.lights.size() - 1;
+                }
+                current_s3d_submode = 3;
+            }
+            else if (command == "s3d_end_light") { current_s3d_submode = 0; current_s3d_light_idx = -1; }
+            else if (command == "s3d_begin_obj") {
+                vector<string> parts = split_csv_args(inline_arg);
+                Scene3DObject obj;
+                obj.kind = parts.empty() ? "cube" : stripQuotes(parts[0]);
+                if (obj.kind == "mesh") {
+                    obj.mesh_path = (parts.size() >= 2) ? stripQuotes(parts[1]) : "";
+                    obj.id = (parts.size() >= 3) ? stripQuotes(parts[2]) : ("mesh_" + to_string(sc.objects.size()));
+                } else {
+                    obj.id = (parts.size() >= 2) ? stripQuotes(parts[1]) : (obj.kind + "_" + to_string(sc.objects.size()));
+                }
+                sc.objects.push_back(obj);
+                current_s3d_obj_idx = (int)sc.objects.size() - 1;
+                current_s3d_submode = 4;
+            }
+            else if (command == "s3d_end_obj") { current_s3d_submode = 0; current_s3d_obj_idx = -1; }
+            else if (command == "s3d_sky") {
+                vector<string> parts = split_csv_args(inline_arg);
+                if (!parts.empty()) {
+                    COLORREF ct = hex_to_rgb(parts[0]);
+                    sc.sky_top_r = GetRValue(ct); sc.sky_top_g = GetGValue(ct); sc.sky_top_b = GetBValue(ct);
+                }
+                if (parts.size() >= 2) {
+                    COLORREF cb = hex_to_rgb(parts[1]);
+                    sc.sky_bot_r = GetRValue(cb); sc.sky_bot_g = GetGValue(cb); sc.sky_bot_b = GetBValue(cb);
+                }
+            }
+            else if (command == "s3d_fog") {
+                vector<string> parts = split_csv_args(inline_arg);
+                sc.has_fog = true;
+                if (!parts.empty()) {
+                    COLORREF cf = hex_to_rgb(parts[0]);
+                    sc.fog_r = GetRValue(cf); sc.fog_g = GetGValue(cf); sc.fog_b = GetBValue(cf);
+                }
+                auto vals = parse_floats_list((parts.size() >= 2 ? parts[1] : "16") + "," + (parts.size() >= 3 ? parts[2] : "60"));
+                if (vals.size() >= 1) sc.fog_start = vals[0];
+                if (vals.size() >= 2) sc.fog_end = vals[1];
+            }
+            else if (command == "s3d_ambient") {
+                vector<string> parts = split_csv_args(inline_arg);
+                if (!parts.empty()) {
+                    COLORREF ca = hex_to_rgb(parts[0]);
+                    sc.amb_r = GetRValue(ca); sc.amb_g = GetGValue(ca); sc.amb_b = GetBValue(ca);
+                }
+                if (parts.size() >= 2) {
+                    auto vals = parse_floats_list(parts[1]);
+                    if (!vals.empty()) sc.amb_intensity = vals[0];
+                }
+            }
+            else if (command.rfind("s3d_cam_", 0) == 0) {
+                string k = command.substr(8);
+                auto vals = parse_floats_list(inline_arg);
+                if (k == "pos" && vals.size() >= 3) { sc.camera.pos = { vals[0], vals[1], vals[2] }; sc.camera.orbit_init = false; }
+                else if (k == "look" && vals.size() >= 3) { sc.camera.look = { vals[0], vals[1], vals[2] }; sc.camera.orbit_init = false; }
+                else if (k == "fov" && !vals.empty()) { sc.camera.fov = max(15.0f, min(140.0f, vals[0])); }
+                else if (k == "near" && !vals.empty()) { sc.camera.near_z = max(0.01f, vals[0]); }
+                else if (k == "far" && !vals.empty()) { sc.camera.far_z = max(1.0f, vals[0]); }
+                else if (k == "orbit") { sc.camera.orbit_enabled = parse_bool_arg(inline_arg); }
+            }
+            else if (command.rfind("s3d_sun_", 0) == 0) {
+                string k = command.substr(8);
+                auto vals = parse_floats_list(inline_arg);
+                if (k == "dir" && vals.size() >= 3) { sc.sun.dir = { vals[0], vals[1], vals[2] }; }
+                else if (k == "color") {
+                    COLORREF c = hex_to_rgb(inline_arg);
+                    sc.sun.r = GetRValue(c); sc.sun.g = GetGValue(c); sc.sun.b = GetBValue(c);
+                }
+                else if (k == "intensity" && !vals.empty()) { sc.sun.intensity = vals[0]; }
+                else if (k == "shadows") { sc.sun.shadows = parse_bool_arg(inline_arg); }
+            }
+            else if (command.rfind("s3d_light_", 0) == 0 && current_s3d_light_idx >= 0 && current_s3d_light_idx < (int)sc.lights.size()) {
+                Scene3DLight& l = sc.lights[current_s3d_light_idx];
+                string k = command.substr(10);
+                auto vals = parse_floats_list(inline_arg);
+                if (k == "pos" && vals.size() >= 3) l.pos = { vals[0], vals[1], vals[2] };
+                else if (k == "color") {
+                    COLORREF c = hex_to_rgb(inline_arg);
+                    l.r = GetRValue(c); l.g = GetGValue(c); l.b = GetBValue(c);
+                }
+                else if (k == "range" && !vals.empty()) l.range = max(0.5f, vals[0]);
+                else if (k == "intensity" && !vals.empty()) l.intensity = vals[0];
+            }
+            else if (command.rfind("s3d_obj_", 0) == 0 && current_s3d_obj_idx >= 0 && current_s3d_obj_idx < (int)sc.objects.size()) {
+                Scene3DObject& obj = sc.objects[current_s3d_obj_idx];
+                string k = command.substr(8);
+                auto vals = parse_floats_list(inline_arg);
+                if (k == "id") obj.id = stripQuotes(inline_arg);
+                else if (k == "pos" && vals.size() >= 3) obj.pos = { vals[0], vals[1], vals[2] };
+                else if (k == "rot" && vals.size() >= 3) obj.rot = { vals[0], vals[1], vals[2] };
+                else if (k == "scale") {
+                    if (vals.size() >= 3) obj.scale = { vals[0], vals[1], vals[2] };
+                    else if (vals.size() == 1) obj.scale = { vals[0], vals[0], vals[0] };
+                }
+                else if (k == "spin" && vals.size() >= 3) obj.spin = { vals[0], vals[1], vals[2] };
+                else if (k == "color") {
+                    uint8_t r = 200, g = 200, b = 200, a = 255;
+                    bool has_a = false;
+                    if (hex_to_rgba(inline_arg, r, g, b, a, has_a)) {
+                        obj.r = r; obj.g = g; obj.b = b; obj.a = a;
+                    } else {
+                        COLORREF c = hex_to_rgb(inline_arg);
+                        obj.r = GetRValue(c); obj.g = GetGValue(c); obj.b = GetBValue(c); obj.a = 255;
+                    }
+                }
+                else if (k == "texture") obj.texture_path = stripQuotes(inline_arg);
+                else if (k == "metal" && !vals.empty()) obj.metal = max(0.0f, min(1.0f, vals[0]));
+                else if (k == "rough" && !vals.empty()) obj.rough = max(0.02f, min(1.0f, vals[0]));
+                else if (k == "emission") {
+                    vector<string> parts = split_csv_args(inline_arg);
+                    if (!parts.empty()) {
+                        COLORREF ce = hex_to_rgb(parts[0]);
+                        obj.emit_r = GetRValue(ce); obj.emit_g = GetGValue(ce); obj.emit_b = GetBValue(ce);
+                    }
+                    if (parts.size() >= 2) {
+                        auto ev = parse_floats_list(parts[1]);
+                        if (!ev.empty()) obj.emit_power = max(0.0f, ev[0]);
+                    } else {
+                        obj.emit_power = 1.0f;
+                    }
+                }
+                else if (k == "wireframe") obj.wireframe = parse_bool_arg(inline_arg);
+                else if (k == "glass3d") {
+                    obj.is_glass3d = true;
+                    if (vals.size() >= 1) obj.glass_opacity = max(0.05f, min(0.95f, vals[0]));
+                    if (vals.size() >= 2) obj.glass_ior = max(1.0f, min(2.5f, vals[1]));
+                }
+                else if (k == "visible") obj.visible = parse_bool_arg(inline_arg);
+            }
+        }
+        else if (command == "blur") {
+            cleanParentheses(inline_arg);
+            float rad = 16.0f;
+            try { if (!inline_arg.empty()) rad = stof(stripQuotes(inline_arg)); } catch (...) {}
+            if (last_idx != -1 && elements[last_idx].is_container) {
+                elements[last_idx].backdrop_blur = max(0.0f, min(128.0f, rad));
+            } else {
+                set_window_blur(rad);
+            }
+        }
+        else if (command == "backdrop-blur" || command == "backdrop_blur") {
+            cleanParentheses(inline_arg);
+            float rad = 14.0f;
+            try { if (!inline_arg.empty()) rad = stof(stripQuotes(inline_arg)); } catch (...) {}
+            if (last_idx != -1) {
+                elements[last_idx].backdrop_blur = max(0.0f, min(128.0f, rad));
+                elements[last_idx].is_glass = true;
+            } else {
+                set_window_blur(rad);
+            }
+        }
+        else if (command == "blur-passes" || command == "blur_passes") {
+            cleanParentheses(inline_arg);
+            int p = 3;
+            try { if (!inline_arg.empty()) p = stoi(stripQuotes(inline_arg)); } catch (...) {}
+            if (last_idx != -1) {
+                elements[last_idx].blur_passes = max(1, min(6, p));
+            } else {
+                set_window_blur_passes(p);
+            }
+        }
+        else if (command == "blur-noise" || command == "blur_noise") {
+            cleanParentheses(inline_arg);
+            float n = 0.02f;
+            try { if (!inline_arg.empty()) n = stof(stripQuotes(inline_arg)); } catch (...) {}
+            if (last_idx != -1) {
+                elements[last_idx].blur_noise = max(0.0f, min(1.0f, n));
+            } else {
+                set_window_blur_noise(n);
+            }
+        }
+        else if (command == "blur-vibrancy" || command == "blur_vibrancy") {
+            cleanParentheses(inline_arg);
+            float v = 1.2f;
+            try { if (!inline_arg.empty()) v = stof(stripQuotes(inline_arg)); } catch (...) {}
+            if (last_idx != -1) {
+                elements[last_idx].blur_vibrancy = max(0.5f, min(2.0f, v));
+            } else {
+                set_window_blur_vibrancy(v);
+            }
+        }
+        else if (command == "blur-tint" || command == "blur_tint") {
+            if (last_idx != -1) {
+                auto& el = elements[last_idx];
+                parse_tint_args(inline_arg, el.blur_tint_r, el.blur_tint_g, el.blur_tint_b, el.blur_tint_a);
+                el.has_blur_tint = true;
+            } else {
+                set_window_blur_tint(inline_arg);
+            }
         }
         else if (command == "auto_size_display" || command == "auto-size-display") {
             auto_size_display(true);
@@ -2818,8 +3197,13 @@ using namespace std;
             } else {
                 try {
                     int val = stoi(inline_arg);
-                    if (last_idx != -1) elements[last_idx].w = val;
-                    else win_w = val;
+                    if (last_idx != -1) {
+                        elements[last_idx].w = val;
+                        elements[last_idx].orig_design_w = val;
+                    } else {
+                        win_w = val;
+                        base_design_w = val;
+                    }
                 } catch (...) {}
             }
         }
@@ -2827,13 +3211,37 @@ using namespace std;
             cleanParentheses(inline_arg);
             try {
                 int val = stoi(inline_arg);
-                if (last_idx != -1) elements[last_idx].h = val;
-                else win_h = val;
+                if (last_idx != -1) {
+                    elements[last_idx].h = val;
+                    elements[last_idx].orig_design_h = val;
+                } else {
+                    win_h = val;
+                    base_design_h = val;
+                }
             } catch (...) {}
         }
         else if (command == "color" || command == "bg" || command == "background") {
             cleanParentheses(inline_arg);
-            bg_color = hex_to_rgb(inline_arg);
+            uint8_t r = 9, g = 9, b = 11, a = 255;
+            bool has_a = false;
+            if (hex_to_rgba(inline_arg, r, g, b, a, has_a)) {
+                if (last_idx != -1 && elements[last_idx].is_container) {
+                    elements[last_idx].btn_color = RGB(r, g, b);
+                    elements[last_idx].bg_alpha = a;
+                    elements[last_idx].has_custom_btn_color = true;
+                } else {
+                    bg_color = RGB(r, g, b);
+                    window_bg_alpha = a;
+                }
+            } else {
+                COLORREF c = hex_to_rgb(inline_arg);
+                if (last_idx != -1 && elements[last_idx].is_container) {
+                    elements[last_idx].btn_color = c;
+                    elements[last_idx].has_custom_btn_color = true;
+                } else {
+                    bg_color = c;
+                }
+            }
         }
         else if (command == "theme") {
             cleanParentheses(inline_arg);
@@ -2857,6 +3265,7 @@ using namespace std;
             string val = stripQuotes(inline_arg);
             UIElement elem;
             elem.type = command;
+            elem.parent_idx = container_stack.empty() ? -1 : container_stack.back();
             elem.tab_name = current_parsing_tab;
             if (command == "clock") {
                 elem.is_clock = true;
@@ -2905,6 +3314,7 @@ using namespace std;
             try { pval = stof(stripQuotes(inline_arg)); } catch (...) {}
             UIElement elem;
             elem.type = "progress";
+            elem.parent_idx = container_stack.empty() ? -1 : container_stack.back();
             elem.tab_name = current_parsing_tab;
             elem.progress_val = pval;
             elem.radius = 6;
@@ -2926,6 +3336,7 @@ using namespace std;
             }
             UIElement elem;
             elem.type = "slider";
+            elem.parent_idx = container_stack.empty() ? -1 : container_stack.back();
             elem.tab_name = current_parsing_tab;
             elem.slider_min = smin;
             elem.slider_max = smax;
@@ -2941,6 +3352,7 @@ using namespace std;
             string val = stripQuotes(inline_arg);
             UIElement elem;
             elem.type = "checkbox";
+            elem.parent_idx = container_stack.empty() ? -1 : container_stack.back();
             elem.tab_name = current_parsing_tab;
             elem.text = utf8_to_wstring(val);
             elem.template_text = elem.text;
@@ -2955,6 +3367,7 @@ using namespace std;
         else if (command == "list" || command == "scroll-box" || command == "scroll_box") {
             UIElement elem;
             elem.type = "list";
+            elem.parent_idx = container_stack.empty() ? -1 : container_stack.back();
             elem.tab_name = current_parsing_tab;
             elem.radius = 6;
             elem.w = 200;
@@ -2967,6 +3380,7 @@ using namespace std;
             string val = stripQuotes(inline_arg);
             UIElement elem;
             elem.type = command;
+            elem.parent_idx = container_stack.empty() ? -1 : container_stack.back();
             elem.media_path = utf8_to_wstring(val);
             elem.tab_name = current_parsing_tab;
             elem.w = 200; elem.h = 150;
@@ -3084,7 +3498,12 @@ using namespace std;
         }
         else if (command == "font-size" || command == "font_size") {
             cleanParentheses(inline_arg);
-            try { if (last_idx != -1) elements[last_idx].f_size = stoi(inline_arg); } catch (...) {}
+            try {
+                if (last_idx != -1) {
+                    elements[last_idx].f_size = stoi(inline_arg);
+                    elements[last_idx].orig_design_f_size = elements[last_idx].f_size;
+                }
+            } catch (...) {}
         }
         else if (command == "font-style" || command == "font_style") {
             cleanParentheses(inline_arg);
@@ -3099,7 +3518,12 @@ using namespace std;
         }
         else if (command == "radius") {
             cleanParentheses(inline_arg);
-            try { if (last_idx != -1) elements[last_idx].radius = stoi(inline_arg); } catch (...) {}
+            try {
+                if (last_idx != -1) {
+                    elements[last_idx].radius = stoi(inline_arg);
+                    elements[last_idx].orig_design_radius = elements[last_idx].radius;
+                }
+            } catch (...) {}
         }
         else if (command == "pad") {
             cleanParentheses(inline_arg);
@@ -3282,33 +3706,33 @@ using namespace std;
         SurfaceMode active_mode = resolve_active_mode();
 
         if (active_mode == SurfaceMode::Freestanding) {
-            std::cout << "[GrassGUI Freestanding]: Universal Surface Engine active in Freestanding mode.\n";
-            std::cout << "[GrassGUI Freestanding]: Target Physical Video Memory: 0x" << std::hex << freestanding_fb_addr << std::dec
-                      << " (" << win_w << "x" << win_h << " 32-bpp)\n";
-
-            uint32_t c_bg = ((GetRValue(bg_color)) << 16) | ((GetGValue(bg_color)) << 8) | (GetBValue(bg_color));
-            for (int y = 0; y < win_h; ++y) {
-                for (int x = 0; x < win_w; ++x) {
-                    GrassMMIO::write32(freestanding_fb_addr + (uint64_t)y * freestanding_fb_pitch + (uint64_t)x * 4, c_bg);
-                }
-            }
-
-            for (const auto& elem : elements) {
-                if (!is_elem_visible(elem)) continue;
-                uint32_t c_elem = ((GetRValue(elem.btn_color)) << 16) | ((GetGValue(elem.btn_color)) << 8) | (GetBValue(elem.btn_color));
-                int ey_end = min(win_h, elem.y + elem.h);
-                int ex_end = min(win_w, elem.x + elem.w);
-                for (int y = max(0, elem.y); y < ey_end; ++y) {
-                    for (int x = max(0, elem.x); x < ex_end; ++x) {
-                        GrassMMIO::write32(freestanding_fb_addr + (uint64_t)y * freestanding_fb_pitch + (uint64_t)x * 4, c_elem);
-                    }
-                }
-            }
-            std::cout << "[GrassGUI Freestanding]: Successfully projected UI elements to hardware framebuffer.\n";
+            GuiRenderState state;
+            state.width = win_w;
+            state.height = win_h;
+            state.bg_color = bg_color;
+            state.bg_alpha = window_bg_alpha;
+            state.window_is_glass = window_is_glass;
+            state.app_border_radius = app_border_radius;
+            state.win_border_width = win_border_width;
+            state.win_border_color = win_border_color;
+            state.header_style = current_header_style;
+            state.window_blur = window_blur;
+            state.elements = &elements;
+            state.active_tab = current_active_tab;
+            state.active_surface_mode = SurfaceMode::Freestanding;
+            state.freestanding_fb_addr = freestanding_fb_addr;
+            state.freestanding_fb_pitch = freestanding_fb_pitch;
+            g_current_renderer = &g_cpu_legacy_renderer;
+            g_cpu_legacy_renderer.initialize(nullptr, win_w, win_h);
+            g_cpu_legacy_renderer.render_frame(state, nullptr);
             return 0;
         }
 
 #if defined(_WIN32)
+        // Всегда включаем Per-Monitor DPI Awareness v2, чтобы координаты GetWindowRect/ClientToScreen
+        // совпадали 1-в-1 с физическими пикселями рабочего стола при захвате фона (BitBlt)
+        enable_high_dpi_awareness();
+
         GdiplusStartupInput gdiplusStartupInput;
         ULONG_PTR gdiplusToken;
         GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, NULL);
@@ -3319,6 +3743,8 @@ using namespace std;
             if (dpi_scale > 1.05f) {
                 win_w = (int)(win_w * dpi_scale);
                 win_h = (int)(win_h * dpi_scale);
+                base_design_w = win_w;
+                base_design_h = win_h;
                 header_bar_height = (int)(header_bar_height * dpi_scale);
                 if (app_border_radius > 0) app_border_radius = (int)(app_border_radius * dpi_scale);
 
@@ -3331,8 +3757,24 @@ using namespace std;
                     elem.f_size = (int)(elem.f_size * dpi_scale);
                     elem.radius = (int)(elem.radius * dpi_scale);
                     elem.pad = (int)(elem.pad * dpi_scale);
+                    elem.orig_design_x = elem.x;
+                    elem.orig_design_y = elem.y;
+                    elem.orig_design_w = elem.w;
+                    elem.orig_design_h = elem.h;
+                    elem.orig_design_f_size = elem.f_size;
+                    elem.orig_design_radius = elem.radius;
                 }
             }
+        }
+        if (base_design_w <= 0) base_design_w = win_w;
+        if (base_design_h <= 0) base_design_h = win_h;
+        for (auto& elem : elements) {
+            if (elem.orig_design_x < 0) elem.orig_design_x = elem.x;
+            if (elem.orig_design_y < 0) elem.orig_design_y = elem.y;
+            if (elem.orig_design_w < 0) elem.orig_design_w = elem.w;
+            if (elem.orig_design_h < 0) elem.orig_design_h = elem.h;
+            if (elem.orig_design_f_size < 0) elem.orig_design_f_size = elem.f_size;
+            if (elem.orig_design_radius < 0) elem.orig_design_radius = elem.radius;
         }
 
         // Распаковка переменных и инициализация отображения времени для виджетов
@@ -3348,27 +3790,33 @@ using namespace std;
         bool is_modern_frameless = (active_mode == SurfaceMode::Borderless) ||
                                    (app_border_radius > 0) ||
                                    (current_header_style != HeaderStyle::Native);
+        bool use_dcomp_gpu = is_modern_frameless &&
+                             (requested_renderer_kind == GuiRendererKind::GpuVdpp) &&
+                             !GrassHAL::is_freestanding();
 
         WNDCLASSEXW wc = { sizeof(WNDCLASSEXW) };
-        wc.style = CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW;
+        wc.style = use_dcomp_gpu ? (CS_HREDRAW | CS_VREDRAW) : (CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW);
         wc.lpfnWndProc = MainWndProc;
         wc.hInstance = GetModuleHandle(NULL);
         wc.lpszClassName = L"GrassUIMaximumClass";
         wc.hCursor = LoadCursor(NULL, IDC_ARROW);
-        wc.hbrBackground = CreateSolidBrush(bg_color);
+        wc.hbrBackground = use_dcomp_gpu ? NULL : CreateSolidBrush(bg_color);
         RegisterClassExW(&wc);
 
         DWORD dwStyle = 0;
         DWORD dwExStyle = 0;
 
+        bool use_layered_legacy = window_is_glass && (requested_renderer_kind != GuiRendererKind::GpuVdpp);
         if (is_modern_frameless) {
+            // WS_THICKFRAME нужен для нативного ресайза, но WM_NCCALCSIZE->0 и WM_NCPAINT->0 подавляют старую рамку
             dwStyle = WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN;
             dwExStyle = WS_EX_APPWINDOW;
-            // Слоистый стиль включается ТОЛЬКО если все окно явно задано как стекло (window_is_glass)
-            if (window_is_glass) dwExStyle |= WS_EX_LAYERED;
+            if (use_dcomp_gpu) dwExStyle |= 0x00200000L; // WS_EX_NOREDIRECTIONBITMAP для DirectComposition alpha
+            // Слоистый стиль включается для legacy glass без GPU-композитора
+            if (use_layered_legacy) dwExStyle |= WS_EX_LAYERED;
         } else {
             dwStyle = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
-            dwExStyle = window_is_glass ? WS_EX_LAYERED : 0;
+            dwExStyle = use_layered_legacy ? WS_EX_LAYERED : 0;
         }
 
         if (window_is_topmost || window_z_index > 0) {
@@ -3398,38 +3846,44 @@ using namespace std;
         }
         g_hwnd_main = hwndMain;
 
+        // По умолчанию окно всегда видно на скриншотах и при записи экрана
+        SetWindowDisplayAffinity(hwndMain, 0);
+
         if (app_border_radius > 0 || is_modern_frameless) {
             HMODULE hDwmapi = LoadLibraryW(L"dwmapi.dll");
             if (hDwmapi) {
                 typedef HRESULT(WINAPI* DwmSetWindowAttributeProc)(HWND, DWORD, LPCVOID, DWORD);
-                DwmSetWindowAttributeProc pDwmSet = (DwmSetWindowAttributeProc)GetProcAddress(hDwmapi, "DwmSetWindowAttribute");
-                if (pDwmSet && app_border_radius > 0) {
-                    int pref = (app_border_radius <= 8) ? 3 : 2;
-                    pDwmSet(hwndMain, 33, &pref, sizeof(pref));
+                DwmSetWindowAttributeProc pDwmSet = reinterpret_cast<DwmSetWindowAttributeProc>(
+                    reinterpret_cast<void*>(GetProcAddress(hDwmapi, "DwmSetWindowAttribute")));
+                if (pDwmSet) {
+                    if (app_border_radius > 0) {
+                        int pref = (app_border_radius <= 8) ? 3 : 2; // DWMWCP_ROUNDSMALL / DWMWCP_ROUND
+                        pDwmSet(hwndMain, 33, &pref, sizeof(pref));
+                    }
+                    // Сброс неклиентской рамки DWM в ноль, форму рисует GPU SDF шейдер
+                    COLORREF borderNone = 0xFFFFFFFE; // DWMWA_COLOR_NONE
+                    pDwmSet(hwndMain, 34, &borderNone, sizeof(borderNone));
                 }
-                struct DwmMargins { int cxLeftWidth; int cxRightWidth; int cyTopHeight; int cyBottomHeight; };
-                typedef HRESULT(WINAPI* DwmExtendFrameProc)(HWND, const DwmMargins*);
-                DwmExtendFrameProc pDwmExtend = (DwmExtendFrameProc)GetProcAddress(hDwmapi, "DwmExtendFrameIntoClientArea");
-                if (pDwmExtend) {
-                    DwmMargins m = { 1, 1, 1, 1 };
-                    pDwmExtend(hwndMain, &m);
+                if (!use_dcomp_gpu) {
+                    struct DwmMargins { int cxLeftWidth; int cxRightWidth; int cyTopHeight; int cyBottomHeight; };
+                    typedef HRESULT(WINAPI* DwmExtendFrameProc)(HWND, const DwmMargins*);
+                    DwmExtendFrameProc pDwmExtend = reinterpret_cast<DwmExtendFrameProc>(
+                        reinterpret_cast<void*>(GetProcAddress(hDwmapi, "DwmExtendFrameIntoClientArea")));
+                    if (pDwmExtend) {
+                        DwmMargins m = { 0, 0, 0, 1 };
+                        pDwmExtend(hwndMain, &m);
+                    }
                 }
                 FreeLibrary(hDwmapi);
             }
-
-            if (app_border_radius > 0) {
-                RECT winRect;
-                GetWindowRect(hwndMain, &winRect);
-                int ww = winRect.right - winRect.left;
-                int wh = winRect.bottom - winRect.top;
-                HRGN hRgn = CreateRoundRectRgn(0, 0, ww + 1, wh + 1, app_border_radius * 2, app_border_radius * 2);
-                if (hRgn) {
-                    SetWindowRgn(hwndMain, hRgn, TRUE);
-                }
-            }
+            SetWindowPos(hwndMain, NULL, 0, 0, 0, 0,
+                         SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            RECT rgnRc;
+            GetClientRect(hwndMain, &rgnRc);
+            sync_window_round_rgn(hwndMain, rgnRc.right - rgnRc.left, rgnRc.bottom - rgnRc.top);
         }
 
-        if (window_is_glass && (dwExStyle & WS_EX_LAYERED)) {
+        if (use_layered_legacy && (dwExStyle & WS_EX_LAYERED)) {
             SetLayeredWindowAttributes(hwndMain, 0, 240, LWA_ALPHA);
         }
 
@@ -3502,11 +3956,29 @@ using namespace std;
         }
         return 0;
 #else
-        std::cout << "[GrassGUI]: Visual surface active in Linux console/freestanding mode: " << wstring_to_utf8(window_title) << "\n";
-        std::cout << "[GrassGUI]: Canvas: " << win_w << "x" << win_h << " px | " << elements.size() << " UI elements.\n";
-        for (const auto& elem : elements) {
-            std::cout << "  - (" << elem.type << ") '" << wstring_to_utf8(elem.text) << "' at " << elem.x << "," << elem.y << " size " << elem.w << "x" << elem.h << "\n";
+        GuiRenderState state;
+        state.width = win_w;
+        state.height = win_h;
+        state.bg_color = bg_color;
+        state.window_title = window_title;
+        state.window_blur = window_blur;
+        state.elements = &elements;
+        state.active_tab = current_active_tab;
+        state.active_surface_mode = active_mode;
+
+        if (!GrassHAL::is_freestanding() && requested_renderer_kind == GuiRendererKind::GpuVdpp) {
+            if (g_gpu_vdpp_renderer.initialize(nullptr, win_w, win_h)) {
+                g_current_renderer = &g_gpu_vdpp_renderer;
+                if (g_gpu_vdpp_renderer.render_frame(state, nullptr)) {
+                    g_gpu_vdpp_renderer.shutdown();
+                    return 0;
+                }
+                g_gpu_vdpp_renderer.shutdown();
+            }
         }
+        g_current_renderer = &g_cpu_legacy_renderer;
+        g_cpu_legacy_renderer.initialize(nullptr, win_w, win_h);
+        g_cpu_legacy_renderer.render_frame(state, nullptr);
         return 0;
 #endif
 
@@ -3793,4 +4265,1761 @@ using namespace std;
         }
 #endif
     }
+
+    void set_native_on_click(void (*fn)(void)) {
+        if (last_idx >= 0 && last_idx < (int)elements.size()) {
+            elements[last_idx].native_on_click = fn;
+        }
+    }
+
+    void set_native_on_change(void (*fn)(void)) {
+        if (last_idx >= 0 && last_idx < (int)elements.size()) {
+            elements[last_idx].native_on_change = fn;
+        }
+    }
+
+    void add_native_timer(int interval_ms, void (*fn)(void)) {
+        TimerEntry te;
+        te.interval_ms = interval_ms;
+        te.native_callback = fn;
+        te.last_tick = GetTickCount64();
+        g_window_timers.push_back(te);
+#if defined(_WIN32)
+        if (g_hwnd_main && IsWindow(g_hwnd_main)) {
+            sync_render_timer(g_hwnd_main);
+        }
+#endif
+    }
+
+    void invalidate_backdrop_cache() {
+        if (g_current_renderer == &g_gpu_vdpp_renderer) {
+            g_gpu_vdpp_renderer.invalidate_backdrop();
+        }
+    }
+
+#if defined(_WIN32)
+    static void draw_header_overlay(Graphics& graphics, const GuiRenderState& state, int cw, bool draw_bg) {
+        if (!state.is_modern_frameless || state.header_style == HeaderStyle::None) return;
+
+        REAL hH = (REAL)state.header_bar_height;
+        RectF hRect(0, 0, (REAL)cw, hH);
+
+        if (draw_bg) {
+            if (state.header_style == HeaderStyle::Emerald) {
+                Color c1(255, 6, 78, 59);
+                Color c2(255, 2, 44, 34);
+                LinearGradientBrush emGrad(hRect, c1, c2, 90.0f);
+                graphics.FillRectangle(&emGrad, hRect);
+            } else if (state.header_style == HeaderStyle::Glass) {
+                Color gTop(220, 30, 41, 59);
+                Color gBot(190, 15, 23, 42);
+                LinearGradientBrush glassGrad(hRect, gTop, gBot, 90.0f);
+                graphics.FillRectangle(&glassGrad, hRect);
+                Pen glassSpec(Color(70, 255, 255, 255), 1.0f);
+                graphics.DrawLine(&glassSpec, 0.0f, 1.0f, (REAL)cw, 1.0f);
+            } else {
+                Color hCol = state.has_custom_header_color ?
+                    Color(255, GetRValue(state.header_bg_color), GetGValue(state.header_bg_color), GetBValue(state.header_bg_color)) :
+                    Color(255, 15, 23, 42);
+                SolidBrush headerBrush(hCol);
+                graphics.FillRectangle(&headerBrush, hRect);
+            }
+            Pen divPen(Color(160, 39, 39, 42), 1.0f);
+            graphics.DrawLine(&divPen, 0.0f, hH, (REAL)cw, hH);
+        }
+
+        FontFamily hFontFam(L"Segoe UI");
+        Gdiplus::Font hFont(&hFontFam, 12, FontStyleBold, UnitPixel);
+        RectF layoutRect(0, 0, 10000.0f, (REAL)state.header_bar_height);
+        RectF titleBounds;
+        StringFormat sfmt(StringFormat::GenericTypographic());
+        graphics.MeasureString(state.window_title.c_str(), -1, &hFont, layoutRect, &sfmt, &titleBounds);
+
+        HeaderLayout hl = compute_header_layout(cw, titleBounds.Width);
+        int cx = state.cursor_x;
+        int cy = state.cursor_y;
+
+        if (state.header_style == HeaderStyle::Dots || state.header_style == HeaderStyle::Minimal) {
+            int dotY = (state.header_bar_height - 12) / 2;
+            bool closeHover = (cy >= dotY - 2 && cy <= dotY + 14 && cx >= hl.dot_red_x - 2 && cx <= hl.dot_red_x + 14);
+            bool minHover   = (cy >= dotY - 2 && cy <= dotY + 14 && cx >= hl.dot_yel_x - 2 && cx <= hl.dot_yel_x + 14);
+            bool maxHover   = (cy >= dotY - 2 && cy <= dotY + 14 && cx >= hl.dot_grn_x - 2 && cx <= hl.dot_grn_x + 14);
+
+            SolidBrush redDot(closeHover ? Color(255, 248, 113, 113) : Color(255, 239, 68, 68));
+            SolidBrush yelDot(minHover ? Color(255, 251, 191, 36) : Color(255, 245, 158, 11));
+            SolidBrush grnDot(maxHover ? Color(255, 52, 211, 153) : Color(255, 16, 185, 129));
+
+            graphics.FillEllipse(&redDot, hl.dot_red_x, dotY, 12, 12);
+            graphics.FillEllipse(&yelDot, hl.dot_yel_x, dotY, 12, 12);
+            graphics.FillEllipse(&grnDot, hl.dot_grn_x, dotY, 12, 12);
+
+            if (closeHover) {
+                Pen symPen(Color(180, 0, 0, 0), 1.2f);
+                graphics.DrawLine(&symPen, (REAL)hl.dot_red_x + 3.0f, (REAL)dotY + 3.0f, (REAL)hl.dot_red_x + 9.0f, (REAL)dotY + 9.0f);
+                graphics.DrawLine(&symPen, (REAL)hl.dot_red_x + 9.0f, (REAL)dotY + 3.0f, (REAL)hl.dot_red_x + 3.0f, (REAL)dotY + 9.0f);
+            }
+            if (minHover) {
+                Pen symPen(Color(180, 0, 0, 0), 1.2f);
+                graphics.DrawLine(&symPen, (REAL)hl.dot_yel_x + 3.0f, (REAL)dotY + 6.0f, (REAL)hl.dot_yel_x + 9.0f, (REAL)dotY + 6.0f);
+            }
+            if (maxHover) {
+                Pen symPen(Color(180, 0, 0, 0), 1.2f);
+                if (state.is_maximized) {
+                    graphics.DrawLine(&symPen, (REAL)hl.dot_grn_x + 3.0f, (REAL)dotY + 6.0f, (REAL)hl.dot_grn_x + 9.0f, (REAL)dotY + 6.0f);
+                } else {
+                    graphics.DrawLine(&symPen, (REAL)hl.dot_grn_x + 3.0f, (REAL)dotY + 6.0f, (REAL)hl.dot_grn_x + 9.0f, (REAL)dotY + 6.0f);
+                    graphics.DrawLine(&symPen, (REAL)hl.dot_grn_x + 6.0f, (REAL)dotY + 3.0f, (REAL)hl.dot_grn_x + 6.0f, (REAL)dotY + 9.0f);
+                }
+            }
+
+            SolidBrush hTxtBrush(Color(255, GetRValue(state.header_txt_color), GetGValue(state.header_txt_color), GetBValue(state.header_txt_color)));
+            graphics.DrawString(state.window_title.c_str(), -1, &hFont, PointF(hl.title_x, (REAL)((state.header_bar_height - 16) / 2)), &hTxtBrush);
+        } else {
+            if (hl.resolved_pos == "right") {
+                SolidBrush dotBrush(Color(255, 34, 197, 94));
+                graphics.FillEllipse(&dotBrush, 16, (state.header_bar_height - 9) / 2, 9, 9);
+            }
+
+            SolidBrush hTxtBrush(Color(255, GetRValue(state.header_txt_color), GetGValue(state.header_txt_color), GetBValue(state.header_txt_color)));
+            graphics.DrawString(state.window_title.c_str(), -1, &hFont, PointF(hl.title_x, (REAL)((state.header_bar_height - 16) / 2)), &hTxtBrush);
+
+            if (state.header_buttons_mode != "none") {
+                REAL minMidY = (REAL)(state.header_bar_height / 2);
+
+                bool minHov = (cy >= hl.btn_y && cy <= hl.btn_y + hl.btn_h && cx >= hl.min_btn_x && cx <= hl.min_btn_x + hl.btn_size_w);
+                if (minHov) {
+                    GraphicsPath minP;
+                    MakeRoundedRectPath(minP, (REAL)hl.min_btn_x, (REAL)hl.btn_y, (REAL)hl.btn_size_w, (REAL)hl.btn_h, 6.0f);
+                    SolidBrush hMin(Color(60, 255, 255, 255));
+                    graphics.FillPath(&hMin, &minP);
+                }
+                Pen ctrlPen(minHov ? Color(255, 255, 255, 255) : Color(255, 161, 161, 170), 2.0f);
+                graphics.DrawLine(&ctrlPen, (REAL)hl.min_btn_x + 11.0f, minMidY, (REAL)hl.min_btn_x + 25.0f, minMidY);
+
+                bool maxHov = (cy >= hl.btn_y && cy <= hl.btn_y + hl.btn_h && cx >= hl.max_btn_x && cx <= hl.max_btn_x + hl.btn_size_w);
+                if (maxHov) {
+                    GraphicsPath maxP;
+                    MakeRoundedRectPath(maxP, (REAL)hl.max_btn_x, (REAL)hl.btn_y, (REAL)hl.btn_size_w, (REAL)hl.btn_h, 6.0f);
+                    SolidBrush hMax(Color(60, 255, 255, 255));
+                    graphics.FillPath(&hMax, &maxP);
+                }
+                Pen maxPen(maxHov ? Color(255, 255, 255, 255) : Color(255, 161, 161, 170), 1.5f);
+                REAL maxMidX = (REAL)hl.max_btn_x + (REAL)hl.btn_size_w / 2.0f;
+                if (state.is_maximized) {
+                    graphics.DrawRectangle(&maxPen, maxMidX - 4.0f, minMidY - 6.0f, 9.0f, 9.0f);
+                    graphics.DrawRectangle(&maxPen, maxMidX - 6.0f, minMidY - 4.0f, 9.0f, 9.0f);
+                } else {
+                    graphics.DrawRectangle(&maxPen, maxMidX - 5.0f, minMidY - 5.0f, 10.0f, 10.0f);
+                }
+
+                bool closeHov = (cy >= hl.btn_y && cy <= hl.btn_y + hl.btn_h && cx >= hl.cls_btn_x && cx <= hl.cls_btn_x + hl.btn_size_w);
+                if (closeHov) {
+                    GraphicsPath clsP;
+                    MakeRoundedRectPath(clsP, (REAL)hl.cls_btn_x, (REAL)hl.btn_y, (REAL)hl.btn_size_w, (REAL)hl.btn_h, 6.0f);
+                    SolidBrush hClose(Color(230, 239, 68, 68));
+                    graphics.FillPath(&hClose, &clsP);
+                }
+                Pen clsPen(closeHov ? Color(255, 255, 255, 255) : Color(255, 161, 161, 170), 2.0f);
+                REAL cMidX = (REAL)hl.cls_btn_x + (REAL)hl.btn_size_w / 2.0f;
+                graphics.DrawLine(&clsPen, cMidX - 5.0f, minMidY - 5.0f, cMidX + 5.0f, minMidY + 5.0f);
+                graphics.DrawLine(&clsPen, cMidX + 5.0f, minMidY - 5.0f, cMidX - 5.0f, minMidY + 5.0f);
+            }
+        }
+    }
+
+    static void draw_tooltip_overlay(Graphics& graphics, const GuiRenderState& state, int cw, int ch) {
+        if (state.hovered_tooltip.empty()) return;
+        graphics.ResetClip();
+        FontFamily ttFamily(L"Segoe UI");
+        Gdiplus::Font ttFont(&ttFamily, 12.0f, FontStyleRegular, UnitPixel);
+        RectF layoutRect(0, 0, 300.0f, 100.0f);
+        RectF boundRect;
+        graphics.MeasureString(state.hovered_tooltip.c_str(), -1, &ttFont, layoutRect, NULL, &boundRect);
+
+        REAL ttPadX = 8.0f;
+        REAL ttPadY = 5.0f;
+        REAL ttW = boundRect.Width + ttPadX * 2.0f;
+        REAL ttH = boundRect.Height + ttPadY * 2.0f;
+        REAL ttX = (REAL)state.tooltip_x + 12.0f;
+        REAL ttY = (REAL)state.tooltip_y + 16.0f;
+        if (ttX + ttW > (REAL)cw - 6.0f) ttX = (REAL)cw - ttW - 6.0f;
+        if (ttY + ttH > (REAL)ch - 6.0f) ttY = (REAL)state.tooltip_y - ttH - 6.0f;
+        if (ttX < 6.0f) ttX = 6.0f;
+        if (ttY < 6.0f) ttY = 6.0f;
+
+        GraphicsPath ttPath;
+        MakeRoundedRectPath(ttPath, ttX, ttY, ttW, ttH, 4.0f);
+        SolidBrush ttBg(Color(240, 24, 24, 27));
+        graphics.FillPath(&ttBg, &ttPath);
+        Pen ttBorder(Color(255, 63, 63, 70), 1.0f);
+        graphics.DrawPath(&ttBorder, &ttPath);
+
+        SolidBrush ttTxt(Color(255, 244, 244, 245));
+        graphics.DrawString(state.hovered_tooltip.c_str(), -1, &ttFont, PointF(ttX + ttPadX, ttY + ttPadY), &ttTxt);
+    }
+#endif
+
+    void render_gpu_text_and_media_overlay(const GuiRenderState& state, uint32_t* bgra_pixels, int width, int height) {
+#if defined(_WIN32)
+        if (!bgra_pixels || width <= 0 || height <= 0) return;
+        Bitmap bmp(width, height, width * 4, PixelFormat32bppPARGB, (BYTE*)bgra_pixels);
+        Graphics graphics(&bmp);
+        graphics.SetSmoothingMode(SmoothingMode::SmoothingModeHighQuality);
+        graphics.SetTextRenderingHint(TextRenderingHint::TextRenderingHintAntiAliasGridFit);
+        graphics.SetInterpolationMode(InterpolationMode::InterpolationModeHighQualityBicubic);
+        graphics.SetPixelOffsetMode(PixelOffsetMode::PixelOffsetModeHighQuality);
+
+        GraphicsPath winPath;
+        if (state.app_border_radius > 0) {
+            MakeRoundedRectPath(winPath, 0, 0, (REAL)width, (REAL)height, (REAL)state.app_border_radius);
+            graphics.SetClip(&winPath);
+        }
+
+        draw_header_overlay(graphics, state, width, false);
+
+        if (state.elements) {
+            for (const auto& elem : *state.elements) {
+                if (!is_element_visible_in_state(elem, state.active_tab)) continue;
+
+                REAL ex = (REAL)elem.x;
+                REAL ey = (REAL)elem.y;
+                REAL ew = (REAL)elem.w;
+                REAL eh = (REAL)elem.h;
+                REAL er = (REAL)elem.radius;
+
+                if (elem.animated && elem.anim_type == "pulse") {
+                    float pScale = 1.0f + 0.03f * sinf(elem.pulse_phase);
+                    REAL oldW = ew, oldH = eh;
+                    ew *= pScale; eh *= pScale;
+                    ex -= (ew - oldW) * 0.5f;
+                    ey -= (eh - oldH) * 0.5f;
+                }
+
+                bool applied_25d = false;
+                bool has_parent_25d = (elem.parent_idx >= 0 && elem.parent_idx < (int)state.elements->size() &&
+                                       (*state.elements)[elem.parent_idx].has_25d_transform());
+                if ((elem.has_25d_transform() || has_parent_25d) && ew > 1.0f && eh > 1.0f) {
+                    UI25DQuad q = compute_element_25d_quad(elem, state.elements);
+                    PointF dst[3] = {
+                        PointF(q.sx[0], q.sy[0]),
+                        PointF(q.sx[1], q.sy[1]),
+                        PointF(q.sx[3], q.sy[3])
+                    };
+                    Gdiplus::Matrix m25(RectF(ex, ey, ew, eh), dst);
+                    graphics.SetTransform(&m25);
+                    applied_25d = true;
+                }
+
+                if (elem.type == "button") {
+                    FontFamily fontFamily(elem.f_style.c_str());
+                    Gdiplus::Font font(&fontFamily, (REAL)elem.f_size, elem.font_bold ? FontStyleBold : FontStyleRegular, UnitPixel);
+                    SolidBrush textBrush(Color(255, GetRValue(elem.txt_color), GetGValue(elem.txt_color), GetBValue(elem.txt_color)));
+                    StringFormat format;
+                    format.SetAlignment(StringAlignmentCenter);
+                    format.SetLineAlignment(StringAlignmentCenter);
+                    RectF textRect(ex + (REAL)elem.pad, ey + (elem.is_pressed ? 1.0f : 0.0f), ew - (REAL)(elem.pad * 2), eh);
+                    graphics.DrawString(elem.text.c_str(), -1, &font, textRect, &format, &textBrush);
+                } else if (elem.type == "enter") {
+                    FontFamily fontFamily(elem.f_style.c_str());
+                    Gdiplus::Font font(&fontFamily, (REAL)elem.f_size, elem.font_bold ? FontStyleBold : FontStyleRegular, UnitPixel);
+                    REAL padX = (REAL)max(10, elem.pad);
+                    REAL textX = ex + padX;
+                    REAL textY = ey + (eh - (REAL)elem.f_size) / 2.0f - 1.0f;
+
+                    StringFormat sfmt(StringFormat::GenericTypographic());
+                    sfmt.SetFormatFlags(sfmt.GetFormatFlags() | StringFormatFlagsMeasureTrailingSpaces | StringFormatFlagsNoFitBlackBox);
+
+                    if (elem.text.empty() && !elem.placeholder.empty()) {
+                        SolidBrush phBrush(Color(255, GetRValue(elem.placeholder_color), GetGValue(elem.placeholder_color), GetBValue(elem.placeholder_color)));
+                        graphics.DrawString(elem.placeholder.c_str(), -1, &font, PointF(textX, textY), &sfmt, &phBrush);
+                    } else if (!elem.text.empty()) {
+                        SolidBrush valBrush(Color(255, GetRValue(elem.txt_color), GetGValue(elem.txt_color), GetBValue(elem.txt_color)));
+                        graphics.DrawString(elem.text.c_str(), -1, &font, PointF(textX, textY), &sfmt, &valBrush);
+                    }
+
+                    if (elem.is_focused) {
+                        REAL caretX = textX;
+                        if (elem.caret_pos > 0 && !elem.text.empty()) {
+                            wstring prefix = elem.text.substr(0, elem.caret_pos);
+                            RectF layoutRect(0, 0, 10000.0f, eh);
+                            RectF boundingBox;
+                            graphics.MeasureString(prefix.c_str(), -1, &font, layoutRect, &sfmt, &boundingBox);
+                            caretX += boundingBox.Width + 2.0f;
+                        } else {
+                            caretX += 1.0f;
+                        }
+                        float pulse = (sinf(state.caret_pulse_phase) * 0.5f + 0.5f);
+                        BYTE caret_a = (BYTE)(80 + 175 * pulse);
+                        Pen caretGlow(Color((BYTE)(caret_a / 4), 34, 197, 94), 4.0f);
+                        graphics.DrawLine(&caretGlow, caretX, textY, caretX, textY + (REAL)elem.f_size + 2.0f);
+                        Pen caretPen(Color(caret_a, 34, 197, 94), 2.0f);
+                        graphics.DrawLine(&caretPen, caretX, textY, caretX, textY + (REAL)elem.f_size + 2.0f);
+                    }
+                } else if (elem.type == "label" || elem.type == "clock") {
+                    BYTE a = elem.is_glass ? 220 : (BYTE)elem.alpha;
+                    FontFamily fontFamily(elem.f_style.c_str());
+                    Gdiplus::Font font(&fontFamily, (REAL)elem.f_size, elem.font_bold ? FontStyleBold : FontStyleRegular, UnitPixel);
+                    SolidBrush textBrush(Color(a, GetRValue(elem.txt_color), GetGValue(elem.txt_color), GetBValue(elem.txt_color)));
+                    StringFormat format;
+                    if (elem.align == 1) format.SetAlignment(StringAlignmentCenter);
+                    else if (elem.align == 3) format.SetAlignment(StringAlignmentFar);
+                    else format.SetAlignment(StringAlignmentNear);
+                    format.SetLineAlignment(StringAlignmentCenter);
+                    RectF rectF(ex + (REAL)elem.pad, ey, ew - (REAL)(elem.pad * 2), eh);
+                    graphics.DrawString(elem.text.c_str(), -1, &font, rectF, &format, &textBrush);
+                } else if (elem.type == "progress") {
+                    double pVal = max(0.0, min(100.0, elem.progress_val));
+                    wstring pText = elem.text.empty() ? (to_wstring((int)pVal) + L"%") : elem.text;
+                    FontFamily fontFamily(elem.f_style.c_str());
+                    Gdiplus::Font font(&fontFamily, (REAL)elem.f_size, FontStyleBold, UnitPixel);
+                    SolidBrush textBrush(Color(255, GetRValue(elem.txt_color), GetGValue(elem.txt_color), GetBValue(elem.txt_color)));
+                    StringFormat format;
+                    format.SetAlignment(StringAlignmentCenter);
+                    format.SetLineAlignment(StringAlignmentCenter);
+                    graphics.DrawString(pText.c_str(), -1, &font, RectF(ex, ey, ew, eh), &format, &textBrush);
+                } else if (elem.type == "checkbox") {
+                    REAL box_sz = 18.0f;
+                    REAL box_x = ex;
+                    REAL box_y = ey + (eh - box_sz) / 2.0f;
+                    GraphicsPath boxPath;
+                    MakeRoundedRectPath(boxPath, box_x, box_y, box_sz, box_sz, 4.0f);
+                    SolidBrush boxBg(elem.is_checked ? Color(255, 22, 163, 74) : Color(255, 24, 24, 27));
+                    graphics.FillPath(&boxBg, &boxPath);
+                    Pen boxPen(elem.is_checked ? Color(255, 34, 197, 94) : Color(255, 63, 63, 70), 1.5f);
+                    graphics.DrawPath(&boxPen, &boxPath);
+                    if (elem.is_checked) {
+                        Pen checkPen(Color(255, 255, 255, 255), 2.2f);
+                        graphics.DrawLine(&checkPen, box_x + 3.5f, box_y + 9.0f, box_x + 7.5f, box_y + 13.5f);
+                        graphics.DrawLine(&checkPen, box_x + 7.5f, box_y + 13.5f, box_x + 14.5f, box_y + 4.5f);
+                    }
+                    FontFamily fontFamily(elem.f_style.c_str());
+                    Gdiplus::Font font(&fontFamily, (REAL)elem.f_size, FontStyleRegular, UnitPixel);
+                    SolidBrush textBrush(Color(255, GetRValue(elem.txt_color), GetGValue(elem.txt_color), GetBValue(elem.txt_color)));
+                    StringFormat sfmt;
+                    sfmt.SetLineAlignment(StringAlignmentCenter);
+                    RectF txtRect(ex + box_sz + 8.0f, ey, ew - box_sz - 8.0f, eh);
+                    graphics.DrawString(elem.text.c_str(), -1, &font, txtRect, &sfmt, &textBrush);
+                } else if (elem.type == "list") {
+                    GraphicsPath lPath;
+                    MakeRoundedRectPath(lPath, ex, ey, ew, eh, er);
+                    graphics.SetClip(&lPath);
+                    int item_h = 24;
+                    FontFamily fontFamily(elem.f_style.c_str());
+                    Gdiplus::Font font(&fontFamily, (REAL)elem.f_size, FontStyleRegular, UnitPixel);
+                    for (size_t li = 0; li < elem.list_items.size(); ++li) {
+                        REAL iy = ey + 4.0f + (REAL)(li * item_h) - (REAL)elem.list_scroll_y;
+                        if (iy + item_h < ey || iy > ey + eh) continue;
+                        bool is_sel = ((int)li == elem.list_selected_idx);
+                        if (is_sel) {
+                            SolidBrush selBrush(Color(255, 22, 101, 52));
+                            graphics.FillRectangle(&selBrush, ex + 4.0f, iy, ew - 8.0f, (REAL)item_h);
+                        }
+                        SolidBrush itmBrush(is_sel ? Color(255, 255, 255, 255) : Color(255, 212, 212, 216));
+                        StringFormat sfmt;
+                        sfmt.SetLineAlignment(StringAlignmentCenter);
+                        RectF itmRect(ex + 10.0f, iy, ew - 20.0f, (REAL)item_h);
+                        graphics.DrawString(elem.list_items[li].c_str(), -1, &font, itmRect, &sfmt, &itmBrush);
+                    }
+                    graphics.ResetClip();
+                    if (state.app_border_radius > 0) graphics.SetClip(&winPath);
+                } else if (elem.type == "icon" || elem.type == "svg") {
+                    if (!elem.media_path.empty()) {
+                        size_t dot = elem.media_path.find_last_of(L".");
+                        wstring ext = (dot != wstring::npos) ? elem.media_path.substr(dot + 1) : L"";
+                        transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+                        if (ext == L"svg") {
+                            RenderSVG(graphics, elem.media_path, ex, ey, ew, eh);
+                        } else {
+                            Image img(elem.media_path.c_str());
+                            if (img.GetLastStatus() == Ok) {
+                                graphics.DrawImage(&img, ex, ey, ew, eh);
+                            }
+                        }
+                    }
+                }
+                if (applied_25d) {
+                    graphics.ResetTransform();
+                }
+            }
+        }
+
+        draw_tooltip_overlay(graphics, state, width, height);
+#else
+        (void)state; (void)bgra_pixels; (void)width; (void)height;
+#endif
+    }
+
+    static Vec3f v3_sub(Vec3f a, Vec3f b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
+    static float v3_dot(Vec3f a, Vec3f b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+    static Vec3f v3_cross(Vec3f a, Vec3f b) {
+        return { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x };
+    }
+    static Vec3f v3_norm(Vec3f a) {
+        float l = sqrtf(a.x * a.x + a.y * a.y + a.z * a.z);
+        if (l < 1e-6f) return { 0.0f, 1.0f, 0.0f };
+        return { a.x / l, a.y / l, a.z / l };
+    }
+
+    void render_legacy_frame_internal(const GuiRenderState& state, void* native_paint_ctx) {
+        if (state.active_surface_mode == SurfaceMode::Freestanding) {
+            int cw = max(1, state.width);
+            int ch = max(1, state.height);
+            size_t total_px = (size_t)cw * (size_t)ch;
+
+            static std::vector<uint32_t> s_prev_pixels;
+            static int s_prev_w = 0;
+            static int s_prev_h = 0;
+            static uint64_t s_prev_blur_hash = 0;
+            static std::vector<uint32_t> s_cached_blurred_bg;
+
+            auto pack_rgb = [](uint8_t r, uint8_t g, uint8_t b) -> uint32_t {
+                return 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+            };
+            auto blend_px = [](uint32_t dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t a) -> uint32_t {
+                if (a >= 255) return 0xFF000000u | ((uint32_t)sr << 16) | ((uint32_t)sg << 8) | (uint32_t)sb;
+                if (a == 0) return dst;
+                uint32_t dr = (dst >> 16) & 0xFF;
+                uint32_t dg = (dst >> 8) & 0xFF;
+                uint32_t db = dst & 0xFF;
+                uint32_t inv = 255u - (uint32_t)a;
+                uint32_t rr = (sr * (uint32_t)a + dr * inv) / 255u;
+                uint32_t gg = (sg * (uint32_t)a + dg * inv) / 255u;
+                uint32_t bb = (sb * (uint32_t)a + db * inv) / 255u;
+                return 0xFF000000u | (rr << 16) | (gg << 8) | bb;
+            };
+            auto box_blur_region = [](std::vector<uint32_t>& buf, int bw, int bh,
+                                      int rx, int ry, int rw, int rh, int radius, int passes) {
+                if (radius < 1 || rw <= 0 || rh <= 0) return;
+                int x0 = max(0, rx), y0 = max(0, ry);
+                int x1 = min(bw, rx + rw), y1 = min(bh, ry + rh);
+                if (x0 >= x1 || y0 >= y1) return;
+                int r = min(radius, 24);
+                std::vector<uint32_t> tmp((size_t)(x1 - x0) * (size_t)(y1 - y0));
+                int span_w = x1 - x0;
+                int span_h = y1 - y0;
+                int actual_passes = max(1, min(passes, 4));
+                for (int p = 0; p < actual_passes; ++p) {
+                    // Горизонтальный проход
+                    for (int y = 0; y < span_h; ++y) {
+                        uint32_t sr = 0, sg = 0, sb = 0, cnt = 0;
+                        int gy = y0 + y;
+                        for (int kx = -r; kx <= r; ++kx) {
+                            int sx = min(x1 - 1, max(x0, x0 + kx));
+                            uint32_t c = buf[(size_t)gy * (size_t)bw + (size_t)sx];
+                            sr += (c >> 16) & 0xFF; sg += (c >> 8) & 0xFF; sb += c & 0xFF; cnt++;
+                        }
+                        for (int x = 0; x < span_w; ++x) {
+                            tmp[(size_t)y * (size_t)span_w + (size_t)x] =
+                                0xFF000000u | ((sr / cnt) << 16) | ((sg / cnt) << 8) | (sb / cnt);
+                            int out_x = max(x0, x0 + x - r);
+                            int in_x  = min(x1 - 1, x0 + x + r + 1);
+                            uint32_t co = buf[(size_t)gy * (size_t)bw + (size_t)out_x];
+                            uint32_t ci = buf[(size_t)gy * (size_t)bw + (size_t)in_x];
+                            sr = sr - ((co >> 16) & 0xFF) + ((ci >> 16) & 0xFF);
+                            sg = sg - ((co >> 8) & 0xFF) + ((ci >> 8) & 0xFF);
+                            sb = sb - (co & 0xFF) + (ci & 0xFF);
+                        }
+                    }
+                    // Вертикальный проход
+                    for (int x = 0; x < span_w; ++x) {
+                        uint32_t sr = 0, sg = 0, sb = 0, cnt = 0;
+                        for (int ky = -r; ky <= r; ++ky) {
+                            int sy = min(span_h - 1, max(0, ky));
+                            uint32_t c = tmp[(size_t)sy * (size_t)span_w + (size_t)x];
+                            sr += (c >> 16) & 0xFF; sg += (c >> 8) & 0xFF; sb += c & 0xFF; cnt++;
+                        }
+                        for (int y = 0; y < span_h; ++y) {
+                            buf[(size_t)(y0 + y) * (size_t)bw + (size_t)(x0 + x)] =
+                                0xFF000000u | ((sr / cnt) << 16) | ((sg / cnt) << 8) | (sb / cnt);
+                            int out_y = max(0, y - r);
+                            int in_y  = min(span_h - 1, y + r + 1);
+                            uint32_t co = tmp[(size_t)out_y * (size_t)span_w + (size_t)x];
+                            uint32_t ci = tmp[(size_t)in_y * (size_t)span_w + (size_t)x];
+                            sr = sr - ((co >> 16) & 0xFF) + ((ci >> 16) & 0xFF);
+                            sg = sg - ((co >> 8) & 0xFF) + ((ci >> 8) & 0xFF);
+                            sb = sb - (co & 0xFF) + (ci & 0xFF);
+                        }
+                    }
+                }
+            };
+
+            auto inside_rounded_rect = [](int px, int py, int rx, int ry, int rw, int rh, int rad) -> bool {
+                if (rad <= 0) return (px >= rx && px < rx + rw && py >= ry && py < ry + rh);
+                int r = min(rad, min(rw / 2, rh / 2));
+                int cx = rx + rw / 2;
+                int cy = ry + rh / 2;
+                int qx = abs(px - cx) - (rw / 2 - r);
+                int qy = abs(py - cy) - (rh / 2 - r);
+                if (qx <= 0 || qy <= 0) return true;
+                return (qx * qx + qy * qy) <= r * r;
+            };
+
+            GrassHAL::g_software_fb.init(cw, ch, pack_rgb(GetRValue(state.bg_color), GetGValue(state.bg_color), GetBValue(state.bg_color)));
+            auto& fb = GrassHAL::g_software_fb.pixels;
+
+            // Кэшированный размытый фон для !vd++! / baremetal
+            uint64_t blur_hash = 1469598103934665603ULL;
+            auto mix_hash = [&](uint64_t v) { blur_hash ^= v; blur_hash *= 1099511628211ULL; };
+            mix_hash((uint64_t)cw); mix_hash((uint64_t)ch);
+            mix_hash((uint64_t)state.bg_color);
+            mix_hash((uint64_t)(state.window_blur.blur_radius * 10.0f));
+            mix_hash((uint64_t)state.window_blur.blur_passes);
+            mix_hash((uint64_t)state.window_blur.tint_r << 24 | ((uint64_t)state.window_blur.tint_g << 16) |
+                     ((uint64_t)state.window_blur.tint_b << 8) | (uint64_t)state.window_blur.tint_a);
+            mix_hash((uint64_t)(state.window_blur.has_tint ? 1 : 0));
+
+            if (blur_hash != s_prev_blur_hash || s_cached_blurred_bg.size() != total_px) {
+                s_cached_blurred_bg.resize(total_px);
+                uint8_t br = GetRValue(state.bg_color), bg_c = GetGValue(state.bg_color), bb = GetBValue(state.bg_color);
+                for (int y = 0; y < ch; ++y) {
+                    uint8_t grad_r = (uint8_t)min(255, (int)br + (y * 12) / max(1, ch));
+                    uint8_t grad_g = (uint8_t)min(255, (int)bg_c + (y * 16) / max(1, ch));
+                    uint8_t grad_b = (uint8_t)min(255, (int)bb + (y * 24) / max(1, ch));
+                    uint32_t row_col = pack_rgb(grad_r, grad_g, grad_b);
+                    for (int x = 0; x < cw; ++x) {
+                        s_cached_blurred_bg[(size_t)y * (size_t)cw + (size_t)x] = row_col;
+                    }
+                }
+                if (state.window_blur.blur_radius > 0.5f) {
+                    box_blur_region(s_cached_blurred_bg, cw, ch, 0, 0, cw, ch,
+                                    (int)state.window_blur.blur_radius, state.window_blur.blur_passes);
+                }
+                if (state.window_blur.has_tint && state.window_blur.tint_a > 0) {
+                    for (size_t i = 0; i < total_px; ++i) {
+                        s_cached_blurred_bg[i] = blend_px(s_cached_blurred_bg[i],
+                            state.window_blur.tint_r, state.window_blur.tint_g,
+                            state.window_blur.tint_b, state.window_blur.tint_a);
+                    }
+                }
+                s_prev_blur_hash = blur_hash;
+            }
+            std::copy(s_cached_blurred_bg.begin(), s_cached_blurred_bg.end(), fb.begin());
+
+            // Отрисовка контейнеров (panel, card), 2.5D виджетов, scene3d Z-buffer и backdrop-blur
+            if (state.elements) {
+                static std::vector<float> s_soft_zbuf;
+                auto draw_scene3d_soft = [&](const UIElement& elem, const Scene3DData& sc) {
+                    int x0 = max(0, elem.x), y0 = max(0, elem.y);
+                    int x1 = min(cw, elem.x + elem.w), y1 = min(ch, elem.y + elem.h);
+                    if (x0 >= x1 || y0 >= y1 || elem.w <= 0 || elem.h <= 0) return;
+
+                    if (s_soft_zbuf.size() != total_px) s_soft_zbuf.assign(total_px, 1e9f);
+                    for (int y = y0; y < y1; ++y) {
+                        float t = (float)(y - elem.y) / (float)max(1, elem.h);
+                        uint8_t sr = (uint8_t)(sc.sky_top_r * (1.0f - t) + sc.sky_bot_r * t);
+                        uint8_t sg = (uint8_t)(sc.sky_top_g * (1.0f - t) + sc.sky_bot_g * t);
+                        uint8_t sb = (uint8_t)(sc.sky_top_b * (1.0f - t) + sc.sky_bot_b * t);
+                        uint32_t sky_px = pack_rgb(sr, sg, sb);
+                        size_t row = (size_t)y * (size_t)cw;
+                        for (int x = x0; x < x1; ++x) {
+                            s_soft_zbuf[row + (size_t)x] = 1e9f;
+                            if (inside_rounded_rect(x, y, elem.x, elem.y, elem.w, elem.h, elem.radius)) {
+                                fb[row + (size_t)x] = sky_px;
+                            }
+                        }
+                    }
+
+                    Mat4f view = build_view_matrix(sc.camera.pos, sc.camera.look, { 0.0f, 1.0f, 0.0f });
+                    Mat4f proj = build_proj_matrix(sc.camera.fov, (float)elem.w / (float)elem.h, sc.camera.near_z, sc.camera.far_z);
+                    Mat4f vp = mat4_mul(proj, view);
+                    Vec3f sunL = v3_norm({ -sc.sun.dir.x, -sc.sun.dir.y, -sc.sun.dir.z });
+
+                    auto draw_wire_line = [&](float xA, float yA, float zA, float xB, float yB, float zB, uint32_t col) {
+                        int steps = max(1, (int)max(fabsf(xB - xA), fabsf(yB - yA)));
+                        steps = min(steps, 1024);
+                        for (int s = 0; s <= steps; ++s) {
+                            float ft = (float)s / (float)steps;
+                            int px = (int)(xA + (xB - xA) * ft);
+                            int py = (int)(yA + (yB - yA) * ft);
+                            float pz = zA + (zB - zA) * ft;
+                            if (px >= x0 && px < x1 && py >= y0 && py < y1 && inside_rounded_rect(px, py, elem.x, elem.y, elem.w, elem.h, elem.radius)) {
+                                size_t idx = (size_t)py * (size_t)cw + (size_t)px;
+                                if (pz <= s_soft_zbuf[idx] + 0.002f) {
+                                    s_soft_zbuf[idx] = pz;
+                                    fb[idx] = col;
+                                }
+                            }
+                        }
+                    };
+
+                    auto render_soft_obj = [&](const Scene3DObject& obj) {
+                        const MeshData3D& mesh = get_or_build_mesh(obj.kind, obj.mesh_path);
+                        if (mesh.vertices.empty() || mesh.indices.empty()) return;
+                        Mat4f model = build_object_matrix(obj);
+                        Mat4f mvp = mat4_mul(vp, model);
+
+                        struct XVert { float sx, sy, sz, wp[3]; float r, g, b; bool valid; };
+                        std::vector<XVert> xverts(mesh.vertices.size());
+                        for (size_t vi = 0; vi < mesh.vertices.size(); ++vi) {
+                            const auto& mv = mesh.vertices[vi];
+                            float cp[4], wp[4];
+                            transform_point4(mvp, mv.px, mv.py, mv.pz, 1.0f, cp);
+                            if (cp[3] <= 0.05f) { xverts[vi].valid = false; continue; }
+                            transform_point4(model, mv.px, mv.py, mv.pz, 1.0f, wp);
+                            float wn4[4];
+                            transform_point4(model, mv.nx, mv.ny, mv.nz, 0.0f, wn4);
+                            Vec3f N = v3_norm({ wn4[0], wn4[1], wn4[2] });
+                            Vec3f V = v3_norm({ sc.camera.pos.x - wp[0], sc.camera.pos.y - wp[1], sc.camera.pos.z - wp[2] });
+
+                            float br = obj.r / 255.0f, bg_f = obj.g / 255.0f, bb_f = obj.b / 255.0f;
+                            float lr = br * (sc.amb_r / 255.0f) * sc.amb_intensity;
+                            float lg = bg_f * (sc.amb_g / 255.0f) * sc.amb_intensity;
+                            float lb = bb_f * (sc.amb_b / 255.0f) * sc.amb_intensity;
+
+                            float ndl_s = max(0.0f, v3_dot(N, sunL));
+                            if (ndl_s > 0.0f) {
+                                Vec3f H = v3_norm({ sunL.x + V.x, sunL.y + V.y, sunL.z + V.z });
+                                float sp = powf(max(0.0f, v3_dot(N, H)), 24.0f) * (0.25f + 0.6f * obj.metal);
+                                lr += (br * ndl_s + sp) * (sc.sun.r / 255.0f) * sc.sun.intensity;
+                                lg += (bg_f * ndl_s + sp) * (sc.sun.g / 255.0f) * sc.sun.intensity;
+                                lb += (bb_f * ndl_s + sp) * (sc.sun.b / 255.0f) * sc.sun.intensity;
+                            }
+                            for (size_t li = 0; li < sc.lights.size() && li < 8; ++li) {
+                                const auto& l = sc.lights[li];
+                                Vec3f d = { l.pos.x - wp[0], l.pos.y - wp[1], l.pos.z - wp[2] };
+                                float dist = sqrtf(v3_dot(d, d));
+                                if (dist < l.range) {
+                                    float att = 1.0f - dist / max(0.1f, l.range); att *= att;
+                                    Vec3f L = { d.x / max(0.001f, dist), d.y / max(0.001f, dist), d.z / max(0.001f, dist) };
+                                    float ndl = max(0.0f, v3_dot(N, L));
+                                    lr += br * ndl * (l.r / 255.0f) * l.intensity * att;
+                                    lg += bg_f * ndl * (l.g / 255.0f) * l.intensity * att;
+                                    lb += bb_f * ndl * (l.b / 255.0f) * l.intensity * att;
+                                }
+                            }
+                            lr += (obj.emit_r / 255.0f) * obj.emit_power;
+                            lg += (obj.emit_g / 255.0f) * obj.emit_power;
+                            lb += (obj.emit_b / 255.0f) * obj.emit_power;
+
+                            if (sc.has_fog) {
+                                float cd = sqrtf((sc.camera.pos.x - wp[0]) * (sc.camera.pos.x - wp[0]) +
+                                                 (sc.camera.pos.y - wp[1]) * (sc.camera.pos.y - wp[1]) +
+                                                 (sc.camera.pos.z - wp[2]) * (sc.camera.pos.z - wp[2]));
+                                float ft = max(0.0f, min(1.0f, (cd - sc.fog_start) / max(0.1f, sc.fog_end - sc.fog_start)));
+                                lr = lr * (1.0f - ft) + (sc.fog_r / 255.0f) * ft;
+                                lg = lg * (1.0f - ft) + (sc.fog_g / 255.0f) * ft;
+                                lb = lb * (1.0f - ft) + (sc.fog_b / 255.0f) * ft;
+                            }
+                            float ndcX = cp[0] / cp[3], ndcY = cp[1] / cp[3], ndcZ = cp[2] / cp[3];
+                            xverts[vi].sx = elem.x + (ndcX * 0.5f + 0.5f) * elem.w;
+                            xverts[vi].sy = elem.y + (0.5f - ndcY * 0.5f) * elem.h;
+                            xverts[vi].sz = ndcZ;
+                            xverts[vi].r = max(0.0f, min(1.0f, lr));
+                            xverts[vi].g = max(0.0f, min(1.0f, lg));
+                            xverts[vi].b = max(0.0f, min(1.0f, lb));
+                            xverts[vi].valid = (ndcZ >= 0.0f && ndcZ <= 1.0f);
+                        }
+
+                        uint8_t oa = obj.is_glass3d ? (uint8_t)max(20, min(240, (int)(obj.glass_opacity * 255.0f))) : obj.a;
+                        for (size_t ii = 0; ii + 2 < mesh.indices.size(); ii += 3) {
+                            const XVert& v0 = xverts[mesh.indices[ii]];
+                            const XVert& v1 = xverts[mesh.indices[ii + 1]];
+                            const XVert& v2 = xverts[mesh.indices[ii + 2]];
+                            if (!v0.valid || !v1.valid || !v2.valid) continue;
+                            if (obj.wireframe) {
+                                uint32_t wc = pack_rgb((uint8_t)(v0.r * 255.0f), (uint8_t)(v0.g * 255.0f), (uint8_t)(v0.b * 255.0f));
+                                draw_wire_line(v0.sx, v0.sy, v0.sz, v1.sx, v1.sy, v1.sz, wc);
+                                draw_wire_line(v1.sx, v1.sy, v1.sz, v2.sx, v2.sy, v2.sz, wc);
+                                draw_wire_line(v2.sx, v2.sy, v2.sz, v0.sx, v0.sy, v0.sz, wc);
+                                continue;
+                            }
+                            float area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v1.sy - v0.sy) * (v2.sx - v0.sx);
+                            if (fabsf(area) < 0.01f) continue;
+                            float invA = 1.0f / area;
+                            int minX = max(x0, (int)floorf(min(v0.sx, min(v1.sx, v2.sx))));
+                            int maxX = min(x1 - 1, (int)ceilf(max(v0.sx, max(v1.sx, v2.sx))));
+                            int minY = max(y0, (int)floorf(min(v0.sy, min(v1.sy, v2.sy))));
+                            int maxY = min(y1 - 1, (int)ceilf(max(v0.sy, max(v1.sy, v2.sy))));
+                            for (int py = minY; py <= maxY; ++py) {
+                                for (int px = minX; px <= maxX; ++px) {
+                                    float fx = px + 0.5f, fy = py + 0.5f;
+                                    float w0 = ((v1.sx - fx) * (v2.sy - fy) - (v1.sy - fy) * (v2.sx - fx)) * invA;
+                                    float w1 = ((v2.sx - fx) * (v0.sy - fy) - (v2.sy - fy) * (v0.sx - fx)) * invA;
+                                    float w2 = 1.0f - w0 - w1;
+                                    if (w0 < -0.001f || w1 < -0.001f || w2 < -0.001f) continue;
+                                    if (!inside_rounded_rect(px, py, elem.x, elem.y, elem.w, elem.h, elem.radius)) continue;
+                                    float pz = w0 * v0.sz + w1 * v1.sz + w2 * v2.sz;
+                                    size_t idx = (size_t)py * (size_t)cw + (size_t)px;
+                                    if (pz >= s_soft_zbuf[idx]) continue;
+                                    if (!obj.is_glass3d) s_soft_zbuf[idx] = pz;
+                                    uint8_t cr = (uint8_t)((w0 * v0.r + w1 * v1.r + w2 * v2.r) * 255.0f);
+                                    uint8_t cg = (uint8_t)((w0 * v0.g + w1 * v1.g + w2 * v2.g) * 255.0f);
+                                    uint8_t cb_u = (uint8_t)((w0 * v0.b + w1 * v1.b + w2 * v2.b) * 255.0f);
+                                    fb[idx] = (oa < 255) ? blend_px(fb[idx], cr, cg, cb_u, oa) : pack_rgb(cr, cg, cb_u);
+                                }
+                            }
+                        }
+                    };
+                    for (const auto& obj : sc.objects) if (obj.visible && !obj.is_glass3d) render_soft_obj(obj);
+                    for (const auto& obj : sc.objects) if (obj.visible && obj.is_glass3d) render_soft_obj(obj);
+                };
+
+                auto draw_elem = [&](const UIElement& elem) {
+                    if (elem.is_scene3d && state.scenes3d && elem.scene3d_index >= 0 &&
+                        elem.scene3d_index < (int)state.scenes3d->size()) {
+                        draw_scene3d_soft(elem, (*state.scenes3d)[elem.scene3d_index]);
+                        return;
+                    }
+                    bool use_25d = elem.has_25d_transform() || (elem.parent_idx >= 0 && elem.parent_idx < (int)state.elements->size() &&
+                                   (*state.elements)[elem.parent_idx].has_25d_transform());
+                    UI25DQuad q25{};
+                    int x0 = max(0, elem.x), y0 = max(0, elem.y);
+                    int x1 = min(cw, elem.x + elem.w), y1 = min(ch, elem.y + elem.h);
+                    if (use_25d) {
+                        q25 = compute_element_25d_quad(elem, state.elements);
+                        float mnX = min(min(q25.sx[0], q25.sx[1]), min(q25.sx[2], q25.sx[3]));
+                        float mxX = max(max(q25.sx[0], q25.sx[1]), max(q25.sx[2], q25.sx[3]));
+                        float mnY = min(min(q25.sy[0], q25.sy[1]), min(q25.sy[2], q25.sy[3]));
+                        float mxY = max(max(q25.sy[0], q25.sy[1]), max(q25.sy[2], q25.sy[3]));
+                        x0 = max(0, (int)floorf(mnX)); y0 = max(0, (int)floorf(mnY));
+                        x1 = min(cw, (int)ceilf(mxX)); y1 = min(ch, (int)ceilf(mxY));
+                    }
+                    if (x0 >= x1 || y0 >= y1) return;
+
+                    if (elem.backdrop_blur > 0.5f) {
+                        box_blur_region(fb, cw, ch, x0, y0, x1 - x0, y1 - y0,
+                                        max(1, (int)(elem.backdrop_blur * 0.5f)), 2);
+                    }
+
+                    uint8_t fill_r = elem.has_blur_tint ? elem.blur_tint_r : GetRValue(elem.btn_color);
+                    uint8_t fill_g = elem.has_blur_tint ? elem.blur_tint_g : GetGValue(elem.btn_color);
+                    uint8_t fill_b = elem.has_blur_tint ? elem.blur_tint_b : GetBValue(elem.btn_color);
+                    uint8_t fill_a = elem.has_blur_tint ? elem.blur_tint_a : elem.bg_alpha;
+                    if (elem.is_container && !elem.has_custom_btn_color && !elem.has_blur_tint) {
+                        fill_r = 22; fill_g = 27; fill_b = 34; fill_a = (elem.backdrop_blur > 0.5f) ? 160 : 220;
+                    }
+                    if (elem.type == "label" && !elem.has_custom_btn_color) {
+                        fill_a = 0;
+                    }
+
+                    for (int y = y0; y < y1; ++y) {
+                        for (int x = x0; x < x1; ++x) {
+                            if (use_25d) {
+                                if (!point_in_25d_quad((float)x + 0.5f, (float)y + 0.5f, q25)) continue;
+                            } else {
+                                if (!inside_rounded_rect(x, y, elem.x, elem.y, elem.w, elem.h, elem.radius)) continue;
+                            }
+                            size_t idx = (size_t)y * (size_t)cw + (size_t)x;
+                            if (fill_a > 0) {
+                                fb[idx] = blend_px(fb[idx], fill_r, fill_g, fill_b, fill_a);
+                            }
+                            if (elem.has_border && elem.border_width > 0 && !use_25d) {
+                                bool on_edge = (x - elem.x < elem.border_width) || (elem.x + elem.w - 1 - x < elem.border_width) ||
+                                               (y - elem.y < elem.border_width) || (elem.y + elem.h - 1 - y < elem.border_width);
+                                if (on_edge) {
+                                    fb[idx] = pack_rgb(GetRValue(elem.border_color), GetGValue(elem.border_color), GetBValue(elem.border_color));
+                                }
+                            }
+                        }
+                    }
+
+                    if (elem.type == "progress") {
+                        double pct = max(0.0, min(100.0, elem.progress_val)) / 100.0;
+                        int fw = (int)((x1 - x0) * pct);
+                        for (int y = y0; y < y1; ++y) {
+                            for (int x = x0; x < min(x1, x0 + fw); ++x) {
+                                fb[(size_t)y * (size_t)cw + (size_t)x] = pack_rgb(34, 197, 94);
+                            }
+                        }
+                    } else if (elem.type == "slider") {
+                        double span = max(0.0001, elem.slider_max - elem.slider_min);
+                        double pct = max(0.0, min(1.0, (elem.slider_val - elem.slider_min) / span));
+                        int kx = x0 + (int)((x1 - x0 - 12) * pct);
+                        int ky = y0 + max(0, (y1 - y0 - 12) / 2);
+                        for (int y = ky; y < min(y1, ky + 12); ++y) {
+                            for (int x = kx; x < min(x1, kx + 12); ++x) {
+                                fb[(size_t)y * (size_t)cw + (size_t)x] = pack_rgb(244, 244, 245);
+                            }
+                        }
+                    } else if (elem.type == "checkbox" && elem.is_checked) {
+                        int pad = 4;
+                        for (int y = y0 + pad; y < y1 - pad; ++y) {
+                            for (int x = x0 + pad; x < x1 - pad; ++x) {
+                                fb[(size_t)y * (size_t)cw + (size_t)x] = pack_rgb(34, 197, 94);
+                            }
+                        }
+                    }
+                };
+
+                for (const auto& elem : *state.elements) {
+                    if (!is_element_visible_in_state(elem, state.active_tab)) continue;
+                    if (elem.is_container) draw_elem(elem);
+                }
+                for (const auto& elem : *state.elements) {
+                    if (!is_element_visible_in_state(elem, state.active_tab)) continue;
+                    if (!elem.is_container) draw_elem(elem);
+                }
+            }
+
+            // Отслеживание изменённых областей (Dirty Rectangles)
+            bool full_dirty = (s_prev_w != cw || s_prev_h != ch || s_prev_pixels.size() != total_px);
+            int d_min_x = cw, d_min_y = ch, d_max_x = -1, d_max_y = -1;
+            if (full_dirty) {
+                d_min_x = 0; d_min_y = 0; d_max_x = cw - 1; d_max_y = ch - 1;
+            } else {
+                for (int y = 0; y < ch; ++y) {
+                    size_t row = (size_t)y * (size_t)cw;
+                    for (int x = 0; x < cw; ++x) {
+                        if (fb[row + (size_t)x] != s_prev_pixels[row + (size_t)x]) {
+                            if (x < d_min_x) d_min_x = x;
+                            if (x > d_max_x) d_max_x = x;
+                            if (y < d_min_y) d_min_y = y;
+                            if (y > d_max_y) d_max_y = y;
+                        }
+                    }
+                }
+            }
+
+            size_t dirty_px = 0;
+            bool mmio_writable = (state.freestanding_fb_addr != 0);
+#if defined(_WIN32)
+            if (mmio_writable) {
+                MEMORY_BASIC_INFORMATION mbi = {};
+                if (VirtualQuery((LPCVOID)(uintptr_t)state.freestanding_fb_addr, &mbi, sizeof(mbi)) == 0 ||
+                    mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_GUARD) != 0 ||
+                    (mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)) == 0) {
+                    mmio_writable = false;
+                }
+            }
+#endif
+            if (d_max_x >= d_min_x && d_max_y >= d_min_y) {
+                for (int y = d_min_y; y <= d_max_y; ++y) {
+                    size_t row = (size_t)y * (size_t)cw;
+                    uint64_t row_addr = state.freestanding_fb_addr + (uint64_t)y * state.freestanding_fb_pitch;
+                    for (int x = d_min_x; x <= d_max_x; ++x) {
+                        uint32_t px = fb[row + (size_t)x];
+                        if (full_dirty || px != s_prev_pixels[row + (size_t)x]) {
+                            dirty_px++;
+                            if (mmio_writable) {
+                                GrassMMIO::write32(row_addr + (uint64_t)x * 4, px & 0x00FFFFFFu);
+                            }
+                        }
+                    }
+                }
+            }
+
+            s_prev_pixels = fb;
+            s_prev_w = cw;
+            s_prev_h = ch;
+
+            std::cout << "[GrassGUI Freestanding]: Surface (" << cw << "x" << ch << ", blur="
+                      << state.window_blur.blur_radius << ") updated " << dirty_px << " dirty pixels"
+                      << (mmio_writable ? " -> MMIO 0x" : " -> SoftwareFB")
+                      << (mmio_writable ? "" : "");
+            if (mmio_writable) {
+                std::cout << std::hex << state.freestanding_fb_addr << std::dec;
+            }
+            std::cout << ".\n";
+            return;
+        }
+
+#if defined(_WIN32)
+        HDC hdc = (HDC)native_paint_ctx;
+        if (!hdc) return;
+        int cw = max(1, state.width);
+        int ch = max(1, state.height);
+
+        HDC memDC = CreateCompatibleDC(hdc);
+        BITMAPINFO bmi = {};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = cw;
+        bmi.bmiHeader.biHeight = -ch;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = DIB_RGB_COLORS;
+
+        void* pVirtualPixels = NULL;
+        HBITMAP hBitmap = CreateDIBSection(memDC, &bmi, DIB_RGB_COLORS, &pVirtualPixels, NULL, 0);
+        HBITMAP hOldBitmap = (HBITMAP)SelectObject(memDC, hBitmap);
+
+        {
+            Graphics graphics(memDC);
+            graphics.SetSmoothingMode(SmoothingMode::SmoothingModeHighQuality);
+            graphics.SetTextRenderingHint(TextRenderingHint::TextRenderingHintClearTypeGridFit);
+            graphics.SetInterpolationMode(InterpolationMode::InterpolationModeHighQualityBicubic);
+            graphics.SetPixelOffsetMode(PixelOffsetMode::PixelOffsetModeHighQuality);
+
+            GraphicsPath winPath;
+            if (state.app_border_radius > 0) {
+                MakeRoundedRectPath(winPath, 0, 0, (REAL)cw, (REAL)ch, (REAL)state.app_border_radius);
+                graphics.SetClip(&winPath);
+            }
+
+            Gdiplus::Image* bgImg = (Gdiplus::Image*)state.bg_image_ptr;
+            if (bgImg && bgImg->GetLastStatus() == Ok) {
+                graphics.DrawImage(bgImg, 0, 0, cw, ch);
+            } else {
+                RectF bgRect(0, 0, (REAL)cw, (REAL)ch);
+                Color topBg(255, min(255, GetRValue(state.bg_color) + 5), min(255, GetGValue(state.bg_color) + 5), min(255, GetBValue(state.bg_color) + 6));
+                Color botBg(255, GetRValue(state.bg_color), GetGValue(state.bg_color), GetBValue(state.bg_color));
+                LinearGradientBrush bgGrad(bgRect, topBg, botBg, 90.0f);
+                graphics.FillRectangle(&bgGrad, bgRect);
+            }
+
+            if (state.particles_active && state.particles && !state.particles->empty()) {
+                for (const auto& p : *state.particles) {
+                    BYTE pa = (BYTE)max(0.0f, min(255.0f, p.alpha));
+                    SolidBrush pBrush(Color(pa, GetRValue(state.particle_color), GetGValue(state.particle_color), GetBValue(state.particle_color)));
+                    graphics.FillEllipse(&pBrush, p.x - p.size * 0.5f, p.y - p.size * 0.5f, p.size, p.size);
+                }
+            }
+
+            draw_header_overlay(graphics, state, cw, true);
+
+            if (state.elements) {
+                for (const auto& elem : *state.elements) {
+                    if (!is_element_visible_in_state(elem, state.active_tab)) continue;
+
+                    REAL ex = (REAL)elem.x;
+                    REAL ey = (REAL)elem.y;
+                    REAL ew = (REAL)elem.w;
+                    REAL eh = (REAL)elem.h;
+                    REAL er = (REAL)elem.radius;
+
+                    if (elem.animated && elem.anim_type == "pulse") {
+                        float pScale = 1.0f + 0.03f * sinf(elem.pulse_phase);
+                        REAL oldW = ew, oldH = eh;
+                        ew *= pScale; eh *= pScale;
+                        ex -= (ew - oldW) * 0.5f;
+                        ey -= (eh - oldH) * 0.5f;
+                    }
+
+                    if (elem.has_shadow) {
+                        DrawVDSoftShadow(graphics, ex, ey, ew, eh, er, elem.shadow_blur, elem.shadow_color);
+                    }
+
+                    if (elem.has_glow || (elem.animated && elem.anim_type == "glow")) {
+                        int gRad = elem.glow_radius;
+                        if (elem.animated && elem.anim_type == "glow") {
+                            gRad = (int)(elem.glow_radius * (0.8f + 0.4f * sinf(elem.pulse_phase)));
+                        }
+                        DrawVDGlow(graphics, ex, ey, ew, eh, er, gRad, elem.glow_color);
+                    }
+
+                    GraphicsPath path;
+                    MakeRoundedRectPath(path, ex, ey, ew, eh, er);
+
+                    if (elem.is_container || elem.type == "panel" || elem.type == "card" || elem.type == "group") {
+                        Color pCol = elem.has_blur_tint ?
+                            Color(elem.blur_tint_a, elem.blur_tint_r, elem.blur_tint_g, elem.blur_tint_b) :
+                            Color(elem.bg_alpha, GetRValue(elem.btn_color), GetGValue(elem.btn_color), GetBValue(elem.btn_color));
+                        SolidBrush panelBg(pCol);
+                        graphics.FillPath(&panelBg, &path);
+                        Color bCol = elem.has_border ?
+                            Color(255, GetRValue(elem.border_color), GetGValue(elem.border_color), GetBValue(elem.border_color)) :
+                            Color(80, 255, 255, 255);
+                        DrawSmoothRoundedBorder(graphics, ex, ey, ew, eh, er, (REAL)max(1, elem.border_width), bCol);
+                    } else if (elem.type == "button") {
+                        RectF bRect(ex, ey, ew, eh);
+                        Color c1, c2;
+                        if (elem.has_gradient) {
+                            c1 = Color(255, GetRValue(elem.grad_color1), GetGValue(elem.grad_color1), GetBValue(elem.grad_color1));
+                            c2 = Color(255, GetRValue(elem.grad_color2), GetGValue(elem.grad_color2), GetBValue(elem.grad_color2));
+                        } else if (elem.has_custom_btn_color) {
+                            c1 = Color(255, GetRValue(elem.btn_color), GetGValue(elem.btn_color), GetBValue(elem.btn_color));
+                            c2 = Color(255, max(0, GetRValue(elem.btn_color) - 20), max(0, GetGValue(elem.btn_color) - 20), max(0, GetBValue(elem.btn_color) - 20));
+                        } else {
+                            c1 = Color(255, 34, 197, 94);
+                            c2 = Color(255, 22, 163, 74);
+                        }
+
+                        if (elem.is_hovered) {
+                            if (elem.has_hover_color) {
+                                c1 = Color(255, GetRValue(elem.hover_color), GetGValue(elem.hover_color), GetBValue(elem.hover_color));
+                                c2 = Color(255, max(0, GetRValue(elem.hover_color) - 15), max(0, GetGValue(elem.hover_color) - 15), max(0, GetBValue(elem.hover_color) - 15));
+                            } else {
+                                c1 = Color(255, min(255, c1.GetR() + 25), min(255, c1.GetG() + 25), min(255, c1.GetB() + 25));
+                                c2 = Color(255, min(255, c2.GetR() + 25), min(255, c2.GetG() + 25), min(255, c2.GetB() + 25));
+                            }
+                            DrawVDGlow(graphics, ex, ey, ew, eh, er, 6, RGB(34, 197, 94));
+                        }
+
+                        if (elem.is_pressed) {
+                            if (elem.has_active_color) {
+                                c1 = Color(255, GetRValue(elem.active_color), GetGValue(elem.active_color), GetBValue(elem.active_color));
+                                c2 = c1;
+                            } else {
+                                c1 = Color(255, max(0, c1.GetR() - 30), max(0, c1.GetG() - 30), max(0, c1.GetB() - 30));
+                                c2 = Color(255, max(0, c2.GetR() - 30), max(0, c2.GetG() - 30), max(0, c2.GetB() - 30));
+                            }
+                        }
+
+                        LinearGradientBrush btnBrush(bRect, c1, c2, elem.grad_angle);
+                        graphics.FillPath(&btnBrush, &path);
+
+                        REAL bWidth = (REAL)max(1, elem.border_width);
+                        Color bColor = elem.has_border ?
+                            Color(255, GetRValue(elem.border_color), GetGValue(elem.border_color), GetBValue(elem.border_color)) :
+                            (elem.is_hovered ? Color(90, 255, 255, 255) : Color(25, 255, 255, 255));
+                        DrawSmoothRoundedBorder(graphics, ex, ey, ew, eh, er, bWidth, bColor);
+
+                        FontFamily fontFamily(elem.f_style.c_str());
+                        Gdiplus::Font font(&fontFamily, (REAL)elem.f_size, elem.font_bold ? FontStyleBold : FontStyleRegular, UnitPixel);
+                        SolidBrush textBrush(Color(255, GetRValue(elem.txt_color), GetGValue(elem.txt_color), GetBValue(elem.txt_color)));
+                        StringFormat format;
+                        format.SetAlignment(StringAlignmentCenter);
+                        format.SetLineAlignment(StringAlignmentCenter);
+                        RectF textRect(ex + (REAL)elem.pad, ey + (elem.is_pressed ? 1.0f : 0.0f), ew - (REAL)(elem.pad * 2), eh);
+                        graphics.DrawString(elem.text.c_str(), -1, &font, textRect, &format, &textBrush);
+                    } else if (elem.type == "enter") {
+                        SolidBrush inputBg(Color(255, 24, 24, 27));
+                        graphics.FillPath(&inputBg, &path);
+
+                        REAL bWidth = elem.is_focused ? 2.0f : (REAL)max(1, elem.border_width);
+                        Color inBorder = elem.is_focused ? Color(255, 34, 197, 94) :
+                            (elem.has_border ? Color(255, GetRValue(elem.border_color), GetGValue(elem.border_color), GetBValue(elem.border_color)) : Color(255, 63, 63, 70));
+                        DrawSmoothRoundedBorder(graphics, ex, ey, ew, eh, er, bWidth, inBorder);
+
+                        if (elem.is_focused) {
+                            DrawVDGlow(graphics, ex, ey, ew, eh, er, 4, RGB(34, 197, 94));
+                        }
+
+                        FontFamily fontFamily(elem.f_style.c_str());
+                        Gdiplus::Font font(&fontFamily, (REAL)elem.f_size, elem.font_bold ? FontStyleBold : FontStyleRegular, UnitPixel);
+                        REAL padX = (REAL)max(10, elem.pad);
+                        REAL textX = ex + padX;
+                        REAL textY = ey + (eh - (REAL)elem.f_size) / 2.0f - 1.0f;
+
+                        StringFormat sfmt(StringFormat::GenericTypographic());
+                        sfmt.SetFormatFlags(sfmt.GetFormatFlags() | StringFormatFlagsMeasureTrailingSpaces | StringFormatFlagsNoFitBlackBox);
+
+                        if (elem.text.empty() && !elem.placeholder.empty()) {
+                            SolidBrush phBrush(Color(255, GetRValue(elem.placeholder_color), GetGValue(elem.placeholder_color), GetBValue(elem.placeholder_color)));
+                            graphics.DrawString(elem.placeholder.c_str(), -1, &font, PointF(textX, textY), &sfmt, &phBrush);
+                        } else if (!elem.text.empty()) {
+                            SolidBrush valBrush(Color(255, GetRValue(elem.txt_color), GetGValue(elem.txt_color), GetBValue(elem.txt_color)));
+                            graphics.DrawString(elem.text.c_str(), -1, &font, PointF(textX, textY), &sfmt, &valBrush);
+                        }
+
+                        if (elem.is_focused) {
+                            REAL caretX = textX;
+                            if (elem.caret_pos > 0 && !elem.text.empty()) {
+                                wstring prefix = elem.text.substr(0, elem.caret_pos);
+                                RectF layoutRect(0, 0, 10000.0f, eh);
+                                RectF boundingBox;
+                                graphics.MeasureString(prefix.c_str(), -1, &font, layoutRect, &sfmt, &boundingBox);
+                                caretX += boundingBox.Width + 2.0f;
+                            } else {
+                                caretX += 1.0f;
+                            }
+                            float pulse = (sinf(state.caret_pulse_phase) * 0.5f + 0.5f);
+                            BYTE caret_a = (BYTE)(80 + 175 * pulse);
+                            Pen caretGlow(Color((BYTE)(caret_a / 4), 34, 197, 94), 4.0f);
+                            graphics.DrawLine(&caretGlow, caretX, textY, caretX, textY + (REAL)elem.f_size + 2.0f);
+                            Pen caretPen(Color(caret_a, 34, 197, 94), 2.0f);
+                            graphics.DrawLine(&caretPen, caretX, textY, caretX, textY + (REAL)elem.f_size + 2.0f);
+                        }
+                    } else if (elem.type == "label" || elem.type == "clock") {
+                        BYTE a = elem.is_glass ? 140 : (BYTE)elem.alpha;
+                        if (elem.has_custom_btn_color || elem.is_glass || elem.radius > 0) {
+                            Color cardBg = elem.is_glass ?
+                                Color(90, GetRValue(elem.btn_color), GetGValue(elem.btn_color), GetBValue(elem.btn_color)) :
+                                Color(220, GetRValue(elem.btn_color), GetGValue(elem.btn_color), GetBValue(elem.btn_color));
+                            SolidBrush cardBrush(cardBg);
+                            graphics.FillPath(&cardBrush, &path);
+
+                            if (elem.has_border || elem.border_width > 0) {
+                                Color cardBorder = elem.has_border ?
+                                    Color(255, GetRValue(elem.border_color), GetGValue(elem.border_color), GetBValue(elem.border_color)) :
+                                    Color(elem.is_glass ? 70 : 180, 39, 39, 42);
+                                DrawSmoothRoundedBorder(graphics, ex, ey, ew, eh, er, (REAL)max(1, elem.border_width), cardBorder);
+                            }
+                        }
+
+                        FontFamily fontFamily(elem.f_style.c_str());
+                        Gdiplus::Font font(&fontFamily, (REAL)elem.f_size, elem.font_bold ? FontStyleBold : FontStyleRegular, UnitPixel);
+                        SolidBrush textBrush(Color(a, GetRValue(elem.txt_color), GetGValue(elem.txt_color), GetBValue(elem.txt_color)));
+                        StringFormat format;
+                        if (elem.align == 1) format.SetAlignment(StringAlignmentCenter);
+                        else if (elem.align == 3) format.SetAlignment(StringAlignmentFar);
+                        else format.SetAlignment(StringAlignmentNear);
+                        format.SetLineAlignment(StringAlignmentCenter);
+                        RectF rectF(ex + (REAL)elem.pad, ey, ew - (REAL)(elem.pad * 2), eh);
+                        graphics.DrawString(elem.text.c_str(), -1, &font, rectF, &format, &textBrush);
+                    } else if (elem.type == "progress") {
+                        SolidBrush progBg(Color(255, 24, 24, 27));
+                        graphics.FillPath(&progBg, &path);
+                        double pVal = max(0.0, min(100.0, elem.progress_val));
+                        REAL fill_w = ew * (REAL)(pVal / 100.0);
+                        if (fill_w > 2.0f) {
+                            GraphicsPath fillPath;
+                            MakeRoundedRectPath(fillPath, ex, ey, fill_w, eh, er);
+                            Color c1 = elem.has_gradient ?
+                                Color(255, GetRValue(elem.grad_color1), GetGValue(elem.grad_color1), GetBValue(elem.grad_color1)) :
+                                Color(255, 34, 197, 94);
+                            Color c2 = elem.has_gradient ?
+                                Color(255, GetRValue(elem.grad_color2), GetGValue(elem.grad_color2), GetBValue(elem.grad_color2)) :
+                                Color(255, 22, 163, 74);
+                            LinearGradientBrush fillBrush(RectF(ex, ey, fill_w, eh), c1, c2, elem.has_gradient ? elem.grad_angle : 90.0f);
+                            graphics.FillPath(&fillBrush, &fillPath);
+                        }
+                        Color inBorder = elem.has_border ?
+                            Color(255, GetRValue(elem.border_color), GetGValue(elem.border_color), GetBValue(elem.border_color)) : Color(255, 63, 63, 70);
+                        DrawSmoothRoundedBorder(graphics, ex, ey, ew, eh, er, (REAL)max(1, elem.border_width), inBorder);
+
+                        wstring pText = elem.text.empty() ? (to_wstring((int)pVal) + L"%") : elem.text;
+                        FontFamily fontFamily(elem.f_style.c_str());
+                        Gdiplus::Font font(&fontFamily, (REAL)elem.f_size, FontStyleBold, UnitPixel);
+                        SolidBrush textBrush(Color(255, GetRValue(elem.txt_color), GetGValue(elem.txt_color), GetBValue(elem.txt_color)));
+                        StringFormat format;
+                        format.SetAlignment(StringAlignmentCenter);
+                        format.SetLineAlignment(StringAlignmentCenter);
+                        graphics.DrawString(pText.c_str(), -1, &font, RectF(ex, ey, ew, eh), &format, &textBrush);
+                    } else if (elem.type == "slider") {
+                        REAL track_y = ey + eh / 2.0f;
+                        REAL track_h = 6.0f;
+                        GraphicsPath trackPath;
+                        MakeRoundedRectPath(trackPath, ex, track_y - track_h / 2.0f, ew, track_h, 3.0f);
+                        SolidBrush trackBg(Color(255, 39, 39, 42));
+                        graphics.FillPath(&trackBg, &trackPath);
+
+                        float pct = (elem.slider_max > elem.slider_min) ? (float)((elem.slider_val - elem.slider_min) / (elem.slider_max - elem.slider_min)) : 0.0f;
+                        pct = max(0.0f, min(1.0f, pct));
+                        REAL fill_w = ew * pct;
+                        if (fill_w > 1.0f) {
+                            GraphicsPath fillTrack;
+                            MakeRoundedRectPath(fillTrack, ex, track_y - track_h / 2.0f, fill_w, track_h, 3.0f);
+                            SolidBrush fillBrush(Color(255, 34, 197, 94));
+                            graphics.FillPath(&fillBrush, &fillTrack);
+                        }
+                        REAL thumb_r = 9.0f;
+                        REAL thumb_x = ex + fill_w;
+                        SolidBrush thumbBrush(Color(255, 244, 244, 245));
+                        graphics.FillEllipse(&thumbBrush, thumb_x - thumb_r, track_y - thumb_r, thumb_r * 2.0f, thumb_r * 2.0f);
+                        Pen thumbPen(Color(255, 34, 197, 94), 2.0f);
+                        graphics.DrawEllipse(&thumbPen, thumb_x - thumb_r, track_y - thumb_r, thumb_r * 2.0f, thumb_r * 2.0f);
+                    } else if (elem.type == "checkbox") {
+                        REAL box_sz = 18.0f;
+                        REAL box_x = ex;
+                        REAL box_y = ey + (eh - box_sz) / 2.0f;
+                        GraphicsPath boxPath;
+                        MakeRoundedRectPath(boxPath, box_x, box_y, box_sz, box_sz, 4.0f);
+                        SolidBrush boxBg(elem.is_checked ? Color(255, 22, 163, 74) : Color(255, 24, 24, 27));
+                        graphics.FillPath(&boxBg, &boxPath);
+                        Pen boxPen(elem.is_checked ? Color(255, 34, 197, 94) : Color(255, 63, 63, 70), 1.5f);
+                        graphics.DrawPath(&boxPen, &boxPath);
+                        if (elem.is_checked) {
+                            Pen checkPen(Color(255, 255, 255, 255), 2.2f);
+                            graphics.DrawLine(&checkPen, box_x + 3.5f, box_y + 9.0f, box_x + 7.5f, box_y + 13.5f);
+                            graphics.DrawLine(&checkPen, box_x + 7.5f, box_y + 13.5f, box_x + 14.5f, box_y + 4.5f);
+                        }
+                        FontFamily fontFamily(elem.f_style.c_str());
+                        Gdiplus::Font font(&fontFamily, (REAL)elem.f_size, FontStyleRegular, UnitPixel);
+                        SolidBrush textBrush(Color(255, GetRValue(elem.txt_color), GetGValue(elem.txt_color), GetBValue(elem.txt_color)));
+                        StringFormat sfmt;
+                        sfmt.SetLineAlignment(StringAlignmentCenter);
+                        RectF txtRect(ex + box_sz + 8.0f, ey, ew - box_sz - 8.0f, eh);
+                        graphics.DrawString(elem.text.c_str(), -1, &font, txtRect, &sfmt, &textBrush);
+                    } else if (elem.type == "list") {
+                        SolidBrush listBg(Color(255, 18, 18, 22));
+                        graphics.FillPath(&listBg, &path);
+                        DrawSmoothRoundedBorder(graphics, ex, ey, ew, eh, er, 1.0f, Color(255, 39, 39, 42));
+                        graphics.SetClip(&path);
+                        int item_h = 24;
+                        FontFamily fontFamily(elem.f_style.c_str());
+                        Gdiplus::Font font(&fontFamily, (REAL)elem.f_size, FontStyleRegular, UnitPixel);
+                        for (size_t li = 0; li < elem.list_items.size(); ++li) {
+                            REAL iy = ey + 4.0f + (REAL)(li * item_h) - (REAL)elem.list_scroll_y;
+                            if (iy + item_h < ey || iy > ey + eh) continue;
+                            bool is_sel = ((int)li == elem.list_selected_idx);
+                            if (is_sel) {
+                                SolidBrush selBrush(Color(255, 22, 101, 52));
+                                graphics.FillRectangle(&selBrush, ex + 4.0f, iy, ew - 8.0f, (REAL)item_h);
+                            }
+                            SolidBrush itmBrush(is_sel ? Color(255, 255, 255, 255) : Color(255, 212, 212, 216));
+                            StringFormat sfmt;
+                            sfmt.SetLineAlignment(StringAlignmentCenter);
+                            RectF itmRect(ex + 10.0f, iy, ew - 20.0f, (REAL)item_h);
+                            graphics.DrawString(elem.list_items[li].c_str(), -1, &font, itmRect, &sfmt, &itmBrush);
+                        }
+                        graphics.ResetClip();
+                    } else if (elem.type == "icon" || elem.type == "svg") {
+                        if (!elem.media_path.empty()) {
+                            size_t dot = elem.media_path.find_last_of(L".");
+                            wstring ext = (dot != wstring::npos) ? elem.media_path.substr(dot + 1) : L"";
+                            transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+                            if (ext == L"svg") {
+                                RenderSVG(graphics, elem.media_path, ex, ey, ew, eh);
+                            } else {
+                                Image img(elem.media_path.c_str());
+                                if (img.GetLastStatus() == Ok) {
+                                    graphics.DrawImage(&img, ex, ey, ew, eh);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (state.win_border_width > 0) {
+                graphics.ResetClip();
+                Color wbColor(255, GetRValue(state.win_border_color), GetGValue(state.win_border_color), GetBValue(state.win_border_color));
+                DrawSmoothRoundedBorder(graphics, 0, 0, (REAL)cw, (REAL)ch, (REAL)state.app_border_radius, (REAL)state.win_border_width, wbColor);
+            }
+
+            draw_tooltip_overlay(graphics, state, cw, ch);
+        }
+
+        BitBlt(hdc, 0, 0, cw, ch, memDC, 0, 0, SRCCOPY);
+        SelectObject(memDC, hOldBitmap);
+        DeleteObject(hBitmap);
+        DeleteDC(memDC);
+#else
+        (void)native_paint_ctx;
+        std::cout << "[GrassGUI]: Visual surface active in Linux console/freestanding mode: " << wstring_to_utf8(state.window_title) << "\n";
+        std::cout << "[GrassGUI]: Canvas: " << state.width << "x" << state.height << " px | "
+                  << (state.elements ? state.elements->size() : 0) << " UI elements.\n";
+        if (state.elements) {
+            for (const auto& elem : *state.elements) {
+                std::cout << "  - (" << elem.type << ") '" << wstring_to_utf8(elem.text) << "' at "
+                          << elem.x << "," << elem.y << " size " << elem.w << "x" << elem.h << "\n";
+            }
+        }
+#endif
+    }
+
+    // --- Общие 3D математические утилиты, генераторы мешей, OBJ-загрузчик и императивное API ---
+
+    Mat4f mat4_identity() {
+        Mat4f r{};
+        r.m[0] = r.m[5] = r.m[10] = r.m[15] = 1.0f;
+        return r;
+    }
+
+    Mat4f mat4_mul(const Mat4f& a, const Mat4f& b) {
+        Mat4f r{};
+        for (int row = 0; row < 4; ++row) {
+            for (int col = 0; col < 4; ++col) {
+                r.m[row * 4 + col] =
+                    a.m[row * 4 + 0] * b.m[0 * 4 + col] +
+                    a.m[row * 4 + 1] * b.m[1 * 4 + col] +
+                    a.m[row * 4 + 2] * b.m[2 * 4 + col] +
+                    a.m[row * 4 + 3] * b.m[3 * 4 + col];
+            }
+        }
+        return r;
+    }
+
+    void transform_point4(const Mat4f& m, float x, float y, float z, float w, float out[4]) {
+        for (int i = 0; i < 4; ++i) {
+            out[i] = m.m[i * 4 + 0] * x + m.m[i * 4 + 1] * y + m.m[i * 4 + 2] * z + m.m[i * 4 + 3] * w;
+        }
+    }
+
+    Mat4f build_object_matrix(const Scene3DObject& obj) {
+        constexpr float kD2R = 3.1415926535f / 180.0f;
+        float cx = cosf(obj.rot.x * kD2R), sx = sinf(obj.rot.x * kD2R);
+        float cy = cosf(obj.rot.y * kD2R), sy = sinf(obj.rot.y * kD2R);
+        float cz = cosf(obj.rot.z * kD2R), sz = sinf(obj.rot.z * kD2R);
+
+        Mat4f rx = mat4_identity(); rx.m[5] = cx; rx.m[6] = -sx; rx.m[9] = sx; rx.m[10] = cx;
+        Mat4f ry = mat4_identity(); ry.m[0] = cy; ry.m[2] = sy; ry.m[8] = -sy; ry.m[10] = cy;
+        Mat4f rz = mat4_identity(); rz.m[0] = cz; rz.m[1] = -sz; rz.m[4] = sz; rz.m[5] = cz;
+        Mat4f rot = mat4_mul(rz, mat4_mul(ry, rx));
+
+        Mat4f sc = mat4_identity();
+        sc.m[0] = obj.scale.x; sc.m[5] = obj.scale.y; sc.m[10] = obj.scale.z;
+
+        Mat4f tr = mat4_identity();
+        tr.m[3] = obj.pos.x; tr.m[7] = obj.pos.y; tr.m[11] = obj.pos.z;
+        return mat4_mul(tr, mat4_mul(rot, sc));
+    }
+
+    Mat4f build_view_matrix(const Vec3f& eye, const Vec3f& target, const Vec3f& up) {
+        Vec3f up_use = up;
+        Vec3f zaxis = v3_norm(v3_sub(eye, target));
+        if (fabsf(v3_dot(zaxis, v3_norm(up_use))) > 0.999f) {
+            up_use = { 0.0f, 0.0f, 1.0f };
+        }
+        Vec3f xaxis = v3_norm(v3_cross(up_use, zaxis));
+        Vec3f yaxis = v3_cross(zaxis, xaxis);
+        Mat4f v = mat4_identity();
+        v.m[0] = xaxis.x; v.m[1] = xaxis.y; v.m[2] = xaxis.z; v.m[3] = -v3_dot(xaxis, eye);
+        v.m[4] = yaxis.x; v.m[5] = yaxis.y; v.m[6] = yaxis.z; v.m[7] = -v3_dot(yaxis, eye);
+        v.m[8] = zaxis.x; v.m[9] = zaxis.y; v.m[10] = zaxis.z; v.m[11] = -v3_dot(zaxis, eye);
+        return v;
+    }
+
+    Mat4f build_proj_matrix(float fov_deg, float aspect, float zn, float zf) {
+        float f = 1.0f / tanf(fov_deg * 0.5f * 3.1415926535f / 180.0f);
+        float a = max(0.01f, aspect);
+        float denom = zn - zf;
+        if (fabsf(denom) < 1e-4f) denom = -1.0f;
+        Mat4f p{};
+        p.m[0] = f / a;
+        p.m[5] = f;
+        p.m[10] = zf / denom;
+        p.m[11] = (zn * zf) / denom;
+        p.m[14] = -1.0f;
+        return p;
+    }
+
+    Mat4f build_ortho_matrix(float l, float r, float b, float t, float zn, float zf) {
+        Mat4f o{};
+        o.m[0] = 2.0f / max(0.001f, r - l);
+        o.m[3] = -(r + l) / max(0.001f, r - l);
+        o.m[5] = 2.0f / max(0.001f, t - b);
+        o.m[7] = -(t + b) / max(0.001f, t - b);
+        o.m[10] = -1.0f / max(0.001f, zf - zn);
+        o.m[11] = -zn / max(0.001f, zf - zn);
+        o.m[15] = 1.0f;
+        return o;
+    }
+
+    static void finalize_mesh_bounds(MeshData3D& mesh) {
+        if (mesh.vertices.empty()) {
+            mesh.bbox_min = { -0.5f, -0.5f, -0.5f };
+            mesh.bbox_max = { 0.5f, 0.5f, 0.5f };
+            mesh.valid = false;
+            return;
+        }
+        mesh.bbox_min = { 1e9f, 1e9f, 1e9f };
+        mesh.bbox_max = { -1e9f, -1e9f, -1e9f };
+        for (const auto& v : mesh.vertices) {
+            mesh.bbox_min.x = min(mesh.bbox_min.x, v.px);
+            mesh.bbox_min.y = min(mesh.bbox_min.y, v.py);
+            mesh.bbox_min.z = min(mesh.bbox_min.z, v.pz);
+            mesh.bbox_max.x = max(mesh.bbox_max.x, v.px);
+            mesh.bbox_max.y = max(mesh.bbox_max.y, v.py);
+            mesh.bbox_max.z = max(mesh.bbox_max.z, v.pz);
+        }
+        mesh.valid = true;
+    }
+
+    static MeshData3D build_cube_mesh() {
+        MeshData3D m;
+        struct Face { float nx, ny, nz; float v[4][5]; };
+        static const Face faces[6] = {
+            { 0, 0, 1,  { {-0.5f,-0.5f, 0.5f,0,1}, { 0.5f,-0.5f, 0.5f,1,1}, { 0.5f, 0.5f, 0.5f,1,0}, {-0.5f, 0.5f, 0.5f,0,0} } },
+            { 0, 0,-1,  { { 0.5f,-0.5f,-0.5f,0,1}, {-0.5f,-0.5f,-0.5f,1,1}, {-0.5f, 0.5f,-0.5f,1,0}, { 0.5f, 0.5f,-0.5f,0,0} } },
+            { 1, 0, 0,  { { 0.5f,-0.5f, 0.5f,0,1}, { 0.5f,-0.5f,-0.5f,1,1}, { 0.5f, 0.5f,-0.5f,1,0}, { 0.5f, 0.5f, 0.5f,0,0} } },
+            {-1, 0, 0,  { {-0.5f,-0.5f,-0.5f,0,1}, {-0.5f,-0.5f, 0.5f,1,1}, {-0.5f, 0.5f, 0.5f,1,0}, {-0.5f, 0.5f,-0.5f,0,0} } },
+            { 0, 1, 0,  { {-0.5f, 0.5f, 0.5f,0,1}, { 0.5f, 0.5f, 0.5f,1,1}, { 0.5f, 0.5f,-0.5f,1,0}, {-0.5f, 0.5f,-0.5f,0,0} } },
+            { 0,-1, 0,  { {-0.5f,-0.5f,-0.5f,0,1}, { 0,-0.5f,-0.5f,1,1}, { 0.5f,-0.5f, 0.5f,1,0}, {-0.5f,-0.5f, 0.5f,0,0} } }
+        };
+        for (int f = 0; f < 6; ++f) {
+            uint32_t base = (uint32_t)m.vertices.size();
+            for (int i = 0; i < 4; ++i) {
+                float px = (f == 5 && i == 1) ? 0.5f : faces[f].v[i][0];
+                m.vertices.push_back({ px, faces[f].v[i][1], faces[f].v[i][2], faces[f].nx, faces[f].ny, faces[f].nz, faces[f].v[i][3], faces[f].v[i][4] });
+            }
+            m.indices.push_back(base); m.indices.push_back(base + 1); m.indices.push_back(base + 2);
+            m.indices.push_back(base); m.indices.push_back(base + 2); m.indices.push_back(base + 3);
+        }
+        finalize_mesh_bounds(m);
+        return m;
+    }
+
+    static MeshData3D build_plane_mesh() {
+        MeshData3D m;
+        m.vertices = {
+            { -1.0f, 0.0f,  1.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f },
+            {  1.0f, 0.0f,  1.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f },
+            {  1.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f },
+            { -1.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f }
+        };
+        m.indices = { 0, 1, 2, 0, 2, 3 };
+        finalize_mesh_bounds(m);
+        m.bbox_min.y = -0.02f; m.bbox_max.y = 0.02f;
+        return m;
+    }
+
+    static MeshData3D build_sphere_mesh(int slices = 24, int stacks = 16) {
+        MeshData3D m;
+        constexpr float kPi = 3.1415926535f;
+        for (int iy = 0; iy <= stacks; ++iy) {
+            float v = (float)iy / (float)stacks;
+            float phi = v * kPi;
+            for (int ix = 0; ix <= slices; ++ix) {
+                float u = (float)ix / (float)slices;
+                float theta = u * 2.0f * kPi;
+                float nx = sinf(phi) * cosf(theta);
+                float ny = cosf(phi);
+                float nz = sinf(phi) * sinf(theta);
+                m.vertices.push_back({ nx * 0.5f, ny * 0.5f, nz * 0.5f, nx, ny, nz, u, v });
+            }
+        }
+        int stride = slices + 1;
+        for (int iy = 0; iy < stacks; ++iy) {
+            for (int ix = 0; ix < slices; ++ix) {
+                uint32_t a = (uint32_t)(iy * stride + ix);
+                uint32_t b = a + 1;
+                uint32_t c = a + stride;
+                uint32_t d = c + 1;
+                m.indices.push_back(a); m.indices.push_back(c); m.indices.push_back(b);
+                m.indices.push_back(b); m.indices.push_back(c); m.indices.push_back(d);
+            }
+        }
+        finalize_mesh_bounds(m);
+        return m;
+    }
+
+    static MeshData3D build_cylinder_mesh(int segs = 24, bool is_cone = false) {
+        MeshData3D m;
+        constexpr float kPi = 3.1415926535f;
+        float topR = is_cone ? 0.0f : 0.5f;
+        float slopeY = is_cone ? 0.4472136f : 0.0f;
+        float slopeXZ = is_cone ? 0.8944272f : 1.0f;
+        // Side
+        for (int i = 0; i <= segs; ++i) {
+            float u = (float)i / (float)segs;
+            float ang = u * 2.0f * kPi;
+            float ca = cosf(ang), sa = sinf(ang);
+            Vec3f n = v3_norm({ ca * slopeXZ, slopeY, sa * slopeXZ });
+            m.vertices.push_back({ ca * 0.5f, -0.5f, sa * 0.5f, n.x, n.y, n.z, u, 1.0f });
+            m.vertices.push_back({ ca * topR,  0.5f, sa * topR, n.x, n.y, n.z, u, 0.0f });
+        }
+        for (int i = 0; i < segs; ++i) {
+            uint32_t b = (uint32_t)(i * 2);
+            m.indices.push_back(b); m.indices.push_back(b + 1); m.indices.push_back(b + 2);
+            m.indices.push_back(b + 2); m.indices.push_back(b + 1); m.indices.push_back(b + 3);
+        }
+        // Bottom cap
+        uint32_t botC = (uint32_t)m.vertices.size();
+        m.vertices.push_back({ 0.0f, -0.5f, 0.0f, 0.0f, -1.0f, 0.0f, 0.5f, 0.5f });
+        for (int i = 0; i <= segs; ++i) {
+            float ang = (float)i / (float)segs * 2.0f * kPi;
+            m.vertices.push_back({ cosf(ang) * 0.5f, -0.5f, sinf(ang) * 0.5f, 0.0f, -1.0f, 0.0f, 0.5f, 0.5f });
+        }
+        for (int i = 0; i < segs; ++i) {
+            m.indices.push_back(botC); m.indices.push_back(botC + 1 + i); m.indices.push_back(botC + 2 + i);
+        }
+        if (!is_cone) {
+            uint32_t topC = (uint32_t)m.vertices.size();
+            m.vertices.push_back({ 0.0f, 0.5f, 0.0f, 0.0f, 1.0f, 0.0f, 0.5f, 0.5f });
+            for (int i = 0; i <= segs; ++i) {
+                float ang = (float)i / (float)segs * 2.0f * kPi;
+                m.vertices.push_back({ cosf(ang) * 0.5f, 0.5f, sinf(ang) * 0.5f, 0.0f, 1.0f, 0.0f, 0.5f, 0.5f });
+            }
+            for (int i = 0; i < segs; ++i) {
+                m.indices.push_back(topC); m.indices.push_back(topC + 2 + i); m.indices.push_back(topC + 1 + i);
+            }
+        }
+        finalize_mesh_bounds(m);
+        return m;
+    }
+
+    static MeshData3D build_torus_mesh(int maj = 28, int min_s = 16, float R = 0.5f, float r = 0.18f) {
+        MeshData3D m;
+        constexpr float kPi = 3.1415926535f;
+        for (int i = 0; i <= maj; ++i) {
+            float u = (float)i / (float)maj;
+            float phi = u * 2.0f * kPi;
+            float cp = cosf(phi), sp = sinf(phi);
+            for (int j = 0; j <= min_s; ++j) {
+                float v = (float)j / (float)min_s;
+                float theta = v * 2.0f * kPi;
+                float ct = cosf(theta), st = sinf(theta);
+                float px = (R + r * ct) * cp;
+                float py = r * st;
+                float pz = (R + r * ct) * sp;
+                Vec3f n = v3_norm({ ct * cp, st, ct * sp });
+                m.vertices.push_back({ px, py, pz, n.x, n.y, n.z, u, v });
+            }
+        }
+        int stride = min_s + 1;
+        for (int i = 0; i < maj; ++i) {
+            for (int j = 0; j < min_s; ++j) {
+                uint32_t a = (uint32_t)(i * stride + j);
+                uint32_t b = a + stride;
+                m.indices.push_back(a); m.indices.push_back(b); m.indices.push_back(a + 1);
+                m.indices.push_back(a + 1); m.indices.push_back(b); m.indices.push_back(b + 1);
+            }
+        }
+        finalize_mesh_bounds(m);
+        return m;
+    }
+
+    static MeshData3D load_wavefront_obj(const string& path) {
+        MeshData3D m;
+        ifstream f(path);
+        if (!f.is_open()) return build_cube_mesh();
+        vector<Vec3f> pos;
+        vector<Vec3f> norm;
+        vector<pair<float, float>> uv;
+        string line;
+        while (getline(f, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            stringstream ss(line);
+            string tag;
+            ss >> tag;
+            if (tag == "v") {
+                Vec3f p; ss >> p.x >> p.y >> p.z; pos.push_back(p);
+            } else if (tag == "vn") {
+                Vec3f n; ss >> n.x >> n.y >> n.z; norm.push_back(v3_norm(n));
+            } else if (tag == "vt") {
+                float u = 0, v = 0; ss >> u >> v; uv.emplace_back(u, 1.0f - v);
+            } else if (tag == "f") {
+                vector<uint32_t> face_verts;
+                string tok;
+                while (ss >> tok) {
+                    int vi = 0, ti = 0, ni = 0;
+                    size_t s1 = tok.find('/');
+                    if (s1 == string::npos) {
+                        vi = stoi(tok);
+                    } else {
+                        vi = stoi(tok.substr(0, s1));
+                        size_t s2 = tok.find('/', s1 + 1);
+                        if (s2 == string::npos) {
+                            string tstr = tok.substr(s1 + 1);
+                            if (!tstr.empty()) ti = stoi(tstr);
+                        } else {
+                            string tstr = tok.substr(s1 + 1, s2 - s1 - 1);
+                            string nstr = tok.substr(s2 + 1);
+                            if (!tstr.empty()) ti = stoi(tstr);
+                            if (!nstr.empty()) ni = stoi(nstr);
+                        }
+                    }
+                    if (vi < 0) vi = (int)pos.size() + vi + 1;
+                    if (ti < 0) ti = (int)uv.size() + ti + 1;
+                    if (ni < 0) ni = (int)norm.size() + ni + 1;
+                    Vec3f p = (vi >= 1 && vi <= (int)pos.size()) ? pos[vi - 1] : Vec3f{};
+                    Vec3f n = (ni >= 1 && ni <= (int)norm.size()) ? norm[ni - 1] : Vec3f{ 0, 1, 0 };
+                    float tu = (ti >= 1 && ti <= (int)uv.size()) ? uv[ti - 1].first : 0.0f;
+                    float tv = (ti >= 1 && ti <= (int)uv.size()) ? uv[ti - 1].second : 0.0f;
+                    uint32_t out_idx = (uint32_t)m.vertices.size();
+                    m.vertices.push_back({ p.x, p.y, p.z, n.x, n.y, n.z, tu, tv });
+                    face_verts.push_back(out_idx);
+                }
+                for (size_t k = 1; k + 1 < face_verts.size(); ++k) {
+                    m.indices.push_back(face_verts[0]);
+                    m.indices.push_back(face_verts[k]);
+                    m.indices.push_back(face_verts[k + 1]);
+                    if (norm.empty()) {
+                        auto& v0 = m.vertices[face_verts[0]];
+                        auto& v1 = m.vertices[face_verts[k]];
+                        auto& v2 = m.vertices[face_verts[k + 1]];
+                        Vec3f fn = v3_norm(v3_cross(
+                            { v1.px - v0.px, v1.py - v0.py, v1.pz - v0.pz },
+                            { v2.px - v0.px, v2.py - v0.py, v2.pz - v0.pz }
+                        ));
+                        v0.nx = v1.nx = v2.nx = fn.x;
+                        v0.ny = v1.ny = v2.ny = fn.y;
+                        v0.nz = v1.nz = v2.nz = fn.z;
+                    }
+                }
+            }
+        }
+        if (m.vertices.empty() || m.indices.empty()) return build_cube_mesh();
+        finalize_mesh_bounds(m);
+        return m;
+    }
+
+    const MeshData3D& get_or_build_mesh(const string& kind, const string& mesh_path) {
+        string key = (kind == "mesh") ? ("mesh:" + mesh_path) : ("prim:" + kind);
+        auto it = g_mesh_cache.find(key);
+        if (it != g_mesh_cache.end()) return it->second;
+        if (kind == "sphere") g_mesh_cache[key] = build_sphere_mesh();
+        else if (kind == "plane") g_mesh_cache[key] = build_plane_mesh();
+        else if (kind == "cylinder") g_mesh_cache[key] = build_cylinder_mesh(24, false);
+        else if (kind == "cone") g_mesh_cache[key] = build_cylinder_mesh(24, true);
+        else if (kind == "torus") g_mesh_cache[key] = build_torus_mesh();
+        else if (kind == "mesh" && !mesh_path.empty()) g_mesh_cache[key] = load_wavefront_obj(mesh_path);
+        else g_mesh_cache[key] = build_cube_mesh();
+        return g_mesh_cache[key];
+    }
+
+    int mouse_x() { return g_last_mouse_x; }
+    int mouse_y() { return g_last_mouse_y; }
+
+    static void request_redraw() {
+#if defined(_WIN32)
+        if (g_hwnd_main && IsWindow(g_hwnd_main)) InvalidateRect(g_hwnd_main, NULL, FALSE);
+#endif
+    }
+
+    void obj_pos(const string& id, double x, double y, double z) {
+        for (auto& sc : g_scenes3d)
+            for (auto& o : sc.objects)
+                if (o.id == id) { o.pos = { (float)x, (float)y, (float)z }; request_redraw(); }
+    }
+    void obj_rot(const string& id, double rx, double ry, double rz) {
+        for (auto& sc : g_scenes3d)
+            for (auto& o : sc.objects)
+                if (o.id == id) { o.rot = { (float)rx, (float)ry, (float)rz }; request_redraw(); }
+    }
+    void obj_scale(const string& id, double sx, double sy, double sz) {
+        for (auto& sc : g_scenes3d)
+            for (auto& o : sc.objects)
+                if (o.id == id) { o.scale = { (float)sx, (float)sy, (float)sz }; request_redraw(); }
+    }
+    void obj_color(const string& id, const string& hex) {
+        uint8_t r = 255, g = 255, b = 255, a = 255; bool has_a = false;
+        if (!hex_to_rgba(hex, r, g, b, a, has_a)) {
+            COLORREF c = hex_to_rgb(hex); r = GetRValue(c); g = GetGValue(c); b = GetBValue(c); a = 255;
+        }
+        for (auto& sc : g_scenes3d)
+            for (auto& o : sc.objects)
+                if (o.id == id) { o.r = r; o.g = g; o.b = b; o.a = a; request_redraw(); }
+    }
+    void obj_visible(const string& id, bool visible) {
+        for (auto& sc : g_scenes3d)
+            for (auto& o : sc.objects)
+                if (o.id == id) { o.visible = visible; request_redraw(); }
+    }
+    void cam_pos(double x, double y, double z) {
+        for (auto& sc : g_scenes3d) { sc.camera.pos = { (float)x, (float)y, (float)z }; sc.camera.orbit_init = false; }
+        request_redraw();
+    }
+    void cam_look(double x, double y, double z) {
+        for (auto& sc : g_scenes3d) { sc.camera.look = { (float)x, (float)y, (float)z }; sc.camera.orbit_init = false; }
+        request_redraw();
+    }
+    void cam_fov(double fov) {
+        for (auto& sc : g_scenes3d) sc.camera.fov = max(15.0f, min(140.0f, (float)fov));
+        request_redraw();
+    }
+    void light_pos(const string& id, double x, double y, double z) {
+        for (auto& sc : g_scenes3d)
+            for (auto& l : sc.lights)
+                if (l.id == id) { l.pos = { (float)x, (float)y, (float)z }; request_redraw(); }
+    }
+    void light_color(const string& id, const string& hex) {
+        COLORREF c = hex_to_rgb(hex);
+        for (auto& sc : g_scenes3d)
+            for (auto& l : sc.lights)
+                if (l.id == id) { l.r = GetRValue(c); l.g = GetGValue(c); l.b = GetBValue(c); request_redraw(); }
+    }
+
+    string raycast_hit(const string& scene_id, double mx, double my) {
+        int sc_idx = -1;
+        const UIElement* sc_elem = nullptr;
+        for (const auto& el : elements) {
+            if (el.is_scene3d && el.scene3d_index >= 0 && el.scene3d_index < (int)g_scenes3d.size()) {
+                if (scene_id.empty() || el.id == scene_id || g_scenes3d[el.scene3d_index].scene_id == scene_id) {
+                    sc_idx = el.scene3d_index;
+                    sc_elem = &el;
+                    break;
+                }
+            }
+        }
+        if (sc_idx < 0 || !sc_elem || sc_elem->w <= 0 || sc_elem->h <= 0) return "";
+        const Scene3DData& sc = g_scenes3d[sc_idx];
+
+        float nx = ((float)mx - (float)sc_elem->x) / (float)sc_elem->w * 2.0f - 1.0f;
+        float ny = 1.0f - ((float)my - (float)sc_elem->y) / (float)sc_elem->h * 2.0f;
+        float aspect = (float)sc_elem->w / (float)sc_elem->h;
+        float tanHalf = tanf(sc.camera.fov * 0.5f * 3.1415926535f / 180.0f);
+
+        Vec3f zaxis = v3_norm(v3_sub(sc.camera.pos, sc.camera.look));
+        Vec3f up = { 0.0f, 1.0f, 0.0f };
+        if (fabsf(v3_dot(zaxis, up)) > 0.999f) up = { 0.0f, 0.0f, 1.0f };
+        Vec3f xaxis = v3_norm(v3_cross(up, zaxis));
+        Vec3f yaxis = v3_cross(zaxis, xaxis);
+
+        Vec3f view_d = { nx * aspect * tanHalf, ny * tanHalf, -1.0f };
+        Vec3f world_d = v3_norm({
+            xaxis.x * view_d.x + yaxis.x * view_d.y + zaxis.x * view_d.z,
+            xaxis.y * view_d.x + yaxis.y * view_d.y + zaxis.y * view_d.z,
+            xaxis.z * view_d.x + yaxis.z * view_d.y + zaxis.z * view_d.z
+        });
+        Vec3f world_o = sc.camera.pos;
+
+        float best_t = 1e9f;
+        string best_id;
+        constexpr float kD2R = 3.1415926535f / 180.0f;
+
+        for (const auto& obj : sc.objects) {
+            if (!obj.visible) continue;
+            Vec3f rel_o = v3_sub(world_o, obj.pos);
+            float cx = cosf(-obj.rot.x * kD2R), sx = sinf(-obj.rot.x * kD2R);
+            float cy = cosf(-obj.rot.y * kD2R), sy = sinf(-obj.rot.y * kD2R);
+            float cz = cosf(-obj.rot.z * kD2R), sz = sinf(-obj.rot.z * kD2R);
+
+            auto unrot = [&](Vec3f v) -> Vec3f {
+                // Inverse of Rz*Ry*Rx is Rx(-x)*Ry(-y)*Rz(-z)
+                Vec3f a = { v.x * cz - v.y * sz, v.x * sz + v.y * cz, v.z };
+                Vec3f b = { a.x * cy + a.z * sy, a.y, -a.x * sy + a.z * cy };
+                return { b.x, b.y * cx - b.z * sx, b.y * sx + b.z * cx };
+            };
+            Vec3f lo = unrot(rel_o);
+            Vec3f ld = unrot(world_d);
+            float sx_inv = (fabsf(obj.scale.x) > 1e-4f) ? (1.0f / obj.scale.x) : 1.0f;
+            float sy_inv = (fabsf(obj.scale.y) > 1e-4f) ? (1.0f / obj.scale.y) : 1.0f;
+            float sz_inv = (fabsf(obj.scale.z) > 1e-4f) ? (1.0f / obj.scale.z) : 1.0f;
+            lo = { lo.x * sx_inv, lo.y * sy_inv, lo.z * sz_inv };
+            ld = { ld.x * sx_inv, ld.y * sy_inv, ld.z * sz_inv };
+
+            float hit_t = -1.0f;
+            if (obj.kind == "sphere") {
+                float A = v3_dot(ld, ld);
+                float B = 2.0f * v3_dot(lo, ld);
+                float C = v3_dot(lo, lo) - 0.25f;
+                float disc = B * B - 4.0f * A * C;
+                if (disc >= 0.0f) {
+                    float sq = sqrtf(disc);
+                    float t0 = (-B - sq) / (2.0f * A);
+                    float t1 = (-B + sq) / (2.0f * A);
+                    hit_t = (t0 > 0.0f) ? t0 : t1;
+                }
+            } else {
+                const MeshData3D& mesh = get_or_build_mesh(obj.kind, obj.mesh_path);
+                float tmin = 0.0f, tmax = 1e9f;
+                float loA[3] = { lo.x, lo.y, lo.z };
+                float ldA[3] = { ld.x, ld.y, ld.z };
+                float mnA[3] = { mesh.bbox_min.x, mesh.bbox_min.y, mesh.bbox_min.z };
+                float mxA[3] = { mesh.bbox_max.x, mesh.bbox_max.y, mesh.bbox_max.z };
+                bool ok = true;
+                for (int ax = 0; ax < 3; ++ax) {
+                    if (fabsf(ldA[ax]) < 1e-6f) {
+                        if (loA[ax] < mnA[ax] || loA[ax] > mxA[ax]) { ok = false; break; }
+                    } else {
+                        float t1 = (mnA[ax] - loA[ax]) / ldA[ax];
+                        float t2 = (mxA[ax] - loA[ax]) / ldA[ax];
+                        if (t1 > t2) swap(t1, t2);
+                        tmin = max(tmin, t1);
+                        tmax = min(tmax, t2);
+                        if (tmin > tmax) { ok = false; break; }
+                    }
+                }
+                if (ok && tmin >= 0.0f) hit_t = tmin;
+            }
+            if (hit_t > 0.0f && hit_t < best_t) {
+                best_t = hit_t;
+                best_id = obj.id;
+            }
+        }
+        return best_id;
+    }
+
+    bool load_rgba_image(const string& path, int& out_w, int& out_h, vector<uint32_t>& out_bgra) {
+#if defined(_WIN32)
+        if (path.empty()) return false;
+        wstring wp = utf8_to_wstring(path);
+        Bitmap bmp(wp.c_str());
+        if (bmp.GetLastStatus() != Ok) return false;
+        out_w = (int)bmp.GetWidth();
+        out_h = (int)bmp.GetHeight();
+        if (out_w <= 0 || out_h <= 0) return false;
+        BitmapData bd = {};
+        Rect rc(0, 0, out_w, out_h);
+        if (bmp.LockBits(&rc, ImageLockModeRead, PixelFormat32bppARGB, &bd) != Ok) return false;
+        out_bgra.resize((size_t)out_w * (size_t)out_h);
+        const uint8_t* src = static_cast<const uint8_t*>(bd.Scan0);
+        for (int y = 0; y < out_h; ++y) {
+            std::memcpy(&out_bgra[(size_t)y * (size_t)out_w], src + (size_t)y * (size_t)bd.Stride, (size_t)out_w * 4);
+        }
+        bmp.UnlockBits(&bd);
+        return true;
+#else
+        (void)path; (void)out_w; (void)out_h; (void)out_bgra;
+        return false;
+#endif
+    }
 }
+
+bool CpuLegacyRenderer::initialize(HWND hwnd, int width, int height) {
+    (void)hwnd; (void)width; (void)height;
+    return true;
+}
+
+void CpuLegacyRenderer::resize(int width, int height) {
+    (void)width; (void)height;
+}
+
+bool CpuLegacyRenderer::render_frame(const GuiRenderState& state, void* native_paint_ctx) {
+    GrassGUI::render_legacy_frame_internal(state, native_paint_ctx);
+    return true;
+}
+
+void CpuLegacyRenderer::shutdown() {}

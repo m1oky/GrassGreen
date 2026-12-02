@@ -27,6 +27,7 @@ namespace grass::native {
         populate_net(ctx);
         populate_json(ctx);
         populate_disp(ctx);
+        populate_display(ctx);
         populate_game2d(ctx);
         populate_physics3d(ctx);
         populate_memory(ctx);
@@ -180,6 +181,7 @@ namespace grass::native {
         register_extern("CopyFileA", "kernel32.dll", i32_t, { ptr_t, ptr_t, i32_t }, backend::TargetABI::Win64);
         register_extern("lstrlenA", "kernel32.dll", i64_t, { ptr_t }, backend::TargetABI::Win64);
         register_extern("lstrlenW", "kernel32.dll", i64_t, { ptr_t }, backend::TargetABI::Win64);
+        register_extern("lstrcmpA", "kernel32.dll", i32_t, { ptr_t, ptr_t }, backend::TargetABI::Win64);
         register_extern("Sleep", "kernel32.dll", v_t, { i32_t }, backend::TargetABI::Win64);
         register_extern("GetTickCount64", "kernel32.dll", i64_t, {}, backend::TargetABI::Win64);
         register_extern("QueryPerformanceFrequency", "kernel32.dll", i32_t, { ptr_t }, backend::TargetABI::Win64);

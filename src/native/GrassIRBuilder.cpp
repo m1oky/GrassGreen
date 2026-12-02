@@ -753,5 +753,16 @@ namespace grass::ir {
         return insert_instruction(std::move(inst));
     }
 
+    IRInst* IRBuilder::create_inline_asm(const std::string& text, std::vector<uint8_t> bytes) {
+        IRType* void_t = function_->parent ? function_->parent->context.get_void_type() : nullptr;
+        auto inst = std::make_unique<IRInst>();
+        inst->op = IROp::InlineAsm;
+        inst->type = void_t;
+        inst->asm_text = text;
+        inst->asm_bytes = std::move(bytes);
+        inst->is_volatile = true;
+        return insert_instruction(std::move(inst));
+    }
+
 
 } // namespace grass::ir

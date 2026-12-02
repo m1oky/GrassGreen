@@ -88,14 +88,53 @@ namespace grass::codegen {
             if (!rhs) return 0;
             ir::IRType* t1 = builder_.get_function()->has_value(lhs) ? builder_.get_function()->get_value(lhs).type : nullptr;
             ir::IRType* t2 = builder_.get_function()->has_value(rhs) ? builder_.get_function()->get_value(rhs).type : nullptr;
-            if (t1 && t2 && t1->is_pointer() && t1->element_type && t1->element_type->is_i8() &&
-                t2->is_pointer() && t2->element_type && t2->element_type->is_i8()) {
-                ir::ValueId eq = builder_.create_call("grass_str_eq", ctx_.get_i64_type(), {
-                    coerce_type(lhs, ctx_.get_ptr_type()),
-                    coerce_type(rhs, ctx_.get_ptr_type())
-                });
-                if (op == TOK_EQ) lhs = builder_.create_icmp_ne(eq, builder_.create_const_i64(0));
-                else lhs = builder_.create_icmp_eq(eq, builder_.create_const_i64(0));
+            if (t1 && t2 && t1->is_pointer() && t2->is_pointer() &&
+                t1->element_type && t1->element_type->bit_width() == 8 &&
+                t2->element_type && t2->element_type->bit_width() == 8) {
+                // Content-based null-safe string equality (lstrcmpA / strcmp)
+                ir::IRType* i8_ptr_t = ctx_.get_ptr_type(ctx_.get_i8_type());
+                ir::IRType* i1_t = ctx_.get_i1_type();
+                ir::IRType* i32_t = ctx_.get_i32_type();
+                ir::IRType* i64_t = ctx_.get_i64_type();
+                ir::ValueId s1 = coerce_type(lhs, i8_ptr_t);
+                ir::ValueId s2 = coerce_type(rhs, i8_ptr_t);
+                ir::ValueId p1_int = coerce_type(s1, i64_t);
+                ir::ValueId p2_int = coerce_type(s2, i64_t);
+                ir::ValueId same_ptr = builder_.create_icmp_eq(p1_int, p2_int);
+
+                ir::BasicBlock* entry_bb = builder_.get_insert_block();
+                ir::BasicBlock* check_null_bb = builder_.create_block("streq_null");
+                ir::BasicBlock* do_cmp_bb = builder_.create_block("streq_cmp");
+                ir::BasicBlock* merge_bb = builder_.create_block("streq_done");
+
+                builder_.create_branch(same_ptr, merge_bb, check_null_bb);
+
+                builder_.set_insert_point(check_null_bb);
+                ir::ValueId zero_i64 = builder_.create_const_i64(0);
+                ir::ValueId n1 = builder_.create_icmp_eq(p1_int, zero_i64);
+                ir::ValueId n2 = builder_.create_icmp_eq(p2_int, zero_i64);
+                ir::ValueId any_null = builder_.create_or(n1, n2);
+                builder_.create_branch(any_null, merge_bb, do_cmp_bb);
+
+                builder_.set_insert_point(do_cmp_bb);
+                bool is_win = (module_.abi == backend::TargetABI::Win64 || module_.abi == backend::TargetABI::Cdecl32);
+                const char* fn_cmp = is_win ? "lstrcmpA" : "strcmp";
+                ir::ValueId cmp_val = coerce_type(builder_.create_call(fn_cmp, i32_t, { s1, s2 }), i32_t);
+                ir::ValueId eq_zero = builder_.create_icmp_eq(cmp_val, builder_.create_const_i32(0));
+                ir::BasicBlock* cmp_end_bb = builder_.get_insert_block();
+                builder_.create_jump(merge_bb);
+
+                builder_.set_insert_point(merge_bb);
+                ir::ValueId eq_phi = builder_.create_phi(i1_t, "streq_res");
+                builder_.add_phi_incoming(eq_phi, entry_bb, builder_.create_const_i1(true));
+                builder_.add_phi_incoming(eq_phi, check_null_bb, builder_.create_const_i1(false));
+                builder_.add_phi_incoming(eq_phi, cmp_end_bb, eq_zero);
+
+                if (op == TOK_EQ) {
+                    lhs = eq_phi;
+                } else {
+                    lhs = builder_.create_icmp_eq(eq_phi, builder_.create_const_i1(false));
+                }
                 continue;
             }
             if (t1 && t2 && ((t1->is_pointer() && t2->is_integer()) || (t1->is_integer() && t2->is_pointer()))) {
@@ -128,16 +167,6 @@ namespace grass::codegen {
             if (!rhs) return 0;
             ir::IRType* t1 = builder_.get_function()->has_value(lhs) ? builder_.get_function()->get_value(lhs).type : nullptr;
             ir::IRType* t2 = builder_.get_function()->has_value(rhs) ? builder_.get_function()->get_value(rhs).type : nullptr;
-            if (t1 && t2 && t1->is_pointer() && t1->element_type && t1->element_type->is_i8() &&
-                t2->is_pointer() && t2->element_type && t2->element_type->is_i8()) {
-                ir::ValueId eq = builder_.create_call("grass_str_eq", ctx_.get_i64_type(), {
-                    coerce_type(lhs, ctx_.get_ptr_type()),
-                    coerce_type(rhs, ctx_.get_ptr_type())
-                });
-                if (op == TOK_EQ) lhs = builder_.create_icmp_ne(eq, builder_.create_const_i64(0));
-                else lhs = builder_.create_icmp_eq(eq, builder_.create_const_i64(0));
-                continue;
-            }
             if (t1 && t2 && ((t1->is_pointer() && t2->is_integer()) || (t1->is_integer() && t2->is_pointer()))) {
                 ir::IRType* i64_t = ctx_.get_i64_type();
                 lhs = coerce_type(lhs, i64_t);
@@ -190,13 +219,24 @@ namespace grass::codegen {
             ir::IRType* lt = builder_.get_function()->get_value(lhs).type;
             ir::IRType* rt = builder_.get_function()->get_value(rhs).type;
 
-            // String concatenation: string + string
-            if (op == TOK_PLUS && lt && lt->is_pointer() && lt->element_type && lt->element_type->is_i8() &&
-                rt && rt->is_pointer() && rt->element_type && rt->element_type->is_i8()) {
-                lhs = builder_.create_call("grass_str_concat", ctx_.get_ptr_type(ctx_.get_i8_type()), {
-                    coerce_type(lhs, ctx_.get_ptr_type()),
-                    coerce_type(rhs, ctx_.get_ptr_type())
-                });
+            // C-string concatenation: ptr + ptr (e.g. "text" + to_str(x))
+            if (op == TOK_PLUS && lt && lt->is_pointer() && rt && rt->is_pointer()) {
+                ir::IRType* i8_ptr_t = ctx_.get_ptr_type(ctx_.get_i8_type());
+                ir::IRType* i64_t = ctx_.get_i64_type();
+                bool is_win = (module_.abi == backend::TargetABI::Win64 || module_.abi == backend::TargetABI::Cdecl32);
+                const char* fn_len = is_win ? "lstrlenA" : "strlen";
+                const char* fn_cpy = is_win ? "lstrcpyA" : "strcpy";
+                const char* fn_cat = is_win ? "lstrcatA" : "strcat";
+                ir::ValueId s1 = coerce_type(lhs, i8_ptr_t);
+                ir::ValueId s2 = coerce_type(rhs, i8_ptr_t);
+                ir::ValueId l1 = coerce_type(builder_.create_call(fn_len, i64_t, { s1 }), i64_t);
+                ir::ValueId l2 = coerce_type(builder_.create_call(fn_len, i64_t, { s2 }), i64_t);
+                ir::ValueId sum_len = builder_.create_add(l1, l2);
+                ir::ValueId alloc_sz = builder_.create_add(sum_len, builder_.create_const_i64(1));
+                ir::ValueId buf = builder_.create_call("grass_alloc", i8_ptr_t, { alloc_sz });
+                builder_.create_call(fn_cpy, i8_ptr_t, { buf, s1 });
+                builder_.create_call(fn_cat, i8_ptr_t, { buf, s2 });
+                lhs = buf;
                 continue;
             }
 
@@ -217,7 +257,9 @@ namespace grass::codegen {
                 ir::ValueId res_i64 = (op == TOK_PLUS)
                     ? builder_.create_add(ptr_i64, scaled_rhs)
                     : builder_.create_sub(ptr_i64, scaled_rhs);
-                lhs = builder_.create_inttoptr(res_i64, lt);
+                ir::ValueId new_ptr = builder_.create_inttoptr(res_i64, lt);
+                propagate_volatile_ptr(new_ptr, lhs);
+                lhs = new_ptr;
                 continue;
             }
             // n + ptr
@@ -235,7 +277,9 @@ namespace grass::codegen {
                 }
                 ir::ValueId ptr_i64 = coerce_type(rhs, i64_t);
                 ir::ValueId res_i64 = builder_.create_add(scaled_lhs, ptr_i64);
-                lhs = builder_.create_inttoptr(res_i64, rt);
+                ir::ValueId new_ptr = builder_.create_inttoptr(res_i64, rt);
+                propagate_volatile_ptr(new_ptr, rhs);
+                lhs = new_ptr;
                 continue;
             }
             // ptr1 - ptr2: (ptr1 - ptr2) / sizeof(T)
@@ -260,12 +304,6 @@ namespace grass::codegen {
 
             match_types(lhs, rhs);
             lt = builder_.get_function()->get_value(lhs).type;
-            if (lt && lt->is_i8()) {
-                ir::IRType* i64_t = ctx_.get_i64_type();
-                lhs = coerce_type(lhs, i64_t);
-                rhs = coerce_type(rhs, i64_t);
-                lt = i64_t;
-            }
             if (lt && lt->is_floating_point()) {
                 if (op == TOK_PLUS) lhs = builder_.create_fadd(lhs, rhs);
                 else lhs = builder_.create_fsub(lhs, rhs);
@@ -287,12 +325,6 @@ namespace grass::codegen {
             if (!rhs) return 0;
             match_types(lhs, rhs);
             ir::IRType* lt = builder_.get_function()->get_value(lhs).type;
-            if (lt && lt->is_i8()) {
-                ir::IRType* i64_t = ctx_.get_i64_type();
-                lhs = coerce_type(lhs, i64_t);
-                rhs = coerce_type(rhs, i64_t);
-                lt = i64_t;
-            }
             if (lt && lt->is_floating_point()) {
                 if (op == TOK_STAR) lhs = builder_.create_fmul(lhs, rhs);
                 else if (op == TOK_SLASH) lhs = builder_.create_fdiv(lhs, rhs);
@@ -310,22 +342,11 @@ namespace grass::codegen {
         // Address-of operator &var, &arr[i], &obj.field, &ptr->field, &outer.inner.field
         if (match(TOK_AMP)) {
             if (peek().kind != TOK_IDENT) {
-                error = "Line " + std::to_string(peek().line) + ": Cannot take address of non-lvalue expression!";
+                error = "Line " + std::to_string(peek().span.line) + ": Cannot take address of non-lvalue expression!";
                 return 0;
             }
             std::string id = advance().text;
             const VarBinding* var = lookup_var(id);
-            if (!var && (peek().kind == TOK_COLON_COLON || peek().kind == TOK_DOT) && peek(1).kind == TOK_IDENT) {
-                std::string fld = peek(1).text;
-                if (const VarBinding* sf = lookup_static_field(id, fld)) {
-                    advance(); advance(); // ::/. field
-                    last_struct_name_.clear();
-                    return var_addr(sf);
-                }
-            }
-            if (!var && !current_class_context_.empty()) {
-                var = lookup_static_field(current_class_context_, id);
-            }
             if (!var) { error = "Undeclared variable: " + id; return 0; }
             last_expr_is_borrowed_ptr_ = true;
 
@@ -393,7 +414,7 @@ namespace grass::codegen {
             } else {
                 last_struct_name_.clear();
             }
-            return var->alloca_id;
+            return var_addr(var);
         }
 
         // Dereference operator *ptr
@@ -407,42 +428,39 @@ namespace grass::codegen {
                        pt->element_type->element_type && pt->element_type->element_type->is_struct()) {
                 last_struct_name_ = pt->element_type->element_type->struct_name;
             }
-            return builder_.create_load(ptr_val, "deref");
+            bool pvol = is_volatile_ptr(ptr_val);
+            ir::ValueId loaded = emit_load_maybe_volatile(ptr_val, pvol, "deref");
+            if (pvol && pt && pt->is_pointer() && pt->element_type && pt->element_type->is_pointer()) {
+                mark_value_volatile(loaded);
+            }
+            return loaded;
         }
 
-        // C-style cast (Type*)expr or (Type)expr
+        // C-style cast (Type*)expr or (ptr<T>)expr or (Type)expr
         if (peek().kind == TOK_LPAREN) {
-            size_t off = 1;
-            if (peek(off).kind == TOK_IDENT && (is_type_or_func_keyword(peek(off).text) || (oop_mgr_ && oop_mgr_->has_class(peek(off).text)))) {
-                std::string tname = peek(off).text;
-                off++;
-                while (peek(off).kind == TOK_COLON_COLON) {
-                    off++;
-                    if (peek(off).kind == TOK_IDENT) { tname += "::" + peek(off).text; off++; } else break;
-                }
-                int ptr_cnt = 0;
-                while (peek(off).kind == TOK_STAR) { ptr_cnt++; off++; }
-                if (peek(off).kind == TOK_RPAREN) {
-                    auto next_k = peek(off + 1).kind;
-                    if (next_k == TOK_IDENT || next_k == TOK_NUMBER || next_k == TOK_STRING || next_k == TOK_CHAR ||
-                        next_k == TOK_LPAREN || next_k == TOK_STAR || next_k == TOK_AMP ||
-                        next_k == TOK_MINUS || next_k == TOK_NULLPTR) {
-                        advance(); // consume '('
-                        advance(); // consume base type identifier
-                        while (match(TOK_COLON_COLON)) {
-                            if (peek().kind == TOK_IDENT) advance();
-                        }
-                        ir::IRType* tgt_t = parse_type_name(tname);
-                        while (match(TOK_STAR)) tgt_t = ctx_.get_ptr_type(tgt_t);
-                        match(TOK_RPAREN);
-                        ir::ValueId val = parse_unary(error);
-                        if (!val) return 0;
-                        if (tgt_t && tgt_t->is_pointer() && tgt_t->element_type && tgt_t->element_type->is_struct()) {
-                            last_struct_name_ = tgt_t->element_type->struct_name;
-                            last_expr_is_borrowed_ptr_ = true;
-                        }
-                        return coerce_type(val, tgt_t);
+            int rparen_off = 0;
+            if (is_cast_ahead(1, rparen_off)) {
+                auto next_k = peek(rparen_off + 1).kind;
+                if (next_k == TOK_IDENT || next_k == TOK_NUMBER || next_k == TOK_STRING ||
+                    next_k == TOK_LPAREN || next_k == TOK_STAR || next_k == TOK_AMP ||
+                    next_k == TOK_MINUS || next_k == TOK_TILDE || next_k == TOK_NOT ||
+                    next_k == TOK_NULLPTR || next_k == TOK_SIZEOF) {
+                    advance(); // consume '('
+                    ir::IRType* tgt_t = nullptr;
+                    std::string tn, sn, ves;
+                    ir::IRType* ve = nullptr;
+                    bool eptr = false, cvol = false, ivec = false;
+                    if (!parse_ir_type_spec(tgt_t, tn, sn, eptr, cvol, ivec, ve, ves, error)) return 0;
+                    consume(TOK_RPAREN, "Expected ')' in cast", error);
+                    ir::ValueId val = parse_unary(error);
+                    if (!val) return 0;
+                    if (tgt_t && tgt_t->is_pointer() && tgt_t->element_type && tgt_t->element_type->is_struct()) {
+                        last_struct_name_ = tgt_t->element_type->struct_name;
+                        last_expr_is_borrowed_ptr_ = true;
                     }
+                    ir::ValueId res = coerce_type(val, tgt_t);
+                    if (cvol || is_volatile_ptr(val)) mark_value_volatile(res);
+                    return res;
                 }
             }
         }
@@ -470,125 +488,33 @@ namespace grass::codegen {
             ir::ValueId operand = parse_unary(error);
             return builder_.create_not(operand);
         }
-        if (match(TOK_INC) || match(TOK_DEC)) {
-            bool is_inc = (tokens_[pos_ - 1].kind == TOK_INC);
-            if (peek().kind != TOK_IDENT) {
-                record_error_loc(peek());
-                error = std::string("Expected variable or lvalue after prefix '") + (is_inc ? "++" : "--") + "'";
-                return 0;
+        if (match(TOK_INC)) {
+            // Prefix ++x
+            if (peek().kind == TOK_IDENT) {
+                std::string var_name = advance().text;
+                const VarBinding* var = lookup_var(var_name);
+                if (!var) { error = "Undeclared variable: " + var_name; return 0; }
+                ir::ValueId vaddr = var_addr(var);
+                ir::ValueId cur = builder_.create_load(vaddr, var_name);
+                ir::ValueId one = builder_.create_const_int(var->type, 1);
+                ir::ValueId next = builder_.create_add(cur, one);
+                builder_.create_store(next, vaddr);
+                return next;
             }
-            GrassToken id_tok = advance();
-            std::string var_name = id_tok.text;
-
-            // Static field prefix ++/--: ++ClassName::field or ++ClassName.field
-            if ((peek().kind == TOK_COLON_COLON ||
-                 (peek().kind == TOK_DOT && !lookup_var(var_name) && oop_mgr_ && oop_mgr_->has_class(var_name))) &&
-                peek(1).kind == TOK_IDENT) {
-                std::string f = peek(1).text;
-                if (const VarBinding* sf = lookup_static_field(var_name, f)) {
-                    advance(); advance();
-                    return emit_inc_dec_addr(var_addr(sf), sf->type, is_inc, true, f);
-                }
+        }
+        if (match(TOK_DEC)) {
+            // Prefix --x
+            if (peek().kind == TOK_IDENT) {
+                std::string var_name = advance().text;
+                const VarBinding* var = lookup_var(var_name);
+                if (!var) { error = "Undeclared variable: " + var_name; return 0; }
+                ir::ValueId vaddr = var_addr(var);
+                ir::ValueId cur = builder_.create_load(vaddr, var_name);
+                ir::ValueId one = builder_.create_const_int(var->type, 1);
+                ir::ValueId next = builder_.create_sub(cur, one);
+                builder_.create_store(next, vaddr);
+                return next;
             }
-
-            // Member chain prefix ++/--: ++this.pos, ++obj.field, ++a.b.c
-            if (peek().kind == TOK_DOT || peek().kind == TOK_ARROW) {
-                const VarBinding* obj_var = lookup_var(var_name);
-                ir::ValueId inst_ptr = 0;
-                std::string sname;
-                if (obj_var) {
-                    inst_ptr = (obj_var->type && obj_var->type->is_pointer())
-                        ? builder_.create_load(obj_var->alloca_id, var_name + "_ptr")
-                        : obj_var->alloca_id;
-                    sname = obj_var->struct_type_name;
-                } else if (!current_class_context_.empty() && oop_mgr_) {
-                    const VarBinding* this_var = lookup_var("this");
-                    const auto* cd = oop_mgr_->get_class(current_class_context_);
-                    const auto* fld = cd ? cd->find_field(var_name) : nullptr;
-                    if (this_var && fld) {
-                        ir::ValueId this_ptr = builder_.create_load(this_var->alloca_id, "this_ptr");
-                        if (fld->type && fld->type->is_struct()) {
-                            inst_ptr = oop_mgr_->emit_field_gep(builder_, this_ptr, current_class_context_, var_name);
-                            sname = fld->type->struct_name;
-                        } else if (fld->type && fld->type->is_pointer() && fld->type->element_type && fld->type->element_type->is_struct()) {
-                            inst_ptr = oop_mgr_->emit_load_field(builder_, this_ptr, current_class_context_, var_name);
-                            sname = fld->type->element_type->struct_name;
-                        }
-                    }
-                }
-                if (!inst_ptr || !oop_mgr_ || sname.empty()) {
-                    record_error_loc(id_tok);
-                    error = "Undeclared object in prefix " + std::string(is_inc ? "++" : "--") + ": " + var_name;
-                    return 0;
-                }
-                while (match(TOK_DOT) || match(TOK_ARROW)) {
-                    if (peek().kind != TOK_IDENT) {
-                        record_error_loc(peek());
-                        error = "Expected field name after '.' or '->'!";
-                        return 0;
-                    }
-                    std::string fname = advance().text;
-                    const auto* cd = oop_mgr_->get_class(sname);
-                    const auto* fld = cd ? cd->find_field(fname) : nullptr;
-                    ir::ValueId fgep = oop_mgr_->emit_field_gep(builder_, inst_ptr, sname, fname, fname + "_gep");
-                    if (!fld || !fgep) {
-                        record_error_loc(peek(-1));
-                        error = "Unknown field '" + fname + "' on '" + sname + "'";
-                        return 0;
-                    }
-                    if (peek().kind != TOK_DOT && peek().kind != TOK_ARROW) {
-                        last_struct_name_.clear();
-                        return emit_inc_dec_addr(fgep, fld->type, is_inc, true, fname);
-                    }
-                    if (fld->type && fld->type->is_struct()) {
-                        inst_ptr = fgep;
-                        sname = fld->type->struct_name;
-                    } else if (fld->type && fld->type->is_pointer() && fld->type->element_type && fld->type->element_type->is_struct()) {
-                        inst_ptr = builder_.create_load(fgep, fname + "_ptr");
-                        sname = fld->type->element_type->struct_name;
-                    } else {
-                        break;
-                    }
-                }
-            }
-
-            // Variable / implicit this field (or indexed element) prefix ++/--
-            const VarBinding* var = lookup_var(var_name);
-            if (!var && !current_class_context_.empty()) var = lookup_static_field(current_class_context_, var_name);
-            if (var && match(TOK_LBRACKET)) {
-                ir::ValueId idx = parse_expression(error);
-                if (!idx || !consume(TOK_RBRACKET, "Expected ']'", error)) return 0;
-                ir::ValueId idx64 = coerce_type(idx, ctx_.get_i64_type());
-                if (var->is_vec && var->vec_elem_type) {
-                    ir::ValueId vec_p = (var->type && var->type->is_pointer())
-                        ? builder_.create_load(var->alloca_id, var_name + "_vptr")
-                        : var->alloca_id;
-                    ir::ValueId data_ptr = emit_vec_data(vec_p, var->vec_elem_type);
-                    ir::ValueId ep = builder_.create_gep(data_ptr, { idx64 }, var->vec_elem_type, var_name + "_vec_incp");
-                    return emit_inc_dec_addr(ep, var->vec_elem_type, is_inc, true, var_name);
-                }
-                if (var->type && var->type->is_pointer() && var->type->element_type && !var->type->element_type->is_void()) {
-                    ir::ValueId arr_ptr = builder_.create_load(var->alloca_id, var_name + "_ptr");
-                    ir::ValueId ep = builder_.create_gep(arr_ptr, { idx64 }, var->type->element_type, var_name + "_incp");
-                    return emit_inc_dec_addr(ep, var->type->element_type, is_inc, true, var_name);
-                }
-            }
-            if (!var && !current_class_context_.empty() && oop_mgr_) {
-                const VarBinding* this_var = lookup_var("this");
-                const auto* cd = oop_mgr_->get_class(current_class_context_);
-                const auto* fld = (this_var && cd) ? cd->find_field(var_name) : nullptr;
-                if (fld) {
-                    ir::ValueId this_ptr = builder_.create_load(this_var->alloca_id, "this_ptr");
-                    ir::ValueId fgep = oop_mgr_->emit_field_gep(builder_, this_ptr, current_class_context_, var_name, var_name + "_gep");
-                    return emit_inc_dec_addr(fgep, fld->type, is_inc, true, var_name);
-                }
-            }
-            if (!var) {
-                record_error_loc(id_tok);
-                error = "Undeclared variable: " + var_name;
-                return 0;
-            }
-            return emit_inc_dec_addr(var_addr(var), var->type, is_inc, true, var_name);
         }
 
         return parse_postfix(error);
@@ -598,47 +524,9 @@ namespace grass::codegen {
         ir::ValueId base = parse_primary(error);
         if (!base) return 0;
 
-        ir::ValueId lvalue_addr = 0;
-        ir::IRType* lvalue_type = nullptr;
-        ir::ValueId dyn_arr_ptr = 0;
-        ir::ValueId dyn_arr_idx64 = 0;
-        ir::IRType* dyn_arr_et = nullptr;
-
         while (true) {
-            if (lvalue_addr && (peek().kind == TOK_INC || peek().kind == TOK_DEC)) {
-                bool is_inc = match(TOK_INC);
-                if (!is_inc) match(TOK_DEC);
-                base = emit_inc_dec_addr(lvalue_addr, lvalue_type, is_inc, false, "post_incdec", base);
-                lvalue_addr = 0;
-                lvalue_type = nullptr;
-                dyn_arr_ptr = 0;
-                last_struct_name_.clear();
-                continue;
-            }
-            if (dyn_arr_ptr && (peek().kind == TOK_INC || peek().kind == TOK_DEC)) {
-                bool is_inc = match(TOK_INC);
-                if (!is_inc) match(TOK_DEC);
-                ir::IRType* bt = builder_.get_function()->has_value(base)
-                    ? builder_.get_function()->get_value(base).type : ctx_.get_i64_type();
-                ir::ValueId next = (bt && bt->is_floating_point())
-                    ? (is_inc ? builder_.create_fadd(base, builder_.create_const_f64(1.0))
-                              : builder_.create_fsub(base, builder_.create_const_f64(1.0)))
-                    : (is_inc ? builder_.create_add(base, builder_.create_const_int(bt, 1))
-                              : builder_.create_sub(base, builder_.create_const_int(bt, 1)));
-                ir::ValueId enc = encode_array_slot(next, dyn_arr_et);
-                builder_.create_call("grass_array_set", ctx_.get_void_type(), { dyn_arr_ptr, dyn_arr_idx64, enc });
-                lvalue_addr = 0;
-                lvalue_type = nullptr;
-                dyn_arr_ptr = 0;
-                last_struct_name_.clear();
-                continue;
-            }
             if (match(TOK_DOT) || match(TOK_ARROW)) {
-                lvalue_addr = 0;
-                lvalue_type = nullptr;
-                dyn_arr_ptr = 0;
                 if (peek().kind != TOK_IDENT) {
-                    record_error_loc(peek());
                     error = "Expected identifier after '.' or '->'!";
                     return 0;
                 }
@@ -722,59 +610,53 @@ namespace grass::codegen {
                     if (oop_mgr_ && !receiver_struct.empty()) {
                         std::string prev_struct = receiver_struct;
                         const auto* cd = oop_mgr_->get_class(prev_struct);
-                        const auto* fld = cd ? cd->find_field(member_name) : nullptr;
                         std::string next_struct = "";
                         bool is_nested_val_struct = false;
-                        if (fld && fld->type) {
-                            if (fld->type->is_struct()) {
-                                is_nested_val_struct = true;
-                                next_struct = fld->type->struct_name;
-                            } else if (fld->type->is_pointer() && fld->type->element_type && fld->type->element_type->is_struct()) {
-                                next_struct = fld->type->element_type->struct_name;
+                        if (cd) {
+                            auto fit = cd->field_indices.find(member_name);
+                            if (fit != cd->field_indices.end()) {
+                                const auto& fld = cd->fields[fit->second];
+                                if (fld.type) {
+                                    if (fld.type->is_struct()) {
+                                        is_nested_val_struct = true;
+                                        next_struct = fld.type->struct_name;
+                                    } else if (fld.type->is_pointer() && fld.type->element_type && fld.type->element_type->is_struct()) {
+                                        next_struct = fld.type->element_type->struct_name;
+                                    }
+                                }
                             }
                         }
-                        ir::ValueId fgep = oop_mgr_->emit_field_gep(builder_, base, prev_struct, member_name, member_name + "_gep");
                         if (is_nested_val_struct) {
-                            base = fgep;
+                            base = oop_mgr_->emit_field_gep(builder_, base, prev_struct, member_name);
                         } else {
-                            lvalue_addr = fgep;
-                            lvalue_type = fld ? fld->type : nullptr;
-                            base = builder_.create_load(fgep, member_name);
+                            base = oop_mgr_->emit_load_field(builder_, base, prev_struct, member_name);
                         }
                         last_struct_name_ = next_struct;
                     }
                 }
                 continue;
             }
-            // Cast: expr as Type* or expr as Type
+            // Cast: expr as Type* or expr as ptr<T> or expr as Type
             if (match(TOK_AS)) {
-                lvalue_addr = 0;
-                lvalue_type = nullptr;
-                dyn_arr_ptr = 0;
-                if (peek().kind != TOK_IDENT) {
-                    record_error_loc(peek());
+                if (!is_type_spec_start()) {
                     error = "Expected type name after 'as'!";
                     return 0;
                 }
-                std::string tname = advance().text;
-                while (match(TOK_COLON_COLON)) {
-                    if (peek().kind == TOK_IDENT) tname += "::" + advance().text;
-                }
-                ir::IRType* tgt_t = parse_type_name(tname);
-                while (match(TOK_STAR)) {
-                    tgt_t = ctx_.get_ptr_type(tgt_t);
-                }
-                base = coerce_type(base, tgt_t);
+                ir::IRType* tgt_t = nullptr;
+                std::string tn, sn, ves;
+                ir::IRType* ve = nullptr;
+                bool eptr = false, cvol = false, ivec = false;
+                if (!parse_ir_type_spec(tgt_t, tn, sn, eptr, cvol, ivec, ve, ves, error)) return 0;
+                ir::ValueId cast_res = coerce_type(base, tgt_t);
+                if (cvol || is_volatile_ptr(base)) mark_value_volatile(cast_res);
+                base = cast_res;
                 continue;
             }
             // Array or pointer subscript: base[idx]
             if (match(TOK_LBRACKET)) {
-                lvalue_addr = 0;
-                lvalue_type = nullptr;
-                dyn_arr_ptr = 0;
                 ir::ValueId idx = parse_expression(error);
                 if (!idx) return 0;
-                if (!consume(TOK_RBRACKET, "Expected ']' closing array index!", error)) return 0;
+                consume(TOK_RBRACKET, "Expected ']' closing array index!", error);
                 ir::IRType* base_t = builder_.get_function()->has_value(base)
                     ? builder_.get_function()->get_value(base).type : nullptr;
                 if (base_t && base_t->is_pointer() && base_t->element_type && base_t->element_type->is_struct() &&
@@ -789,13 +671,9 @@ namespace grass::codegen {
                         base = elem_ptr;
                     } else if (elem_t->is_pointer() && elem_t->element_type && elem_t->element_type->is_struct()) {
                         last_struct_name_ = elem_t->element_type->struct_name;
-                        lvalue_addr = elem_ptr;
-                        lvalue_type = elem_t;
                         base = builder_.create_load(elem_ptr, "vec_idx_val");
                     } else {
                         last_struct_name_.clear();
-                        lvalue_addr = elem_ptr;
-                        lvalue_type = elem_t;
                         base = builder_.create_load(elem_ptr, "vec_idx_val");
                     }
                 } else if (base_t && base_t->is_pointer() && base_t->element_type &&
@@ -803,19 +681,17 @@ namespace grass::codegen {
                     ir::IRType* elem_t = base_t->element_type;
                     ir::ValueId idx64 = coerce_type(idx, ctx_.get_i64_type());
                     ir::ValueId elem_ptr = builder_.create_gep(base, { idx64 }, elem_t, "ptr_idx_gep");
+                    bool pvol = is_volatile_ptr(base);
+                    propagate_volatile_ptr(elem_ptr, base);
                     if (elem_t->is_struct()) {
                         last_struct_name_ = elem_t->struct_name;
                         base = elem_ptr;
                     } else if (elem_t->is_pointer() && elem_t->element_type && elem_t->element_type->is_struct()) {
                         last_struct_name_ = elem_t->element_type->struct_name;
-                        lvalue_addr = elem_ptr;
-                        lvalue_type = elem_t;
-                        base = builder_.create_load(elem_ptr, "ptr_idx_val");
+                        base = emit_load_maybe_volatile(elem_ptr, pvol, "ptr_idx_val");
                     } else {
                         last_struct_name_.clear();
-                        lvalue_addr = elem_ptr;
-                        lvalue_type = elem_t;
-                        base = builder_.create_load(elem_ptr, "ptr_idx_val");
+                        base = emit_load_maybe_volatile(elem_ptr, pvol, "ptr_idx_val");
                     }
                 } else {
                     ir::ValueId idx64 = coerce_type(idx, ctx_.get_i64_type());
@@ -823,9 +699,6 @@ namespace grass::codegen {
                     auto arr_et_it = expr_array_elem_types_.find(base);
                     ir::IRType* arr_et = (arr_et_it != expr_array_elem_types_.end()) ? arr_et_it->second : nullptr;
                     std::string arr_es = expr_array_elem_structs_.count(base) ? expr_array_elem_structs_[base] : "";
-                    dyn_arr_ptr = base;
-                    dyn_arr_idx64 = idx64;
-                    dyn_arr_et = arr_et;
                     base = decode_array_slot(raw, arr_et, arr_es);
                 }
                 continue;

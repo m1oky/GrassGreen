@@ -51,7 +51,44 @@ namespace grass::opt {
     GrassAdvancedOpt::LoopInductionInfo GrassAdvancedOpt::analyze_induction_variable(
         const ir::IRFunction& fn, const NaturalLoop& loop, ir::BasicBlock* preheader) {
         LoopInductionInfo info;
-        if (!preheader || loop.latches.empty()) return info;
+        if (!preheader || !loop.header || loop.latches.empty()) return info;
+
+        // Only treat single-exit loops whose exit condition directly feeds the loop branch
+        // as counted loops; compound conditions like `while (val > 0 && pos < 30)` must NOT
+        // be unrolled as fixed-trip loops.
+        ir::BasicBlock* exit_br_bb = nullptr;
+        for (ir::BasicBlock* b : loop.blocks) {
+            bool has_out = false;
+            bool has_in = false;
+            for (ir::BasicBlock* s : b->succs) {
+                if (loop.blocks.find(s) == loop.blocks.end()) has_out = true;
+                else has_in = true;
+            }
+            if (has_out) {
+                if (!has_in || exit_br_bb != nullptr) return info;
+                exit_br_bb = b;
+            }
+        }
+        if (!exit_br_bb || exit_br_bb->instructions.empty()) return info;
+        ir::IRInst* exit_term = exit_br_bb->instructions.back().get();
+        if (!exit_term || exit_term->op != ir::IROp::Branch || exit_term->operands.empty()) return info;
+        if (!exit_term->true_target || !exit_term->false_target) return info;
+        if (loop.blocks.find(exit_term->true_target) == loop.blocks.end() ||
+            loop.blocks.find(exit_term->false_target) != loop.blocks.end()) {
+            return info;
+        }
+
+        ir::ValueId direct_cmp_id = exit_term->operands[0];
+        for (int hop = 0; hop < 3 && fn.has_value(direct_cmp_id); ++hop) {
+            ir::IRInst* def = fn.get_value(direct_cmp_id).def_inst;
+            if (!def) break;
+            if ((def->op == ir::IROp::ZExt || def->op == ir::IROp::Trunc || def->op == ir::IROp::Copy) &&
+                def->operands.size() == 1) {
+                direct_cmp_id = def->operands[0];
+                continue;
+            }
+            break;
+        }
 
         ir::BasicBlock* latch = loop.latches[0];
 
@@ -94,10 +131,9 @@ namespace grass::opt {
 
             if (!is_step || step_val == 0) continue;
 
-            // Find comparison instruction
-            for (const auto& bb_ptr : loop.blocks) {
-                for (const auto& c_inst : bb_ptr->instructions) {
-                    if (c_inst->op == ir::IROp::ICmp && c_inst->operands.size() >= 2) {
+            // Match ONLY the comparison directly controlling exit_term
+            for (const auto& c_inst : exit_br_bb->instructions) {
+                if (c_inst->op == ir::IROp::ICmp && c_inst->result_id == direct_cmp_id && c_inst->operands.size() >= 2) {
                         int64_t limit_val = 0;
                         ir::ICmpCond cond = c_inst->icmp_cond;
 
@@ -165,7 +201,6 @@ namespace grass::opt {
                         }
                     }
                 }
-            }
         }
 
         return info;
@@ -260,6 +295,9 @@ namespace grass::opt {
                 cloned->fcmp_cond = orig_inst->fcmp_cond;
                 cloned->callee_name = orig_inst->callee_name;
                 cloned->is_indirect_call = orig_inst->is_indirect_call;
+                cloned->is_volatile = orig_inst->is_volatile;
+                cloned->asm_text = orig_inst->asm_text;
+                cloned->asm_bytes = orig_inst->asm_bytes;
                 cloned->allocated_type = orig_inst->allocated_type;
                 cloned->alloca_count = orig_inst->alloca_count;
                 cloned->alloca_align = orig_inst->alloca_align;
@@ -357,6 +395,9 @@ namespace grass::opt {
                     cloned->fcmp_cond = orig_inst->fcmp_cond;
                     cloned->callee_name = orig_inst->callee_name;
                     cloned->is_indirect_call = orig_inst->is_indirect_call;
+                    cloned->is_volatile = orig_inst->is_volatile;
+                    cloned->asm_text = orig_inst->asm_text;
+                    cloned->asm_bytes = orig_inst->asm_bytes;
                     cloned->allocated_type = orig_inst->allocated_type;
                     cloned->alloca_count = orig_inst->alloca_count;
                     cloned->alloca_align = orig_inst->alloca_align;

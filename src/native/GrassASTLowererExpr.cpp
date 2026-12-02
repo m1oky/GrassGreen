@@ -43,6 +43,7 @@ namespace grass::codegen {
                 while (match(TOK_STAR)) deref_count++;
 
                 ir::ValueId target_addr = 0;
+                bool deref_vol = false;
                 if (is_ident_deref) {
                     std::string ptr_name = advance().text;
                     const VarBinding* ptr_var = lookup_var(ptr_name);
@@ -50,14 +51,16 @@ namespace grass::codegen {
                         error = "Undeclared pointer variable: " + ptr_name;
                         return 0;
                     }
-                    target_addr = builder_.create_load(ptr_var->alloca_id, ptr_name + "_val");
+                    deref_vol = ptr_var->is_volatile;
+                    target_addr = emit_load_maybe_volatile(var_addr(ptr_var), deref_vol, ptr_name + "_val");
                 } else {
                     match(TOK_LPAREN);
                     target_addr = parse_expression(error);
                     if (!target_addr || !consume(TOK_RPAREN, "Expected ')' in dereference assignment", error)) return 0;
+                    deref_vol = is_volatile_ptr(target_addr);
                 }
                 for (int d = 1; d < deref_count; ++d) {
-                    target_addr = builder_.create_load(target_addr, "deref_addr");
+                    target_addr = emit_load_maybe_volatile(target_addr, deref_vol, "deref_addr");
                 }
 
                 GrassTokenKind op = advance().kind;
@@ -71,10 +74,10 @@ namespace grass::codegen {
 
                 if (op == TOK_ASSIGN) {
                     if (elem_t) rhs = coerce_type(rhs, elem_t);
-                    builder_.create_store(rhs, target_addr);
+                    emit_store_maybe_volatile(rhs, target_addr, deref_vol);
                     return rhs;
                 } else {
-                    ir::ValueId cur = builder_.create_load(target_addr, "deref_cur");
+                    ir::ValueId cur = emit_load_maybe_volatile(target_addr, deref_vol, "deref_cur");
                     match_types(cur, rhs);
                     ir::IRType* lt = builder_.get_function()->get_value(cur).type;
                     ir::ValueId computed = 0;
@@ -90,7 +93,7 @@ namespace grass::codegen {
                         else computed = builder_.create_sdiv(cur, rhs);
                     }
                     if (elem_t) computed = coerce_type(computed, elem_t);
-                    builder_.create_store(computed, target_addr);
+                    emit_store_maybe_volatile(computed, target_addr, deref_vol);
                     return computed;
                 }
             }
@@ -357,12 +360,13 @@ namespace grass::codegen {
                     ir::IRType* elem_t = var->type->element_type;
                     ir::ValueId idx64 = coerce_type(idx, ctx_.get_i64_type());
                     ir::ValueId elem_ptr = builder_.create_gep(arr_ptr, { idx64 }, elem_t, arr_name + "_elem_ptr");
+                    bool pvol = var->is_volatile || is_volatile_ptr(arr_ptr);
                     if (op == TOK_ASSIGN) {
                         rhs = coerce_type(rhs, elem_t);
-                        builder_.create_store(rhs, elem_ptr);
+                        emit_store_maybe_volatile(rhs, elem_ptr, pvol);
                         return rhs;
                     } else {
-                        ir::ValueId cur = builder_.create_load(elem_ptr, arr_name + "_elem");
+                        ir::ValueId cur = emit_load_maybe_volatile(elem_ptr, pvol, arr_name + "_elem");
                         match_types(cur, rhs);
                         ir::IRType* lt = builder_.get_function()->get_value(cur).type;
                         ir::ValueId computed = 0;
@@ -378,7 +382,7 @@ namespace grass::codegen {
                             else computed = builder_.create_sdiv(cur, rhs);
                         }
                         computed = coerce_type(computed, elem_t);
-                        builder_.create_store(computed, elem_ptr);
+                        emit_store_maybe_volatile(computed, elem_ptr, pvol);
                         return computed;
                     }
                 } else {
@@ -492,7 +496,7 @@ namespace grass::codegen {
                     emit_copy_struct(vaddr, rhs, var->type);
                 } else {
                     rhs = coerce_type(rhs, var->type);
-                    builder_.create_store(rhs, vaddr);
+                    emit_store_maybe_volatile(rhs, vaddr, var->is_volatile);
                 }
                 return rhs;
             } else {

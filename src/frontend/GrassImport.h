@@ -32,7 +32,10 @@ namespace GrassImport {
     std::vector<GrassToken> resolveImports(
         const std::vector<GrassToken>& root_tokens,
         const std::string& root_filepath,
-        ImportStats* out_stats = nullptr
+        ImportStats* out_stats = nullptr,
+        SourceManager* sm = nullptr,
+        DiagnosticEngine* diag = nullptr,
+        bool lang_ru = false
     );
 
     // Разрешение импортов проекта с автоподключением всех модулей (--all)

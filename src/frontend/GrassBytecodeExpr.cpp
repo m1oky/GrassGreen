@@ -13,7 +13,7 @@ extern std::unordered_map<std::string, GrassStructDef> g_struct_registry;
 
 void BytecodeCompiler::parseExpression() {
     if (++recursion_depth > MAX_RECURSION_DEPTH) {
-        reportError(peek().line, "Превышена максимальная глубина вложенности выражений (Stack Overflow Guard)!");
+        reportError(peek().span.line, "Превышена максимальная глубина вложенности выражений (Stack Overflow Guard)!");
         --recursion_depth;
         return;
     }
@@ -108,26 +108,53 @@ void BytecodeCompiler::parseFactor() {
     }
 }
 
+static void vmScalarMetaForType(const std::string& t, uint8_t& out_kind, int64_t& out_elem_sz) {
+    if (t == "u8" || t == "i8" || t == "uint8" || t == "int8" || t == "uint8_t" || t == "int8_t" || t == "char" || t == "byte") {
+        out_kind = 1; out_elem_sz = 1;
+    } else if (t == "u16" || t == "i16" || t == "uint16" || t == "int16" || t == "uint16_t" || t == "int16_t" || t == "short") {
+        out_kind = 2; out_elem_sz = 2;
+    } else if (t == "u32" || t == "uint32" || t == "uint32_t") {
+        out_kind = 3; out_elem_sz = 4;
+    } else if (t == "int" || t == "i32" || t == "int32" || t == "int32_t") {
+        out_kind = 4; out_elem_sz = 4;
+    } else if (t == "float" || t == "f32") {
+        out_kind = 5; out_elem_sz = 4;
+    } else if (t == "double" || t == "f64" || t == "num") {
+        out_kind = 6; out_elem_sz = 8;
+    } else if (t == "bool") {
+        out_kind = 8; out_elem_sz = 1;
+    } else if (t == "string" || t == "str") {
+        out_kind = 9; out_elem_sz = 8;
+    } else if (t == "void") {
+        out_kind = 1; out_elem_sz = 1;
+    } else {
+        out_kind = 7; out_elem_sz = 8;
+    }
+}
+
 void BytecodeCompiler::parseUnary() {
-    // C-style pointer/type cast: (Type*)expr or (Type)expr
-    if (peek().kind == TOK_LPAREN && peek(1).kind == TOK_IDENT &&
-        (isTypeOrFuncKeyword(peek(1).text) || g_struct_registry.count(peek(1).text))) {
-        int off = 2;
-        while (peek(off).kind == TOK_COLON_COLON && peek(off + 1).kind == TOK_IDENT) off += 2;
-        while (peek(off).kind == TOK_STAR) off++;
-        if (peek(off).kind == TOK_RPAREN) {
-            auto nk = peek(off + 1).kind;
-            if (nk == TOK_IDENT || nk == TOK_NUMBER || nk == TOK_STRING || nk == TOK_CHAR ||
+    // C-style pointer/type cast: (Type*)expr or (ptr<T>)expr or (Type)expr
+    if (peek().kind == TOK_LPAREN) {
+        int rp_off = 0;
+        if (isVMCastAhead(1, rp_off)) {
+            auto nk = peek(rp_off + 1).kind;
+            if (nk == TOK_IDENT || nk == TOK_NUMBER || nk == TOK_STRING ||
                 nk == TOK_LPAREN || nk == TOK_STAR || nk == TOK_AMP ||
-                nk == TOK_MINUS || nk == TOK_NULLPTR) {
+                nk == TOK_MINUS || nk == TOK_TILDE || nk == TOK_NOT ||
+                nk == TOK_NULLPTR || nk == TOK_SIZEOF) {
                 advance(); // '('
-                string cast_t = advance().text; // base type
-                bool cast_ptr = false;
-                while (match(TOK_COLON_COLON)) { if (peek().kind == TOK_IDENT) advance(); }
-                while (match(TOK_STAR)) cast_ptr = true;
+                bool is_ptr = false;
+                std::string vec_e;
+                std::string tbase = parseVMTypeSpec(is_ptr, vec_e);
                 match(TOK_RPAREN);
                 parseUnary();
-                if (cast_t == "char" && !cast_ptr) emitByte(OP_TO_CHAR);
+                if (is_ptr) {
+                    uint8_t sk = 7; int64_t esz = 8;
+                    vmScalarMetaForType(tbase, sk, esz);
+                    emitByte(OP_CONST_NUM); emitDouble((double)sk);
+                    emitByte(OP_CONST_NUM); emitDouble((double)esz);
+                    emitByte(OP_CALL_BUILTIN); emitString("__vm_cast_ptr"); emitByte(3);
+                }
                 return;
             }
         }
@@ -136,114 +163,28 @@ void BytecodeCompiler::parseUnary() {
     if (match(TOK_NOT))   { parseUnary(); emitByte(OP_NOT); return; }
     if (match(TOK_TILDE)) { parseUnary(); emitByte(OP_BIT_NOT); return; }
     if (match(TOK_STAR))  { parseUnary(); emitByte(OP_DEREF); return; }
-    if (match(TOK_INC) || match(TOK_DEC)) {
-        bool is_inc = (tokens[cur - 1].kind == TOK_INC);
-        if (peek().kind == TOK_IDENT) {
-            string name = advance().text;
-            auto is_decl_local = [&](const string& id) -> bool {
-                for (const auto& sc : vm_scopes_) {
-                    for (const auto& dv : sc.declared_var_types) {
-                        if (dv == id) return true;
-                    }
-                }
-                return var_struct_types.count(id) > 0 || var_vec_types_.count(id) > 0;
-            };
-            if ((peek().kind == TOK_COLON_COLON || (peek().kind == TOK_DOT && !is_decl_local(name) && g_struct_registry.count(name))) &&
-                peek(1).kind == TOK_IDENT) {
-                string fld = peek(1).text;
-                if (static_fields_.count(name) && static_fields_[name].count(fld)) {
-                    advance(); advance();
-                    string sv = static_fields_[name][fld];
-                    string tv = "__vm_pre_" + to_string(vm_temp_counter_++);
-                    emitByte(OP_LOAD_VAR); emitString(sv);
-                    emitByte(OP_CONST_NUM); emitDouble(1.0);
-                    emitByte(is_inc ? OP_ADD : OP_SUB);
-                    if (static_char_vars_.count(sv)) emitByte(OP_TO_CHAR);
-                    emitByte(OP_DEF_VAR); emitString(tv);
-                    emitByte(OP_LOAD_VAR); emitString(tv);
-                    emitByte(OP_STORE_VAR); emitString(sv);
-                    emitByte(OP_LOAD_VAR); emitString(tv);
-                    return;
-                }
-            }
-            if (peek().kind == TOK_DOT || peek().kind == TOK_ARROW) {
-                bool is_this_fld = (!current_struct_context.empty() && name != "this" && !is_decl_local(name) &&
-                                    g_struct_registry.count(current_struct_context) &&
-                                    g_struct_registry[current_struct_context].field_indices.count(name));
-                if (is_this_fld) {
-                    emitByte(OP_LOAD_VAR); emitString("this");
-                    emitByte(OP_GET_FIELD); emitString(name);
-                } else {
-                    emitByte(OP_LOAD_VAR); emitString(name);
-                }
-                vector<string> chain;
-                while ((match(TOK_DOT) || match(TOK_ARROW)) && peek().kind == TOK_IDENT) {
-                    chain.push_back(advance().text);
-                }
-                for (size_t ci = 0; ci + 1 < chain.size(); ++ci) {
-                    emitByte(OP_GET_FIELD); emitString(chain[ci]);
-                }
-                string last_fld = chain.back();
-                string obj_t = "__vm_preo_" + to_string(vm_temp_counter_++);
-                string val_t = "__vm_prev_" + to_string(vm_temp_counter_++);
-                emitByte(OP_DEF_VAR); emitString(obj_t);
-                emitByte(OP_LOAD_VAR); emitString(obj_t);
-                emitByte(OP_GET_FIELD); emitString(last_fld);
-                emitByte(OP_CONST_NUM); emitDouble(1.0);
-                emitByte(is_inc ? OP_ADD : OP_SUB);
-                emitByte(OP_DEF_VAR); emitString(val_t);
-                emitByte(OP_LOAD_VAR); emitString(val_t);
-                emitByte(OP_LOAD_VAR); emitString(obj_t);
-                emitByte(OP_SET_FIELD); emitString(last_fld);
-                emitByte(OP_LOAD_VAR); emitString(val_t);
-                return;
-            }
-            bool is_this_fld = (!current_struct_context.empty() && name != "this" && !is_decl_local(name) &&
-                                g_struct_registry.count(current_struct_context) &&
-                                g_struct_registry[current_struct_context].field_indices.count(name));
-            string tv = "__vm_pre_" + to_string(vm_temp_counter_++);
-            if (is_this_fld) {
-                emitByte(OP_LOAD_VAR); emitString("this");
-                emitByte(OP_GET_FIELD); emitString(name);
-                emitByte(OP_CONST_NUM); emitDouble(1.0);
-                emitByte(is_inc ? OP_ADD : OP_SUB);
-                emitByte(OP_DEF_VAR); emitString(tv);
-                emitByte(OP_LOAD_VAR); emitString(tv);
-                emitByte(OP_LOAD_VAR); emitString("this");
-                emitByte(OP_SET_FIELD); emitString(name);
-                emitByte(OP_LOAD_VAR); emitString(tv);
-                return;
-            }
-            emitByte(OP_LOAD_VAR); emitString(name);
-            emitByte(OP_CONST_NUM); emitDouble(1.0);
-            emitByte(is_inc ? OP_ADD : OP_SUB);
-            if (char_vars_.count(name)) emitByte(OP_TO_CHAR);
-            emitByte(OP_DEF_VAR); emitString(tv);
-            emitByte(OP_LOAD_VAR); emitString(tv);
-            emitByte(OP_STORE_VAR); emitString(name);
-            emitByte(OP_LOAD_VAR); emitString(tv);
+    if (match(TOK_AMP)) {
+        if (peek().kind == TOK_IDENT && peek().text == "ptr" && peek(1).kind == TOK_LT) {
+        bool is_ptr = false; std::string vec_e;
+        std::string tbase = parseVMTypeSpec(is_ptr, vec_e);
+        if (match(TOK_LPAREN)) {
+            parseExpression();
+            consume(TOK_RPAREN, "Ожидалась закрывающая ')' в приведении ptr<T>(...)!");
+            uint8_t sk = 7; int64_t esz = 8;
+            vmScalarMetaForType(tbase, sk, esz);
+            emitByte(OP_CONST_NUM); emitDouble((double)sk);
+            emitByte(OP_CONST_NUM); emitDouble((double)esz);
+            emitByte(OP_CALL_BUILTIN); emitString("__vm_cast_ptr"); emitByte(3);
             return;
         }
     }
-    if (match(TOK_AMP)) {
-        if (peek().kind == TOK_IDENT) {
-            int line = peek().line;
+    if (peek().kind == TOK_IDENT) {
+            int line = peek().span.line;
             string name = advance().text;
-            if (match(TOK_COLON_COLON) && peek().kind == TOK_IDENT && static_fields_.count(name)) {
-                string fld = advance().text;
-                if (static_fields_[name].count(fld)) {
-                    emitByte(OP_ADDR_VAR); emitString(static_fields_[name][fld]);
-                    return;
-                }
-            }
             size_t dot_pos = name.find('.');
             if (dot_pos != string::npos) {
                 string obj_name = name.substr(0, dot_pos);
                 string fld_name = name.substr(dot_pos + 1);
-                if (static_fields_.count(obj_name) && static_fields_[obj_name].count(fld_name)) {
-                    emitByte(OP_ADDR_VAR); emitString(static_fields_[obj_name][fld_name]);
-                    return;
-                }
                 emitByte(OP_LOAD_VAR); emitString(obj_name);
                 emitByte(OP_ADDR_FIELD); emitString(fld_name);
                 return;
@@ -276,17 +217,23 @@ void BytecodeCompiler::parseUnary() {
             emitByte(OP_ADDR_VAR); emitString(name);
             return;
         }
-        reportError(peek().line, "Оператор '&' применим только к переменной, полю или элементу массива!");
+        reportError(peek().span.line, "Оператор '&' применим только к переменной, полю или элементу массива!");
         parseUnary();
         return;
     }
     if (match(TOK_PLUS))  { parseUnary(); return; }
     parsePrimary();
     while (match(TOK_AS)) {
-        if (peek().kind == TOK_IDENT) {
-            advance();
-            while (match(TOK_COLON_COLON)) { if (peek().kind == TOK_IDENT) advance(); }
-            while (match(TOK_STAR)) {}
+        if (isVMTypeSpecStart()) {
+            bool is_ptr = false; std::string vec_e;
+            std::string tbase = parseVMTypeSpec(is_ptr, vec_e);
+            if (is_ptr) {
+                uint8_t sk = 7; int64_t esz = 8;
+                vmScalarMetaForType(tbase, sk, esz);
+                emitByte(OP_CONST_NUM); emitDouble((double)sk);
+                emitByte(OP_CONST_NUM); emitDouble((double)esz);
+                emitByte(OP_CALL_BUILTIN); emitString("__vm_cast_ptr"); emitByte(3);
+            }
         }
     }
 }
@@ -302,13 +249,6 @@ void BytecodeCompiler::parsePrimary() {
         string s = advance().text;
         emitByte(OP_CONST_STR);
         emitString(s);
-        return;
-    }
-    if (peek().kind == TOK_CHAR) {
-        auto tok = advance();
-        uint8_t ch = tok.text.empty() ? (uint8_t)tok.num_val : (uint8_t)tok.text[0];
-        emitByte(OP_CONST_CHAR);
-        emitByte(ch);
         return;
     }
     if (match(TOK_LPAREN)) {
@@ -337,15 +277,18 @@ void BytecodeCompiler::parsePrimary() {
     }
     if (match(TOK_SIZEOF)) {
         consume(TOK_LPAREN, "Ожидалась '(' после sizeof!");
-        if (peek().kind == TOK_IDENT && isTypeOrFuncKeyword(peek().text)) {
-            advance();
-            while (match(TOK_STAR)) {}
+        size_t sz_val = 8;
+        if (isVMTypeSpecStart()) {
+            bool is_ptr = false; std::string vec_e;
+            std::string tname = parseVMTypeSpec(is_ptr, vec_e);
+            sz_val = vmSizeofType(tname, is_ptr);
         } else {
             parseExpression();
+            emitByte(OP_POP);
         }
         consume(TOK_RPAREN, "Ожидалась ')' после sizeof!");
         emitByte(OP_CONST_NUM);
-        emitDouble(8.0);
+        emitDouble(static_cast<double>(sz_val));
         return;
     }
     if (peek().kind == TOK_NULLPTR) {
@@ -389,42 +332,44 @@ void BytecodeCompiler::parsePrimary() {
         }
         return;
     }
+    if (peek().kind == TOK_IDENT && peek().text == "ptr" && peek(1).kind == TOK_LT) {
+        bool is_ptr = false; std::string vec_e;
+        std::string tbase = parseVMTypeSpec(is_ptr, vec_e);
+        if (match(TOK_LPAREN)) {
+            parseExpression();
+            consume(TOK_RPAREN, "Ожидалась закрывающая ')' в приведении ptr<T>(...)!");
+            uint8_t sk = 7; int64_t esz = 8;
+            vmScalarMetaForType(tbase, sk, esz);
+            emitByte(OP_CONST_NUM); emitDouble((double)sk);
+            emitByte(OP_CONST_NUM); emitDouble((double)esz);
+            emitByte(OP_CALL_BUILTIN); emitString("__vm_cast_ptr"); emitByte(3);
+            return;
+        }
+    }
     if (peek().kind == TOK_IDENT) {
-        int tok_line = peek().line;
+        int tok_line = peek().span.line;
         string name = advance().text;
         while (match(TOK_COLON_COLON)) {
-            if (peek().kind == TOK_IDENT) {
+            if (peek().kind == TOK_IDENT && peek().text == "ptr" && peek(1).kind == TOK_LT) {
+        bool is_ptr = false; std::string vec_e;
+        std::string tbase = parseVMTypeSpec(is_ptr, vec_e);
+        if (match(TOK_LPAREN)) {
+            parseExpression();
+            consume(TOK_RPAREN, "Ожидалась закрывающая ')' в приведении ptr<T>(...)!");
+            uint8_t sk = 7; int64_t esz = 8;
+            vmScalarMetaForType(tbase, sk, esz);
+            emitByte(OP_CONST_NUM); emitDouble((double)sk);
+            emitByte(OP_CONST_NUM); emitDouble((double)esz);
+            emitByte(OP_CALL_BUILTIN); emitString("__vm_cast_ptr"); emitByte(3);
+            return;
+        }
+    }
+    if (peek().kind == TOK_IDENT) {
                 name += "::" + advance().text;
             }
         }
-        // Check enum constant or static class field/method: Name::Entry / ClassName::member
+        // Check enum constant: EnumName::Entry
         {
-            auto find_static_field_var = [&](const string& cls_name, const string& fld_name) -> string {
-                string c = cls_name;
-                for (int d = 0; !c.empty() && d < 16; ++d) {
-                    auto sit = static_fields_.find(c);
-                    if (sit != static_fields_.end()) {
-                        auto fit = sit->second.find(fld_name);
-                        if (fit != sit->second.end()) return fit->second;
-                    }
-                    auto bit = class_bases_.find(c);
-                    c = (bit != class_bases_.end()) ? bit->second : "";
-                }
-                return "";
-            };
-            auto find_static_method_fn = [&](const string& cls_name, const string& m_name) -> string {
-                string c = cls_name;
-                for (int d = 0; !c.empty() && d < 16; ++d) {
-                    auto smit = static_methods_.find(c);
-                    if (smit != static_methods_.end() && smit->second.count(m_name)) {
-                        return c + "_" + m_name;
-                    }
-                    if (user_functions.count(c + "_" + m_name)) return c + "_" + m_name;
-                    auto bit = class_bases_.find(c);
-                    c = (bit != class_bases_.end()) ? bit->second : "";
-                }
-                return "";
-            };
             size_t col_pos = name.rfind("::");
             if (col_pos != string::npos) {
                 string ename = name.substr(0, col_pos);
@@ -435,56 +380,8 @@ void BytecodeCompiler::parsePrimary() {
                     emitDouble(static_cast<double>(eit->second.at(entry)));
                     return;
                 }
-                if (g_struct_registry.count(ename)) {
-                    if (match(TOK_LPAREN)) {
-                        if (peek().kind != TOK_RPAREN && peek().kind != TOK_EOF) {
-                            do {
-                                parseExpression();
-                            } while (match(TOK_COMMA));
-                        }
-                        consume(TOK_RPAREN, "Ожидалась закрывающая круглая скобка ')' у статического метода '" + entry + "'!");
-                        string target_fn = find_static_method_fn(ename, entry);
-                        if (target_fn.empty()) target_fn = ename + "_" + entry;
-                        if (user_functions.count(target_fn)) {
-                            emitByte(OP_CALL_USER);
-                            emitU32(user_functions[target_fn].entry_ip);
-                        } else {
-                            emitByte(OP_CALL_USER);
-                            method_call_fixups.push_back({ code.size(), target_fn });
-                            emitU32(0);
-                        }
-                        return;
-                    }
-                    string sf_var = find_static_field_var(ename, entry);
-                    if (!sf_var.empty()) {
-                        emitByte(OP_LOAD_VAR); emitString(sf_var);
-                        return;
-                    }
-                }
             }
         }
-        auto is_declared_local_sym = [&](const string& id) -> bool {
-            for (const auto& sc : vm_scopes_) {
-                for (const auto& dv : sc.declared_var_types) {
-                    if (dv == id) return true;
-                }
-            }
-            return var_struct_types.count(id) > 0 || var_vec_types_.count(id) > 0;
-        };
-        auto find_implicit_static_field = [&](const string& id) -> string {
-            if (current_struct_context.empty() || is_declared_local_sym(id)) return "";
-            string c = current_struct_context;
-            for (int d = 0; !c.empty() && d < 16; ++d) {
-                auto sit = static_fields_.find(c);
-                if (sit != static_fields_.end()) {
-                    auto fit = sit->second.find(id);
-                    if (fit != sit->second.end()) return fit->second;
-                }
-                auto bit = class_bases_.find(c);
-                c = (bit != class_bases_.end()) ? bit->second : "";
-            }
-            return "";
-        };
         auto is_implicit_field = [&](const string& id) -> bool {
             if (current_struct_context.empty() || id == "this") return false;
             if (!g_struct_registry.count(current_struct_context)) return false;
@@ -497,10 +394,7 @@ void BytecodeCompiler::parsePrimary() {
             return true;
         };
         auto emit_load_ident = [&](const string& id) {
-            string sf_var = find_implicit_static_field(id);
-            if (!sf_var.empty()) {
-                emitByte(OP_LOAD_VAR); emitString(sf_var);
-            } else if (is_implicit_field(id)) {
+            if (is_implicit_field(id)) {
                 emitByte(OP_LOAD_VAR); emitString("this");
                 emitByte(OP_GET_FIELD); emitString(id);
             } else {
@@ -511,29 +405,6 @@ void BytecodeCompiler::parsePrimary() {
         if (name == "false") { emitByte(OP_CONST_NUM); emitDouble(0.0); return; }
         if (name == "endl")  { emitByte(OP_CONST_STR); emitString("\n"); return; }
         if (name == "nullptr" || name == "null") { emitByte(OP_CONST_NUM); emitDouble(0.0); return; }
-
-        auto is_declared_local = [&](const string& id) -> bool {
-            for (const auto& sc : vm_scopes_) {
-                for (const auto& dv : sc.declared_var_types) {
-                    if (dv == id) return true;
-                }
-            }
-            return var_struct_types.count(id) > 0 || var_vec_types_.count(id) > 0;
-        };
-        auto strip_ptr = [](string s) -> string {
-            while (!s.empty() && s.back() == '*') s.pop_back();
-            return s;
-        };
-        if (peek().kind != TOK_LPAREN && peek().kind != TOK_LBRACKET && peek().kind != TOK_DOT && peek().kind != TOK_ARROW) {
-            if (!is_implicit_field(name) && !is_declared_local(name)) {
-                auto ueit = unscoped_enum_vals_.find(name);
-                if (ueit != unscoped_enum_vals_.end()) {
-                    emitByte(OP_CONST_NUM);
-                    emitDouble(static_cast<double>(ueit->second));
-                    return;
-                }
-            }
-        }
 
         // 16 цветов VGA для библиотеки !baremetal!
         if (name == "BLACK")         { emitByte(OP_CONST_NUM); emitDouble(0.0); return; }
@@ -561,16 +432,11 @@ void BytecodeCompiler::parsePrimary() {
             emitByte(OP_GET_INDEX);
             string cur_struct;
             auto vit = var_vec_types_.find(name);
-            if (vit != var_vec_types_.end()) {
-                string base_elem = strip_ptr(vit->second);
-                if (g_struct_registry.count(base_elem)) cur_struct = base_elem;
+            if (vit != var_vec_types_.end() && g_struct_registry.count(vit->second)) {
+                cur_struct = vit->second;
             } else if (is_implicit_field(name) && struct_field_vecs_.count(current_struct_context) &&
                        struct_field_vecs_[current_struct_context].count(name)) {
-                string fe = strip_ptr(struct_field_vecs_[current_struct_context][name]);
-                if (g_struct_registry.count(fe)) cur_struct = fe;
-            } else if (is_implicit_field(name) && struct_field_ptr_vecs_.count(current_struct_context) &&
-                       struct_field_ptr_vecs_[current_struct_context].count(name)) {
-                string fe = strip_ptr(struct_field_ptr_vecs_[current_struct_context][name]);
+                string fe = struct_field_vecs_[current_struct_context][name];
                 if (g_struct_registry.count(fe)) cur_struct = fe;
             }
             while (match(TOK_DOT) || match(TOK_ARROW)) {
@@ -612,29 +478,6 @@ void BytecodeCompiler::parsePrimary() {
         if (dot_pos != string::npos) {
             string obj_name = name.substr(0, dot_pos);
             string member = name.substr(dot_pos + 1);
-
-            if (!is_declared_local(obj_name) && g_struct_registry.count(obj_name)) {
-                if (match(TOK_LPAREN)) {
-                    if (peek().kind != TOK_RPAREN && peek().kind != TOK_EOF) {
-                        do { parseExpression(); } while (match(TOK_COMMA));
-                    }
-                    consume(TOK_RPAREN, "Ожидалась закрывающая круглая скобка ')' у статического метода '" + member + "'!");
-                    string target_fn = obj_name + "_" + member;
-                    if (user_functions.count(target_fn)) {
-                        emitByte(OP_CALL_USER);
-                        emitU32(user_functions[target_fn].entry_ip);
-                    } else {
-                        emitByte(OP_CALL_USER);
-                        method_call_fixups.push_back({ code.size(), target_fn });
-                        emitU32(0);
-                    }
-                    return;
-                }
-                if (static_fields_.count(obj_name) && static_fields_[obj_name].count(member)) {
-                    emitByte(OP_LOAD_VAR); emitString(static_fields_[obj_name][member]);
-                    return;
-                }
-            }
 
             if (match(TOK_LPAREN)) {
                 if (member == "push") {
@@ -688,50 +531,44 @@ void BytecodeCompiler::parsePrimary() {
             }
         }
 
-        // Точка или стрелка как отдельный токен: Enum.VAL, ClassName.staticMember, obj.member, obj.vec_field.push(...), obj.method()
+        // Точка или стрелка как отдельный токен: Enum.VAL, display.fn(), obj.member, obj.vec_field.push(...), obj.method()
         if (match(TOK_DOT) || match(TOK_ARROW)) {
             string member = advance().text;
+            if (name == "display" && match(TOK_LPAREN)) {
+                bool shadowed = false;
+                for (const auto& sc : vm_scopes_) {
+                    for (const auto& dv : sc.declared_var_types) {
+                        if (dv == "display") { shadowed = true; break; }
+                    }
+                    if (shadowed) break;
+                }
+                if (!shadowed) {
+                    uint8_t argc = 0;
+                    if (peek().kind != TOK_RPAREN && peek().kind != TOK_EOF) {
+                        do {
+                            parseExpression();
+                            argc++;
+                        } while (match(TOK_COMMA));
+                    }
+                    consume(TOK_RPAREN, "Ожидалась закрывающая круглая скобка ')' у 'display." + member + "'!");
+                    requireLib("display", "!display!", "display." + member + "()", tok_line);
+                    emitByte(OP_CALL_BUILTIN);
+                    emitString("display." + member);
+                    emitByte(argc);
+                    return;
+                }
+            }
             if (enum_types_.count(name) && enum_types_[name].count(member)) {
                 emitByte(OP_CONST_NUM);
                 emitDouble(static_cast<double>(enum_types_[name][member]));
                 return;
             }
-            if (!is_declared_local(name) && g_struct_registry.count(name)) {
-                if (match(TOK_LPAREN)) {
-                    if (peek().kind != TOK_RPAREN && peek().kind != TOK_EOF) {
-                        do { parseExpression(); } while (match(TOK_COMMA));
-                    }
-                    consume(TOK_RPAREN, "Ожидалась закрывающая круглая скобка ')' у статического метода '" + member + "'!");
-                    string target_fn = name + "_" + member;
-                    if (user_functions.count(target_fn)) {
-                        emitByte(OP_CALL_USER);
-                        emitU32(user_functions[target_fn].entry_ip);
-                    } else {
-                        emitByte(OP_CALL_USER);
-                        method_call_fixups.push_back({ code.size(), target_fn });
-                        emitU32(0);
-                    }
-                    return;
-                }
-                if (static_fields_.count(name) && static_fields_[name].count(member)) {
-                    emitByte(OP_LOAD_VAR); emitString(static_fields_[name][member]);
-                    return;
-                }
-            }
             bool is_vec_var = (var_vec_types_.count(name) > 0) ||
                               (is_implicit_field(name) && struct_field_vecs_.count(current_struct_context) &&
-                               struct_field_vecs_[current_struct_context].count(name) > 0) ||
-                              (is_implicit_field(name) && struct_field_ptr_vecs_.count(current_struct_context) &&
-                               struct_field_ptr_vecs_[current_struct_context].count(name) > 0);
+                               struct_field_vecs_[current_struct_context].count(name) > 0);
             string direct_vec_elem;
             if (var_vec_types_.count(name)) direct_vec_elem = var_vec_types_[name];
-            else if (is_implicit_field(name) && struct_field_vecs_.count(current_struct_context) &&
-                     struct_field_vecs_[current_struct_context].count(name)) {
-                direct_vec_elem = struct_field_vecs_[current_struct_context][name];
-            } else if (is_implicit_field(name) && struct_field_ptr_vecs_.count(current_struct_context) &&
-                       struct_field_ptr_vecs_[current_struct_context].count(name)) {
-                direct_vec_elem = struct_field_ptr_vecs_[current_struct_context][name];
-            }
+            else if (is_vec_var) direct_vec_elem = struct_field_vecs_[current_struct_context][name];
 
             bool struct_has_method = false;
             if (var_struct_types.count(name) && g_struct_registry.count(var_struct_types[name])) {
@@ -822,27 +659,13 @@ void BytecodeCompiler::parsePrimary() {
                 if (fit != sdef.field_indices.end()) {
                     const string& sn = sdef.fields[fit->second].struct_name;
                     if (sn.rfind("__vec__:", 0) == 0) cur_vec_elem = sn.substr(8);
-                    else if (sn.rfind("__vec_ptr__:", 0) == 0) cur_vec_elem = sn.substr(12);
                     else cur_struct = sn;
                 }
             }
 
-            auto is_vec_method_name = [](const string& m) -> bool {
-                return m == "push" || m == "push_back" || m == "pop" || m == "pop_back" ||
-                       m == "size" || m == "len" || m == "capacity" || m == "empty" ||
-                       m == "clear" || m == "reserve" || m == "data";
-            };
-            auto cur_struct_has_method = [&](const string& m) -> bool {
-                if (cur_struct.empty() || !g_struct_registry.count(cur_struct)) return false;
-                for (const auto& mn : g_struct_registry[cur_struct].methods) {
-                    if (mn == m) return true;
-                }
-                return false;
-            };
-
             while (true) {
                 if (match(TOK_LPAREN)) {
-                    if (!cur_vec_elem.empty() || (!cur_struct_has_method(member) && is_vec_method_name(member))) {
+                    if (!cur_vec_elem.empty()) {
                         if (member == "push" || member == "push_back") {
                             parseExpression();
                             consume(TOK_RPAREN, "Ожидалась ')' у push!");
@@ -900,39 +723,9 @@ void BytecodeCompiler::parsePrimary() {
                             method_call_fixups.push_back({code.size(), target_fn});
                             emitU32(0);
                         }
-                        auto fn_vec_it = var_vec_types_.find("__fn_ret_vec_" + target_fn);
-                        if (fn_vec_it != var_vec_types_.end()) {
-                            cur_vec_elem = fn_vec_it->second;
-                            cur_struct.clear();
-                        } else if (var_struct_types.count("__fn_ret_" + target_fn)) {
-                            cur_struct = var_struct_types["__fn_ret_" + target_fn];
-                            cur_vec_elem.clear();
-                        } else if (var_struct_types.count("__fn_ret_ptr_" + target_fn)) {
-                            cur_struct = var_struct_types["__fn_ret_ptr_" + target_fn];
-                            cur_vec_elem.clear();
-                        } else {
-                            cur_struct.clear();
-                            cur_vec_elem.clear();
-                        }
+                        cur_struct.clear();
                     }
                 } else {
-                    if (peek().kind != TOK_DOT && peek().kind != TOK_ARROW && peek().kind != TOK_LBRACKET &&
-                        (match(TOK_INC) || match(TOK_DEC))) {
-                        bool is_inc = (tokens[cur - 1].kind == TOK_INC);
-                        string pobj = "__vm_pobj_" + to_string(vm_temp_counter_++);
-                        string pold = "__vm_pold_" + to_string(vm_temp_counter_++);
-                        emitByte(OP_DEF_VAR); emitString(pobj);
-                        emitByte(OP_LOAD_VAR); emitString(pobj);
-                        emitByte(OP_GET_FIELD); emitString(member);
-                        emitByte(OP_DEF_VAR); emitString(pold);
-                        emitByte(OP_LOAD_VAR); emitString(pold);
-                        emitByte(OP_CONST_NUM); emitDouble(1.0);
-                        emitByte(is_inc ? OP_ADD : OP_SUB);
-                        emitByte(OP_LOAD_VAR); emitString(pobj);
-                        emitByte(OP_SET_FIELD); emitString(member);
-                        emitByte(OP_LOAD_VAR); emitString(pold);
-                        return;
-                    }
                     emitByte(OP_GET_FIELD); emitString(member);
                     cur_vec_elem.clear();
                     string next_struct;
@@ -942,26 +735,24 @@ void BytecodeCompiler::parsePrimary() {
                         if (fit != sdef.field_indices.end()) {
                             const string& sn = sdef.fields[fit->second].struct_name;
                             if (sn.rfind("__vec__:", 0) == 0) cur_vec_elem = sn.substr(8);
-                            else if (sn.rfind("__vec_ptr__:", 0) == 0) cur_vec_elem = sn.substr(12);
                             else next_struct = sn;
                         }
                     }
                     cur_struct = next_struct;
-                }
-                while (match(TOK_LBRACKET)) {
-                    string idx_tmp = "__ch_idx_" + to_string(vm_temp_counter_++);
-                    string obj_tmp = "__ch_obj_" + to_string(vm_temp_counter_++);
-                    emitByte(OP_DEF_VAR); emitString(obj_tmp);
-                    parseExpression();
-                    consume(TOK_RBRACKET, "Ожидалась ']' в индексации члена!");
-                    emitByte(OP_DEF_VAR); emitString(idx_tmp);
-                    emitByte(OP_LOAD_VAR); emitString(idx_tmp);
-                    emitByte(OP_LOAD_VAR); emitString(obj_tmp);
-                    emitByte(OP_GET_INDEX);
-                    if (!cur_vec_elem.empty()) {
-                        string elem_base = strip_ptr(cur_vec_elem);
-                        cur_struct = g_struct_registry.count(elem_base) ? elem_base : "";
-                        cur_vec_elem.clear();
+                    if (match(TOK_LBRACKET)) {
+                        string idx_tmp = "__ch_idx_" + to_string(vm_temp_counter_++);
+                        string obj_tmp = "__ch_obj_" + to_string(vm_temp_counter_++);
+                        emitByte(OP_DEF_VAR); emitString(obj_tmp);
+                        parseExpression();
+                        consume(TOK_RBRACKET, "Ожидалась ']' в индексации члена!");
+                        emitByte(OP_DEF_VAR); emitString(idx_tmp);
+                        emitByte(OP_LOAD_VAR); emitString(idx_tmp);
+                        emitByte(OP_LOAD_VAR); emitString(obj_tmp);
+                        emitByte(OP_GET_INDEX);
+                        if (!cur_vec_elem.empty()) {
+                            cur_struct = cur_vec_elem;
+                            cur_vec_elem.clear();
+                        }
                     }
                 }
                 if (match(TOK_DOT) || match(TOK_ARROW)) {
@@ -1026,11 +817,7 @@ void BytecodeCompiler::parsePrimary() {
             if (!current_struct_context.empty() && g_struct_registry.count(current_struct_context)) {
                 const auto& mlist = g_struct_registry[current_struct_context].methods;
                 if (std::find(mlist.begin(), mlist.end(), name) != mlist.end()) {
-                    bool is_stat = static_methods_.count(current_struct_context) &&
-                                   static_methods_[current_struct_context].count(name);
-                    if (!is_stat) {
-                        emitByte(OP_LOAD_VAR); emitString("this");
-                    }
+                    emitByte(OP_LOAD_VAR); emitString("this");
                     if (peek().kind != TOK_RPAREN && peek().kind != TOK_EOF) {
                         do {
                             parseExpression();
@@ -1070,6 +857,12 @@ void BytecodeCompiler::parsePrimary() {
                 return;
             }
 
+            if (extern_c_funcs_.count(name)) {
+                emitByte(OP_CALL_BUILTIN);
+                emitString("__ext_c:" + extern_c_funcs_[name] + ":" + name);
+                emitByte(argc);
+                return;
+            }
             if (name == "ls" && !has_filesystem_struct) {
                 reportError(tok_line, "Ошибка компиляции: вызов 'ls()' требует предварительного объявления файловой структуры через virtual_struct { ... } или physical_struct('путь')!");
             }
@@ -1080,26 +873,19 @@ void BytecodeCompiler::parsePrimary() {
             return;
         }
 
-        if (match(TOK_INC) || match(TOK_DEC)) {
-            bool is_inc = (tokens[cur - 1].kind == TOK_INC);
-            if (is_implicit_field(name)) {
-                string pold = "__vm_iold_" + to_string(vm_temp_counter_++);
-                emitByte(OP_LOAD_VAR); emitString("this");
-                emitByte(OP_GET_FIELD); emitString(name);
-                emitByte(OP_DEF_VAR); emitString(pold);
-                emitByte(OP_LOAD_VAR); emitString(pold);
-                emitByte(OP_CONST_NUM); emitDouble(1.0);
-                emitByte(is_inc ? OP_ADD : OP_SUB);
-                emitByte(OP_LOAD_VAR); emitString("this");
-                emitByte(OP_SET_FIELD); emitString(name);
-                emitByte(OP_LOAD_VAR); emitString(pold);
-                return;
-            }
+        if (match(TOK_INC)) {
             emitByte(OP_LOAD_VAR); emitString(name);
             emitByte(OP_LOAD_VAR); emitString(name);
             emitByte(OP_CONST_NUM); emitDouble(1.0);
-            emitByte(is_inc ? OP_ADD : OP_SUB);
-            if (char_vars_.count(name)) emitByte(OP_TO_CHAR);
+            emitByte(OP_ADD);
+            emitByte(OP_STORE_VAR); emitString(name);
+            return;
+        }
+        if (match(TOK_DEC)) {
+            emitByte(OP_LOAD_VAR); emitString(name);
+            emitByte(OP_LOAD_VAR); emitString(name);
+            emitByte(OP_CONST_NUM); emitDouble(1.0);
+            emitByte(OP_SUB);
             emitByte(OP_STORE_VAR); emitString(name);
             return;
         }
@@ -1109,9 +895,9 @@ void BytecodeCompiler::parsePrimary() {
     }
 
     if (peek().kind == TOK_EOF) {
-        reportError(peek().line, "Непредвиденный конец файла: ожидалось выражение!");
+        reportError(peek().span.line, "Непредвиденный конец файла: ожидалось выражение!");
     } else {
-        reportError(peek().line, "Ожидалось выражение, но получен токен '" + peek().text + "'!");
+        reportError(peek().span.line, "Ожидалось выражение, но получен токен '" + peek().text + "'!");
         advance();
     }
     emitByte(OP_CONST_NUM);
