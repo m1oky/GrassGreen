@@ -215,6 +215,26 @@ int64_t GrassVM::spawnThread(uint32_t entry_ip, uint8_t argc, bool detached) {
     }
 
 void GrassVM::dispatchBuiltin(const string& fn, uint8_t argc, vector<GrassValue>& args) {
+    if (fn == "__vm_cast_scalar" && argc >= 2) {
+        uint8_t sk = (uint8_t)args[1].toNumber();
+        double d = args[0].toNumber();
+        auto to_i64_safe = [](double v) -> int64_t {
+            if (std::isnan(v) || std::isinf(v)) return 0;
+            return (int64_t)v;
+        };
+        switch (sk) {
+            case 1: push(GrassValue::Num((double)(uint8_t)to_i64_safe(d))); break;
+            case 2: push(GrassValue::Num((double)(uint16_t)to_i64_safe(d))); break;
+            case 3: push(GrassValue::Num((double)(uint32_t)to_i64_safe(d))); break;
+            case 4: push(GrassValue::Num((double)(int32_t)to_i64_safe(d))); break;
+            case 5: push(GrassValue::Num((double)(float)d)); break;
+            case 6: push(GrassValue::Num(d)); break;
+            case 7: push(GrassValue::Num((double)to_i64_safe(d))); break;
+            case 8: push(GrassValue::Bool(args[0].isTruthy())); break;
+            default: push(args[0]); break;
+        }
+        return;
+    }
     if (fn == "__vm_cast_ptr" && argc >= 3) {
         uint8_t sk = (uint8_t)args[1].toNumber();
         int64_t esz = (int64_t)args[2].toNumber();
@@ -1194,13 +1214,13 @@ void GrassVM::execute(size_t start_ip) {
                 if (off >= 0 && (size_t)off < p->raw_size) {
                     uint8_t* rp = p->raw + off;
                     switch (p->scalar_kind) {
-                        case 1: *(uint8_t*)rp  = (uint8_t)val.toNumber(); break;
-                        case 2: *(uint16_t*)rp = (uint16_t)val.toNumber(); break;
-                        case 3: *(uint32_t*)rp = (uint32_t)val.toNumber(); break;
-                        case 4: *(int32_t*)rp  = (int32_t)val.toNumber(); break;
+                        case 1: *(uint8_t*)rp  = (uint8_t)(int64_t)val.toNumber(); break;
+                        case 2: *(uint16_t*)rp = (uint16_t)(int64_t)val.toNumber(); break;
+                        case 3: *(uint32_t*)rp = (uint32_t)(int64_t)val.toNumber(); break;
+                        case 4: *(int32_t*)rp  = (int32_t)(int64_t)val.toNumber(); break;
                         case 5: *(float*)rp    = (float)val.toNumber(); break;
                         case 6: *(double*)rp   = val.toNumber(); break;
-                        case 7: *(uint64_t*)rp = (uint64_t)val.toNumber(); break;
+                        case 7: *(uint64_t*)rp = (uint64_t)(int64_t)val.toNumber(); break;
                         case 8: *(uint8_t*)rp  = val.isTruthy() ? 1 : 0; break;
                         default: *(uint8_t*)rp = (uint8_t)val.toNumber(); break;
                     }
@@ -1369,13 +1389,13 @@ void GrassVM::execute(size_t start_ip) {
                         const GrassFieldDef& fd = inst->def->fields[it->second];
                         uint8_t* ptr = inst->data + fd.offset;
                         switch (fd.type) {
-                            case GrassFieldType::U8:     *(uint8_t*)ptr  = (uint8_t)val.toNumber(); break;
-                            case GrassFieldType::U16:    *(uint16_t*)ptr = (uint16_t)val.toNumber(); break;
-                            case GrassFieldType::U32:    *(uint32_t*)ptr = (uint32_t)val.toNumber(); break;
-                            case GrassFieldType::INT:    *(int32_t*)ptr  = (int32_t)val.toNumber(); break;
+                            case GrassFieldType::U8:     *(uint8_t*)ptr  = (uint8_t)(int64_t)val.toNumber(); break;
+                            case GrassFieldType::U16:    *(uint16_t*)ptr = (uint16_t)(int64_t)val.toNumber(); break;
+                            case GrassFieldType::U32:    *(uint32_t*)ptr = (uint32_t)(int64_t)val.toNumber(); break;
+                            case GrassFieldType::INT:    *(int32_t*)ptr  = (int32_t)(int64_t)val.toNumber(); break;
                             case GrassFieldType::FLOAT:  *(float*)ptr    = (float)val.toNumber(); break;
                             case GrassFieldType::DOUBLE: *(double*)ptr   = val.toNumber(); break;
-                            case GrassFieldType::U64:    *(uint64_t*)ptr = (uint64_t)val.toNumber(); break;
+                            case GrassFieldType::U64:    *(uint64_t*)ptr = (uint64_t)(int64_t)val.toNumber(); break;
                             case GrassFieldType::BOOL:   *(uint8_t*)ptr  = val.isTruthy() ? 1 : 0; break;
                             case GrassFieldType::STRING: {
                                 string s = val.toString();
@@ -1572,13 +1592,13 @@ void GrassVM::execute(size_t start_ip) {
             } else if (p->raw && p->raw_off >= 0 && (size_t)p->raw_off < p->raw_size) {
                 uint8_t* rp = p->raw + p->raw_off;
                 switch (p->scalar_kind) {
-                    case 1: *(uint8_t*)rp  = (uint8_t)val.toNumber(); break;
-                    case 2: *(uint16_t*)rp = (uint16_t)val.toNumber(); break;
-                    case 3: *(uint32_t*)rp = (uint32_t)val.toNumber(); break;
-                    case 4: *(int32_t*)rp  = (int32_t)val.toNumber(); break;
+                    case 1: *(uint8_t*)rp  = (uint8_t)(int64_t)val.toNumber(); break;
+                    case 2: *(uint16_t*)rp = (uint16_t)(int64_t)val.toNumber(); break;
+                    case 3: *(uint32_t*)rp = (uint32_t)(int64_t)val.toNumber(); break;
+                    case 4: *(int32_t*)rp  = (int32_t)(int64_t)val.toNumber(); break;
                     case 5: *(float*)rp    = (float)val.toNumber(); break;
                     case 6: *(double*)rp   = val.toNumber(); break;
-                    case 7: *(uint64_t*)rp = (uint64_t)val.toNumber(); break;
+                    case 7: *(uint64_t*)rp = (uint64_t)(int64_t)val.toNumber(); break;
                     case 8: *(uint8_t*)rp  = val.isTruthy() ? 1 : 0; break;
                     case 9: {
                         string s = val.toString();

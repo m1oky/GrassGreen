@@ -373,8 +373,29 @@ namespace grass::codegen {
                     ident = "grass_trim";
                     target_call_name = ident;
                     call_ret_type = ctx_.get_ptr_type(ctx_.get_i8_type());
+                } else if (ident == "substr" && args.size() >= 2 && !module_.get_function(target_call_name)) {
+                    ident = "grass_substr";
+                    target_call_name = ident;
+                    call_ret_type = ctx_.get_ptr_type(ctx_.get_i8_type());
+                    if (args.size() == 2) {
+                        args.push_back(builder_.create_const_i64(-1));
+                    }
+                } else if (ident == "contains" && args.size() >= 2 && !module_.get_function(target_call_name)) {
+                    ident = "grass_str_contains";
+                    target_call_name = ident;
+                } else if (ident == "replace" && args.size() >= 3 && !module_.get_function(target_call_name)) {
+                    ident = "grass_str_replace";
+                    target_call_name = ident;
+                    call_ret_type = ctx_.get_ptr_type(ctx_.get_i8_type());
                 } else if (ident == "len" || ident == "size") {
-                    ident = "grass_array_len";
+                    ir::IRType* at0 = (!args.empty() && builder_.get_function()->has_value(args[0]))
+                        ? builder_.get_function()->get_value(args[0]).type
+                        : nullptr;
+                    if (at0 && at0->is_pointer() && at0->element_type && at0->element_type->is_i8()) {
+                        ident = "grass_strlen";
+                    } else {
+                        ident = "grass_array_len";
+                    }
                     target_call_name = ident;
                 } else if (ident == "alloc" && !extern_c_funcs_.count("alloc")) {
                     ident = "grass_alloc";
@@ -673,7 +694,8 @@ namespace grass::codegen {
                 }
                 bool force_i8_ptr_ret = (ident == "int_to_str" || ident == "grass_float_to_str" ||
                                          ident == "grass_to_upper" || ident == "grass_to_lower" ||
-                                         ident == "grass_trim" || ident == "raycast_hit" ||
+                                         ident == "grass_trim" || ident == "grass_substr" ||
+                                         ident == "grass_str_replace" || ident == "raycast_hit" ||
                                          ident == "get_text" || ident == "gui_get" ||
                                          ident == "get_selected" || ident == "vdpp_info");
                 ir::ValueId call_res = builder_.create_call(target_fn ? target_fn->name : target_call_name, call_ret_type, args);

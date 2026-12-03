@@ -103,7 +103,8 @@ namespace grass::native {
                                     const std::vector<ir::IRType*>& param_types,
                                     const std::vector<std::string>& param_names,
                                     bool is_virtual,
-                                    bool is_override) {
+                                    bool is_override,
+                                    bool is_static) {
         if (!is_building_) return;
         OOPMethod m;
         m.name = method_name;
@@ -113,6 +114,7 @@ namespace grass::native {
         m.param_names = param_names;
         m.is_virtual = is_virtual || is_override;
         m.is_override = is_override;
+        m.is_static = is_static;
 
         if (m.is_virtual) {
             current_class_.has_vtable = true;

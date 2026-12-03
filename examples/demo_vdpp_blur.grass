@@ -7,7 +7,7 @@ int main() {
     window {
         border-radius-app(18);
         header("glass");
-        title("GrassGreen 5.0 — !vd++! Hyprland Frosted Glass");
+        title("GrassGreen 5.0 — !vd++!");
         size(720, 480);
         color("#0d1117");
 
@@ -20,7 +20,7 @@ int main() {
 
         particles(32, "#22c55e", 0.9);
 
-        label "GrassGreen v5.0 — !vd++! GPU Compositor" {
+        label "GrassGreen v5.0 — !vd++!" {
             id(lbl_title);
             window-ob(40, 56);
             size(640, 34);
@@ -38,6 +38,13 @@ int main() {
             text-color("#cbd5e1");
             font-size(13);
         }
+        label "1 слой блюра" {
+            window-ob(40, 110);
+            size(640, 24);
+            middle();
+            text-color("#f8fafc");
+            font-size(16);
+        }
 
         // Вложенная карточка с локальным матовым стеклом (backdrop-blur)
         card {
@@ -53,7 +60,7 @@ int main() {
             border(1, "#475569");
             shadow(18, "#000000");
 
-            label "Локальный backdrop-blur(14) поверх GPU-блюра окна" {
+            label "2 слой блюра" {
                 id(lbl_card_head);
                 window-ob(100, 165);
                 size(520, 28);
@@ -61,48 +68,9 @@ int main() {
                 text-color("#f8fafc");
                 font-size(16);
             }
-
-            label "Нажатий кнопки: 0" {
-                id(lbl_counter);
-                window-ob(160, 215);
-                size(400, 38);
-                middle();
-                radius(10);
-                button-color("#0f172a");
-                border(1, "#334155");
-                text-color("#38bdf8");
-                font-size(15);
-            }
-
-            progress(72) {
-                id(prog_gpu);
-                window-ob(160, 272);
-                size(400, 20);
-                radius(8);
-            }
-
-            button "Проверить GPU SDF-кнопку" {
-                id(btn_test);
-                window-ob(210, 318);
-                size(300, 48);
-                middle();
-                gradient("#22c55e", "#15803d", 90);
-                hover-color("#4ade80");
-                active-color("#166534");
-                radius(12);
-                glow("#22c55e", 10);
-                shadow(12, "#000000");
-                text-color("#ffffff");
-                font-size(15);
-
-                on_click {
-                    clicks += 1;
-                    set_text("lbl_counter", "Нажатий кнопки: " + to_str(clicks));
-                    set_val("prog_gpu", (clicks * 17) % 100);
-                }
-            }
         }
     }
+            
 
     gout << "vd++ GPU blur demo finished cleanly." << endl;
     return 0;

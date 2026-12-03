@@ -154,6 +154,12 @@ void BytecodeCompiler::parseUnary() {
                     emitByte(OP_CONST_NUM); emitDouble((double)sk);
                     emitByte(OP_CONST_NUM); emitDouble((double)esz);
                     emitByte(OP_CALL_BUILTIN); emitString("__vm_cast_ptr"); emitByte(3);
+                } else if (tbase != "void" && tbase != "string" && tbase != "str" &&
+                           !g_struct_registry.count(tbase) && !enum_types_.count(tbase)) {
+                    uint8_t sk = 7; int64_t esz = 8;
+                    vmScalarMetaForType(tbase, sk, esz);
+                    emitByte(OP_CONST_NUM); emitDouble((double)sk);
+                    emitByte(OP_CALL_BUILTIN); emitString("__vm_cast_scalar"); emitByte(2);
                 }
                 return;
             }
@@ -233,6 +239,12 @@ void BytecodeCompiler::parseUnary() {
                 emitByte(OP_CONST_NUM); emitDouble((double)sk);
                 emitByte(OP_CONST_NUM); emitDouble((double)esz);
                 emitByte(OP_CALL_BUILTIN); emitString("__vm_cast_ptr"); emitByte(3);
+            } else if (tbase != "void" && tbase != "string" && tbase != "str" &&
+                       !g_struct_registry.count(tbase) && !enum_types_.count(tbase)) {
+                uint8_t sk = 7; int64_t esz = 8;
+                vmScalarMetaForType(tbase, sk, esz);
+                emitByte(OP_CONST_NUM); emitDouble((double)sk);
+                emitByte(OP_CALL_BUILTIN); emitString("__vm_cast_scalar"); emitByte(2);
             }
         }
     }

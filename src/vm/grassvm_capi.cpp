@@ -836,6 +836,40 @@ GRG_API const char* grass_trim(const char* s) {
     size_t last = res.find_last_not_of(" \t\r\n");
     return capi_intern_str(res.substr(first, last - first + 1));
 }
+GRG_API int64_t grass_strlen(const char* s) {
+    return s ? (int64_t)std::strlen(s) : 0;
+}
+GRG_API const char* grass_substr(const char* s, int64_t start, int64_t len) {
+    if (!s) return "";
+    std::string str(s);
+    size_t st = (start < 0) ? 0 : (size_t)start;
+    if (st >= str.size()) return "";
+    if (len < 0) return capi_intern_str(str.substr(st));
+    return capi_intern_str(str.substr(st, (size_t)len));
+}
+GRG_API int64_t grass_str_contains(const char* s, const char* sub) {
+    if (!s || !sub) return 0;
+    return (std::string(s).find(sub) != std::string::npos) ? 1 : 0;
+}
+GRG_API const char* grass_str_replace(const char* s, const char* from, const char* to) {
+    std::string res = s ? s : "";
+    std::string f = from ? from : "";
+    std::string t = to ? to : "";
+    if (!f.empty()) {
+        size_t pos = 0;
+        while ((pos = res.find(f, pos)) != std::string::npos) {
+            res.replace(pos, f.length(), t);
+            pos += t.length();
+        }
+    }
+    return capi_intern_str(res);
+}
+GRG_API double grass_str_to_double(const char* s) {
+    if (!s || !*s) return 0.0;
+    char* end = nullptr;
+    double v = std::strtod(s, &end);
+    return (end != s) ? v : 0.0;
+}
 GRG_API void surface(const char* mode) { GrassGUI::set_surface_mode(mode ? mode : "auto"); }
 GRG_API void auto_size_display(void) { GrassGUI::auto_size_display(true); }
 GRG_API void set_text(const char* id, const char* txt) { GrassGUI::set_text(id ? id : "", txt ? txt : ""); }

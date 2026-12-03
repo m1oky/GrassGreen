@@ -11,6 +11,13 @@
 #include <cmath>
 #include <cstring>
 
+#if defined(__SSE2__) || defined(_M_X64) || defined(__x86_64__)
+#include <emmintrin.h>
+#define GRASS_GUI_HAS_SSE2 1
+#else
+#define GRASS_GUI_HAS_SSE2 0
+#endif
+
 #if defined(_WIN32)
 #include <commctrl.h>
 #include <urlmon.h>
@@ -27,6 +34,16 @@ using namespace Gdiplus;
 #else
 #include <cstdlib>
 #include <cwchar>
+#include <ctime>
+#include <chrono>
+#include <thread>
+#include <unordered_map>
+#if defined(__linux__)
+#include <dlfcn.h>
+#include <sys/ipc.h>
+#include <sys/shm.h>
+#include <unistd.h>
+#endif
 namespace Gdiplus {
     typedef void Image;
     typedef void Bitmap;
@@ -61,7 +78,18 @@ namespace GrassGUI {
     int g_orbit_scene_idx = -1;
     int g_orbit_last_x = 0;
     int g_orbit_last_y = 0;
-    ULONGLONG g_last_spin_tick = 0;
+    static inline uint64_t grass_get_ticks_ms() {
+#if defined(_WIN32)
+        return (uint64_t)GetTickCount64();
+#else
+        return (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+#endif
+    }
+
+    static void request_redraw();
+
+    uint64_t g_last_spin_tick = 0;
     double g_anim_time_sec = 0.0;
     CpuLegacyRenderer g_cpu_legacy_renderer;
     GpuVdppRenderer g_gpu_vdpp_renderer;
@@ -108,7 +136,7 @@ namespace GrassGUI {
         int btn_size_w = 36;
 
         // Для заголовка:
-        REAL title_x = 18.0f;
+        float title_x = 18.0f;
     };
 
     HeaderLayout compute_header_layout(int cw, float measured_title_w = 0.0f) {
@@ -163,17 +191,17 @@ namespace GrassGUI {
         if (header_title_align == "center") {
             hl.title_x = max(10.0f, (cw - measured_title_w) / 2.0f);
         } else if (header_title_align == "right") {
-            hl.title_x = max(10.0f, (REAL)(cw - measured_title_w - 20));
+            hl.title_x = max(10.0f, (float)(cw - measured_title_w - 20));
         } else if (header_title_align == "left") {
             if (hl.resolved_pos == "left") {
-                hl.title_x = (REAL)(hl.btn_start_x + hl.btn_w + 14);
+                hl.title_x = (float)(hl.btn_start_x + hl.btn_w + 14);
             } else {
                 hl.title_x = isDots ? 18.0f : 34.0f;
             }
         } else {
             // "auto"
             if (hl.resolved_pos == "left") {
-                hl.title_x = (REAL)(hl.btn_start_x + hl.btn_w + 14);
+                hl.title_x = (float)(hl.btn_start_x + hl.btn_w + 14);
             } else {
                 hl.title_x = isDots ? 18.0f : 34.0f;
             }
@@ -189,8 +217,9 @@ namespace GrassGUI {
     // Реактивная интеграция с виртуальной машиной и таймеры
     VMCallbackRunner g_vm_callback_runner = nullptr;
     vector<TimerEntry> g_window_timers;
+    struct GuiPoint { int x = 0; int y = 0; };
     wstring g_hovered_tooltip = L"";
-    POINT g_hovered_tooltip_pt = { 0, 0 };
+    GuiPoint g_hovered_tooltip_pt = { 0, 0 };
 
     inline bool is_elem_visible(const UIElement& elem) {
         if (!elem.is_visible) return false;
@@ -216,6 +245,7 @@ namespace GrassGUI {
     // Z-Index и слои окон (Z-Order)
     bool window_is_topmost = false;
     int window_z_index = 0;
+#if defined(_WIN32)
     HWND g_hwnd_main = NULL;
 
     void set_window_topmost(bool topmost) {
@@ -245,6 +275,13 @@ namespace GrassGUI {
             SetWindowPos(g_hwnd_main, (window_is_topmost || window_z_index > 0) ? HWND_TOPMOST : HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
         }
     }
+#else
+    void set_window_topmost(bool topmost);
+    bool is_window_topmost() { return window_is_topmost; }
+    void set_window_z_index(int z) { window_z_index = z; set_window_topmost(z > 0); }
+    int get_window_z_index() { return window_z_index; }
+    void bring_window_to_front();
+#endif
 
     // Рамка окна
     int win_border_width = 0;
@@ -336,20 +373,20 @@ namespace GrassGUI {
         return val;
     }
 
-    wstring format_current_time(const SYSTEMTIME& st, const string& fmt) {
+    static wstring format_time_parts(int year, int month, int day, int hour, int minute, int second, const string& fmt) {
         string f = fmt.empty() ? "HH:mm:ss" : fmt;
         char buf[128];
         if (f == "HH:mm:ss" || f == "time") {
-            snprintf(buf, sizeof(buf), "%02d:%02d:%02d", st.wHour, st.wMinute, st.wSecond);
+            snprintf(buf, sizeof(buf), "%02d:%02d:%02d", hour, minute, second);
             return utf8_to_wstring(buf);
         } else if (f == "HH:mm") {
-            snprintf(buf, sizeof(buf), "%02d:%02d", st.wHour, st.wMinute);
+            snprintf(buf, sizeof(buf), "%02d:%02d", hour, minute);
             return utf8_to_wstring(buf);
         } else if (f == "date" || f == "DD.MM.YYYY") {
-            snprintf(buf, sizeof(buf), "%02d.%02d.%04d", st.wDay, st.wMonth, st.wYear);
+            snprintf(buf, sizeof(buf), "%02d.%02d.%04d", day, month, year);
             return utf8_to_wstring(buf);
         } else if (f == "datetime") {
-            snprintf(buf, sizeof(buf), "%02d.%02d.%04d %02d:%02d:%02d", st.wDay, st.wMonth, st.wYear, st.wHour, st.wMinute, st.wSecond);
+            snprintf(buf, sizeof(buf), "%02d.%02d.%04d %02d:%02d:%02d", day, month, year, hour, minute, second);
             return utf8_to_wstring(buf);
         } else {
             string res = f;
@@ -361,12 +398,12 @@ namespace GrassGUI {
                 }
             };
             char h_buf[8], m_buf[8], s_buf[8], y_buf[8], mo_buf[8], d_buf[8];
-            snprintf(h_buf, sizeof(h_buf), "%02d", st.wHour);
-            snprintf(m_buf, sizeof(m_buf), "%02d", st.wMinute);
-            snprintf(s_buf, sizeof(s_buf), "%02d", st.wSecond);
-            snprintf(y_buf, sizeof(y_buf), "%04d", st.wYear);
-            snprintf(mo_buf, sizeof(mo_buf), "%02d", st.wMonth);
-            snprintf(d_buf, sizeof(d_buf), "%02d", st.wDay);
+            snprintf(h_buf, sizeof(h_buf), "%02d", hour);
+            snprintf(m_buf, sizeof(m_buf), "%02d", minute);
+            snprintf(s_buf, sizeof(s_buf), "%02d", second);
+            snprintf(y_buf, sizeof(y_buf), "%04d", year);
+            snprintf(mo_buf, sizeof(mo_buf), "%02d", month);
+            snprintf(d_buf, sizeof(d_buf), "%02d", day);
             replace_all(res, "YYYY", y_buf);
             replace_all(res, "MM", mo_buf);
             replace_all(res, "DD", d_buf);
@@ -376,6 +413,24 @@ namespace GrassGUI {
             return utf8_to_wstring(res);
         }
     }
+
+#if defined(_WIN32)
+    wstring format_current_time(const SYSTEMTIME& st, const string& fmt) {
+        return format_time_parts(st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, fmt);
+    }
+#else
+    wstring format_current_time_now(const string& fmt) {
+        std::time_t t = std::time(nullptr);
+        std::tm tm_now = {};
+#if defined(__linux__)
+        localtime_r(&t, &tm_now);
+#else
+        if (std::tm* p = std::localtime(&t)) tm_now = *p;
+#endif
+        return format_time_parts(tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
+                                 tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec, fmt);
+    }
+#endif
 
     void set_surface_mode(SurfaceMode mode) {
         current_surface_mode = mode;
@@ -528,10 +583,10 @@ namespace GrassGUI {
                 }
             }
         }
+        request_redraw();
 #if defined(_WIN32)
         if (g_hwnd_main && IsWindow(g_hwnd_main)) {
             sync_render_timer(g_hwnd_main);
-            InvalidateRect(g_hwnd_main, NULL, FALSE);
         }
 #endif
     }
@@ -751,7 +806,7 @@ namespace GrassGUI {
     void enable_high_dpi_awareness() {
         if (g_dpi_awareness_initialized) return;
         g_dpi_awareness_initialized = true;
-
+#if defined(_WIN32)
         HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
         if (hUser32) {
             typedef BOOL(WINAPI* SetProcessDpiAwarenessContextProc)(HANDLE);
@@ -775,10 +830,12 @@ namespace GrassGUI {
             FreeLibrary(hShcore);
         }
         SetProcessDPIAware();
+#endif
     }
 
     float get_dpi_scale() {
         enable_high_dpi_awareness();
+#if defined(_WIN32)
         HDC hdc = GetDC(NULL);
         if (!hdc) return 1.0f;
         int dpiX = GetDeviceCaps(hdc, LOGPIXELSX);
@@ -791,6 +848,17 @@ namespace GrassGUI {
             else if (screenW >= 2560) scale = 1.25f;
         }
         return scale;
+#else
+        if (const char* s = getenv("GDK_SCALE")) {
+            float v = (float)atof(s);
+            if (v >= 1.0f && v <= 4.0f) return v;
+        }
+        if (const char* s = getenv("QT_SCALE_FACTOR")) {
+            float v = (float)atof(s);
+            if (v >= 1.0f && v <= 4.0f) return v;
+        }
+        return 1.0f;
+#endif
     }
 
     void auto_size_display(bool enable) {
@@ -1304,6 +1372,7 @@ using namespace std;
             }
         }
     }
+#endif // _WIN32 (GDI+ helpers)
 
     int base_design_w = 640;
     int base_design_h = 480;
@@ -1389,12 +1458,11 @@ using namespace std;
     }
 
     // --- Адаптивное управление таймером отрисовки (без холостого 60 FPS спина) ---
-    static UINT g_active_timer_ms = 0;
-    static ULONGLONG g_last_caret_toggle_tick = 0;
+    static uint32_t g_active_timer_ms = 0;
+    static uint64_t g_last_caret_toggle_tick = 0;
     static std::atomic<bool> g_is_resizing{false};
 
-    static UINT compute_desired_timer_ms(HWND hwnd) {
-        bool iconic = (hwnd && IsIconic(hwnd));
+    static uint32_t compute_desired_timer_ms_common(bool iconic) {
         if (!iconic && (particles_active || window_blur.blur_radius > 0.01f || window_is_glass)) {
             return 16;
         }
@@ -1426,15 +1494,15 @@ using namespace std;
         }
         if (has_active_anim) return 16;
 
-        UINT best_ms = 0;
-        auto consider = [&](UINT ms) {
+        uint32_t best_ms = 0;
+        auto consider = [&](uint32_t ms) {
             if (ms < 16) ms = 16;
             if (best_ms == 0 || ms < best_ms) best_ms = ms;
         };
 
         for (const auto& t : g_window_timers) {
             if ((t.callback_ip != 0 || t.native_callback != nullptr) && t.interval_ms > 0) {
-                consider((UINT)t.interval_ms);
+                consider((uint32_t)t.interval_ms);
             }
         }
         if (!iconic) {
@@ -1442,6 +1510,11 @@ using namespace std;
             if (has_clock) consider(1000);
         }
         return best_ms;
+    }
+
+#if defined(_WIN32)
+    static UINT compute_desired_timer_ms(HWND hwnd) {
+        return (UINT)compute_desired_timer_ms_common(hwnd && IsIconic(hwnd));
     }
 
     static void sync_render_timer(HWND hwnd) {
@@ -1456,6 +1529,7 @@ using namespace std;
         }
         g_active_timer_ms = desired;
     }
+#endif
 
     static void fire_on_click(const UIElement& elem) {
         if (elem.native_on_click) {
@@ -1473,6 +1547,7 @@ using namespace std;
         }
     }
 
+#if defined(_WIN32)
     static void render_window_now(HWND hwnd, HDC hdc) {
         if (!hwnd || !IsWindow(hwnd)) return;
         static bool s_in_render_now = false;
@@ -1569,6 +1644,7 @@ using namespace std;
 
         s_in_render_now = false;
     }
+#endif
 
     static bool hit_test_ui_element(const UIElement& elem, int mx, int my) {
         if (elem.w <= 0 || elem.h <= 0) return false;
@@ -1597,6 +1673,7 @@ using namespace std;
         cam.pos.z = cam.look.z + cam.orbit_dist * cp * cosf(cam.orbit_yaw);
     }
 
+#if defined(_WIN32)
     static void sync_window_round_rgn(HWND hwnd, int w, int h) {
         if (!hwnd) return;
         SurfaceMode active_mode = resolve_active_mode();
@@ -2063,7 +2140,7 @@ using namespace std;
                 }
 
                 wstring new_tt = L"";
-                POINT new_tt_pt = { mx, my };
+                GuiPoint new_tt_pt = { mx, my };
 
                 for (auto& elem : elements) {
                     if (!is_elem_visible(elem)) continue;
@@ -2628,7 +2705,9 @@ using namespace std;
         window_auto_center_elements = false;
         window_is_topmost = false;
         window_z_index = 0;
+#if defined(_WIN32)
         g_hwnd_main = NULL;
+#endif
         g_active_timer_ms = 0;
         g_window_timers.clear();
         g_vm_callback_runner = nullptr;
@@ -3702,6 +3781,1435 @@ using namespace std;
         }
     }
 
+#if defined(__linux__)
+    // =========================================================================
+    // Linux X11 + MIT-SHM + FreeType + SSE2 Backend (!vd++!)
+    // =========================================================================
+
+    struct LnxXShmSegmentInfo {
+        unsigned long shmseg;
+        int           shmid;
+        char*         shmaddr;
+        int           readOnly;
+    };
+
+    struct LnxXImageFuncs {
+        void* (*create_image)(void*, void*, unsigned int, int, int, char*, unsigned int, unsigned int, int, int);
+        int   (*destroy_image)(void*);
+        unsigned long (*get_pixel)(void*, int, int);
+        int   (*put_pixel)(void*, int, int, unsigned long);
+        void* (*sub_image)(void*, int, int, unsigned int, unsigned int);
+        int   (*add_pixel)(void*, long);
+    };
+
+    struct LnxXImage {
+        int width, height;
+        int xoffset;
+        int format;
+        char* data;
+        int byte_order;
+        int bitmap_unit;
+        int bitmap_bit_order;
+        int bitmap_pad;
+        int depth;
+        int bytes_per_line;
+        int bits_per_pixel;
+        unsigned long red_mask;
+        unsigned long green_mask;
+        unsigned long blue_mask;
+        void* obdata;
+        LnxXImageFuncs f;
+    };
+
+    struct LnxXSetWindowAttributes {
+        unsigned long background_pixmap;
+        unsigned long background_pixel;
+        unsigned long border_pixmap;
+        unsigned long border_pixel;
+        int bit_gravity;
+        int win_gravity;
+        int backing_store;
+        unsigned long backing_planes;
+        unsigned long backing_pixel;
+        int save_under;
+        long event_mask;
+        long do_not_propagate_mask;
+        int override_redirect;
+        unsigned long colormap;
+        unsigned long cursor;
+    };
+
+    struct LnxXConfigureEvent {
+        int type;
+        unsigned long serial;
+        int send_event;
+        void* display;
+        unsigned long event;
+        unsigned long window;
+        int x, y;
+        int width, height;
+        int border_width;
+        unsigned long above;
+        int override_redirect;
+    };
+
+    struct LnxXPointerEvent {
+        int type;
+        unsigned long serial;
+        int send_event;
+        void* display;
+        unsigned long window;
+        unsigned long root;
+        unsigned long subwindow;
+        unsigned long time;
+        int x, y;
+        int x_root, y_root;
+        unsigned int state;
+        unsigned int button_or_keycode;
+        int same_screen;
+    };
+
+    struct LnxXClientMessageEvent {
+        int type;
+        unsigned long serial;
+        int send_event;
+        void* display;
+        unsigned long window;
+        unsigned long message_type;
+        int format;
+        union {
+            char b[20];
+            short s[10];
+            long l[5];
+        } data;
+    };
+
+    union LnxXEvent {
+        int type;
+        LnxXConfigureEvent xconfigure;
+        LnxXPointerEvent xbutton;
+        LnxXPointerEvent xmotion;
+        LnxXPointerEvent xkey;
+        LnxXClientMessageEvent xclient;
+        long pad[24];
+    };
+
+    // FreeType 2 minimal LP64 ABI
+    struct LnxFTBitmap {
+        unsigned int rows;
+        unsigned int width;
+        int pitch;
+        unsigned char* buffer;
+        unsigned short num_grays;
+        unsigned char pixel_mode;
+        unsigned char palette_mode;
+        void* palette;
+    };
+
+    struct LnxFTGlyphSlotRec {
+        void* library;
+        void* face;
+        void* next;
+        unsigned int glyph_index;
+        void* generic_data;
+        void (*generic_finalizer)(void*);
+        long metrics[8];
+        long linearHoriAdvance;
+        long linearVertAdvance;
+        long advance_x;
+        long advance_y;
+        unsigned int format;
+        LnxFTBitmap bitmap;
+        int bitmap_left;
+        int bitmap_top;
+    };
+
+    struct LnxFTFaceRec {
+        long num_faces;
+        long face_index;
+        long face_flags;
+        long style_flags;
+        long num_glyphs;
+        char* family_name;
+        char* style_name;
+        int num_fixed_sizes;
+        void* available_sizes;
+        int num_charmaps;
+        void* charmaps;
+        void* generic_data;
+        void (*generic_finalizer)(void*);
+        long bbox[4];
+        unsigned short units_per_EM;
+        short ascender;
+        short descender;
+        short height;
+        short max_advance_width;
+        short max_advance_height;
+        short underline_position;
+        short underline_thickness;
+        LnxFTGlyphSlotRec* glyph;
+    };
+
+    struct LnxGlyph {
+        int w = 0;
+        int h = 0;
+        int left = 0;
+        int top = 0;
+        int advance = 8;
+        std::vector<uint8_t> alpha;
+    };
+
+    struct LinuxX11State {
+        void* lib_x11 = nullptr;
+        void* lib_xext = nullptr;
+        void* lib_ft = nullptr;
+        bool libs_loaded = false;
+        bool ft_tried = false;
+
+        // X11 symbols
+        void* (*pXOpenDisplay)(const char*) = nullptr;
+        int   (*pXCloseDisplay)(void*) = nullptr;
+        int   (*pXDefaultScreen)(void*) = nullptr;
+        unsigned long (*pXRootWindow)(void*, int) = nullptr;
+        void* (*pXDefaultVisual)(void*, int) = nullptr;
+        int   (*pXDefaultDepth)(void*, int) = nullptr;
+        int   (*pXDisplayWidth)(void*, int) = nullptr;
+        int   (*pXDisplayHeight)(void*, int) = nullptr;
+        unsigned long (*pXCreateWindow)(void*, unsigned long, int, int, unsigned int, unsigned int, unsigned int, int, unsigned int, void*, unsigned long, LnxXSetWindowAttributes*) = nullptr;
+        int   (*pXDestroyWindow)(void*, unsigned long) = nullptr;
+        int   (*pXMapWindow)(void*, unsigned long) = nullptr;
+        int   (*pXRaiseWindow)(void*, unsigned long) = nullptr;
+        int   (*pXStoreName)(void*, unsigned long, const char*) = nullptr;
+        int   (*pXChangeProperty)(void*, unsigned long, unsigned long, unsigned long, int, int, const unsigned char*, int) = nullptr;
+        int   (*pXSelectInput)(void*, unsigned long, long) = nullptr;
+        unsigned long (*pXInternAtom)(void*, const char*, int) = nullptr;
+        int   (*pXSetWMProtocols)(void*, unsigned long, unsigned long*, int) = nullptr;
+        int   (*pXSendEvent)(void*, unsigned long, int, long, LnxXEvent*) = nullptr;
+        int   (*pXIconifyWindow)(void*, unsigned long, int) = nullptr;
+        int   (*pXUngrabPointer)(void*, unsigned long) = nullptr;
+        void* (*pXCreateGC)(void*, unsigned long, unsigned long, void*) = nullptr;
+        int   (*pXFreeGC)(void*, void*) = nullptr;
+        LnxXImage* (*pXCreateImage)(void*, void*, unsigned int, int, int, char*, unsigned int, unsigned int, int, int) = nullptr;
+        int   (*pXPutImage)(void*, unsigned long, void*, LnxXImage*, int, int, int, int, unsigned int, unsigned int) = nullptr;
+        int   (*pXPending)(void*) = nullptr;
+        int   (*pXNextEvent)(void*, LnxXEvent*) = nullptr;
+        int   (*pXFlush)(void*) = nullptr;
+        int   (*pXSync)(void*, int) = nullptr;
+        int   (*pXLookupString)(LnxXPointerEvent*, char*, int, unsigned long*, void*) = nullptr;
+        unsigned long (*pXCreateFontCursor)(void*, unsigned int) = nullptr;
+        int   (*pXDefineCursor)(void*, unsigned long, unsigned long) = nullptr;
+        int   (*pXFreeCursor)(void*, unsigned long) = nullptr;
+
+        // MIT-SHM symbols
+        int   (*pXShmQueryExtension)(void*) = nullptr;
+        LnxXImage* (*pXShmCreateImage)(void*, void*, unsigned int, int, char*, LnxXShmSegmentInfo*, unsigned int, unsigned int) = nullptr;
+        int   (*pXShmAttach)(void*, LnxXShmSegmentInfo*) = nullptr;
+        int   (*pXShmDetach)(void*, LnxXShmSegmentInfo*) = nullptr;
+        int   (*pXShmPutImage)(void*, unsigned long, void*, LnxXImage*, int, int, int, int, unsigned int, unsigned int, int) = nullptr;
+
+        // FreeType symbols
+        int (*pFT_Init_FreeType)(void**) = nullptr;
+        int (*pFT_Done_FreeType)(void*) = nullptr;
+        int (*pFT_New_Face)(void*, const char*, long, LnxFTFaceRec**) = nullptr;
+        int (*pFT_Done_Face)(LnxFTFaceRec*) = nullptr;
+        int (*pFT_Set_Pixel_Sizes)(LnxFTFaceRec*, unsigned int, unsigned int) = nullptr;
+        int (*pFT_Load_Char)(LnxFTFaceRec*, unsigned long, int) = nullptr;
+
+        void* ft_lib = nullptr;
+        LnxFTFaceRec* ft_face_reg = nullptr;
+        LnxFTFaceRec* ft_face_bold = nullptr;
+        std::unordered_map<uint64_t, LnxGlyph> glyph_cache;
+
+        // Active window state
+        void*         dpy = nullptr;
+        int           screen = 0;
+        unsigned long root = 0;
+        void*         vis = nullptr;
+        int           depth = 24;
+        unsigned long win = 0;
+        void*         gc = nullptr;
+        unsigned long wm_delete = 0;
+        unsigned long atom_net_wm_name = 0;
+        unsigned long atom_utf8_string = 0;
+        unsigned long atom_net_wm_state = 0;
+        unsigned long atom_net_wm_above = 0;
+        unsigned long atom_net_wm_max_v = 0;
+        unsigned long atom_net_wm_max_h = 0;
+        unsigned long atom_net_wm_full = 0;
+        unsigned long atom_net_wm_moveresize = 0;
+        unsigned long cur_arrow = 0;
+        unsigned long cur_hand = 0;
+        unsigned long cur_xterm = 0;
+        int           cur_cursor_kind = -1;
+
+        LnxXImage*    ximg = nullptr;
+        bool          use_shm = false;
+        LnxXShmSegmentInfo shm_info = {};
+        uint32_t*     fb_buf = nullptr;
+        int           buf_w = 0;
+        int           buf_h = 0;
+        int           buf_stride_px = 0;
+        bool          owns_fb_buf = false;
+
+        bool          is_open = false;
+        bool          is_maximized = false;
+        bool          needs_redraw = true;
+
+        // Persistent scratch buffers (zero per-frame allocations)
+        std::vector<uint32_t> blur_scratch;
+        std::vector<uint32_t> cached_bg;
+        uint64_t cached_bg_hash = 0;
+        std::vector<float> zbuf;
+    };
+
+    static LinuxX11State g_lnx;
+
+    static bool lnx_load_libs() {
+        if (g_lnx.libs_loaded) return (g_lnx.lib_x11 != nullptr);
+        g_lnx.libs_loaded = true;
+
+        g_lnx.lib_x11 = dlopen("libX11.so.6", RTLD_LAZY | RTLD_LOCAL);
+        if (!g_lnx.lib_x11) return false;
+
+        auto sym = [](void* lib, const char* name) -> void* { return dlsym(lib, name); };
+        g_lnx.pXOpenDisplay      = reinterpret_cast<decltype(g_lnx.pXOpenDisplay)>(sym(g_lnx.lib_x11, "XOpenDisplay"));
+        g_lnx.pXCloseDisplay     = reinterpret_cast<decltype(g_lnx.pXCloseDisplay)>(sym(g_lnx.lib_x11, "XCloseDisplay"));
+        g_lnx.pXDefaultScreen    = reinterpret_cast<decltype(g_lnx.pXDefaultScreen)>(sym(g_lnx.lib_x11, "XDefaultScreen"));
+        g_lnx.pXRootWindow       = reinterpret_cast<decltype(g_lnx.pXRootWindow)>(sym(g_lnx.lib_x11, "XRootWindow"));
+        g_lnx.pXDefaultVisual    = reinterpret_cast<decltype(g_lnx.pXDefaultVisual)>(sym(g_lnx.lib_x11, "XDefaultVisual"));
+        g_lnx.pXDefaultDepth     = reinterpret_cast<decltype(g_lnx.pXDefaultDepth)>(sym(g_lnx.lib_x11, "XDefaultDepth"));
+        g_lnx.pXDisplayWidth     = reinterpret_cast<decltype(g_lnx.pXDisplayWidth)>(sym(g_lnx.lib_x11, "XDisplayWidth"));
+        g_lnx.pXDisplayHeight    = reinterpret_cast<decltype(g_lnx.pXDisplayHeight)>(sym(g_lnx.lib_x11, "XDisplayHeight"));
+        g_lnx.pXCreateWindow     = reinterpret_cast<decltype(g_lnx.pXCreateWindow)>(sym(g_lnx.lib_x11, "XCreateWindow"));
+        g_lnx.pXDestroyWindow    = reinterpret_cast<decltype(g_lnx.pXDestroyWindow)>(sym(g_lnx.lib_x11, "XDestroyWindow"));
+        g_lnx.pXMapWindow        = reinterpret_cast<decltype(g_lnx.pXMapWindow)>(sym(g_lnx.lib_x11, "XMapWindow"));
+        g_lnx.pXRaiseWindow      = reinterpret_cast<decltype(g_lnx.pXRaiseWindow)>(sym(g_lnx.lib_x11, "XRaiseWindow"));
+        g_lnx.pXStoreName        = reinterpret_cast<decltype(g_lnx.pXStoreName)>(sym(g_lnx.lib_x11, "XStoreName"));
+        g_lnx.pXChangeProperty   = reinterpret_cast<decltype(g_lnx.pXChangeProperty)>(sym(g_lnx.lib_x11, "XChangeProperty"));
+        g_lnx.pXSelectInput      = reinterpret_cast<decltype(g_lnx.pXSelectInput)>(sym(g_lnx.lib_x11, "XSelectInput"));
+        g_lnx.pXInternAtom       = reinterpret_cast<decltype(g_lnx.pXInternAtom)>(sym(g_lnx.lib_x11, "XInternAtom"));
+        g_lnx.pXSetWMProtocols   = reinterpret_cast<decltype(g_lnx.pXSetWMProtocols)>(sym(g_lnx.lib_x11, "XSetWMProtocols"));
+        g_lnx.pXSendEvent        = reinterpret_cast<decltype(g_lnx.pXSendEvent)>(sym(g_lnx.lib_x11, "XSendEvent"));
+        g_lnx.pXIconifyWindow    = reinterpret_cast<decltype(g_lnx.pXIconifyWindow)>(sym(g_lnx.lib_x11, "XIconifyWindow"));
+        g_lnx.pXUngrabPointer    = reinterpret_cast<decltype(g_lnx.pXUngrabPointer)>(sym(g_lnx.lib_x11, "XUngrabPointer"));
+        g_lnx.pXCreateGC         = reinterpret_cast<decltype(g_lnx.pXCreateGC)>(sym(g_lnx.lib_x11, "XCreateGC"));
+        g_lnx.pXFreeGC           = reinterpret_cast<decltype(g_lnx.pXFreeGC)>(sym(g_lnx.lib_x11, "XFreeGC"));
+        g_lnx.pXCreateImage      = reinterpret_cast<decltype(g_lnx.pXCreateImage)>(sym(g_lnx.lib_x11, "XCreateImage"));
+        g_lnx.pXPutImage         = reinterpret_cast<decltype(g_lnx.pXPutImage)>(sym(g_lnx.lib_x11, "XPutImage"));
+        g_lnx.pXPending          = reinterpret_cast<decltype(g_lnx.pXPending)>(sym(g_lnx.lib_x11, "XPending"));
+        g_lnx.pXNextEvent        = reinterpret_cast<decltype(g_lnx.pXNextEvent)>(sym(g_lnx.lib_x11, "XNextEvent"));
+        g_lnx.pXFlush            = reinterpret_cast<decltype(g_lnx.pXFlush)>(sym(g_lnx.lib_x11, "XFlush"));
+        g_lnx.pXSync             = reinterpret_cast<decltype(g_lnx.pXSync)>(sym(g_lnx.lib_x11, "XSync"));
+        g_lnx.pXLookupString     = reinterpret_cast<decltype(g_lnx.pXLookupString)>(sym(g_lnx.lib_x11, "XLookupString"));
+        g_lnx.pXCreateFontCursor = reinterpret_cast<decltype(g_lnx.pXCreateFontCursor)>(sym(g_lnx.lib_x11, "XCreateFontCursor"));
+        g_lnx.pXDefineCursor     = reinterpret_cast<decltype(g_lnx.pXDefineCursor)>(sym(g_lnx.lib_x11, "XDefineCursor"));
+        g_lnx.pXFreeCursor       = reinterpret_cast<decltype(g_lnx.pXFreeCursor)>(sym(g_lnx.lib_x11, "XFreeCursor"));
+
+        if (!g_lnx.pXOpenDisplay || !g_lnx.pXCreateWindow || !g_lnx.pXCreateImage || !g_lnx.pXPutImage) {
+            dlclose(g_lnx.lib_x11);
+            g_lnx.lib_x11 = nullptr;
+            return false;
+        }
+
+        g_lnx.lib_xext = dlopen("libXext.so.6", RTLD_LAZY | RTLD_LOCAL);
+        if (g_lnx.lib_xext) {
+            g_lnx.pXShmQueryExtension = reinterpret_cast<decltype(g_lnx.pXShmQueryExtension)>(sym(g_lnx.lib_xext, "XShmQueryExtension"));
+            g_lnx.pXShmCreateImage    = reinterpret_cast<decltype(g_lnx.pXShmCreateImage)>(sym(g_lnx.lib_xext, "XShmCreateImage"));
+            g_lnx.pXShmAttach         = reinterpret_cast<decltype(g_lnx.pXShmAttach)>(sym(g_lnx.lib_xext, "XShmAttach"));
+            g_lnx.pXShmDetach         = reinterpret_cast<decltype(g_lnx.pXShmDetach)>(sym(g_lnx.lib_xext, "XShmDetach"));
+            g_lnx.pXShmPutImage       = reinterpret_cast<decltype(g_lnx.pXShmPutImage)>(sym(g_lnx.lib_xext, "XShmPutImage"));
+        }
+        return true;
+    }
+
+    static void lnx_init_freetype() {
+        if (g_lnx.ft_tried) return;
+        g_lnx.ft_tried = true;
+        g_lnx.lib_ft = dlopen("libfreetype.so.6", RTLD_LAZY | RTLD_LOCAL);
+        if (!g_lnx.lib_ft) return;
+
+        auto sym = [](void* lib, const char* name) -> void* { return dlsym(lib, name); };
+        g_lnx.pFT_Init_FreeType   = reinterpret_cast<decltype(g_lnx.pFT_Init_FreeType)>(sym(g_lnx.lib_ft, "FT_Init_FreeType"));
+        g_lnx.pFT_Done_FreeType   = reinterpret_cast<decltype(g_lnx.pFT_Done_FreeType)>(sym(g_lnx.lib_ft, "FT_Done_FreeType"));
+        g_lnx.pFT_New_Face        = reinterpret_cast<decltype(g_lnx.pFT_New_Face)>(sym(g_lnx.lib_ft, "FT_New_Face"));
+        g_lnx.pFT_Done_Face       = reinterpret_cast<decltype(g_lnx.pFT_Done_Face)>(sym(g_lnx.lib_ft, "FT_Done_Face"));
+        g_lnx.pFT_Set_Pixel_Sizes = reinterpret_cast<decltype(g_lnx.pFT_Set_Pixel_Sizes)>(sym(g_lnx.lib_ft, "FT_Set_Pixel_Sizes"));
+        g_lnx.pFT_Load_Char       = reinterpret_cast<decltype(g_lnx.pFT_Load_Char)>(sym(g_lnx.lib_ft, "FT_Load_Char"));
+
+        if (!g_lnx.pFT_Init_FreeType || !g_lnx.pFT_New_Face || !g_lnx.pFT_Set_Pixel_Sizes || !g_lnx.pFT_Load_Char) {
+            return;
+        }
+        if (g_lnx.pFT_Init_FreeType(&g_lnx.ft_lib) != 0 || !g_lnx.ft_lib) {
+            g_lnx.ft_lib = nullptr;
+            return;
+        }
+
+        const char* reg_candidates[] = {
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/TTF/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/gnu-free/FreeSans.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSans.ttf"
+        };
+        for (const char* p : reg_candidates) {
+            if (access(p, R_OK) == 0 && g_lnx.pFT_New_Face(g_lnx.ft_lib, p, 0, &g_lnx.ft_face_reg) == 0) {
+                break;
+            }
+        }
+        const char* bold_candidates[] = {
+            "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+            "/usr/share/fonts/TTF/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/gnu-free/FreeSansBold.ttf"
+        };
+        for (const char* p : bold_candidates) {
+            if (access(p, R_OK) == 0 && g_lnx.pFT_New_Face(g_lnx.ft_lib, p, 0, &g_lnx.ft_face_bold) == 0) {
+                break;
+            }
+        }
+        if (!g_lnx.ft_face_bold) g_lnx.ft_face_bold = g_lnx.ft_face_reg;
+    }
+
+    // Embedded 8x8 fallback font (ASCII + Cyrillic) when FreeType/TTF is unavailable
+    static const uint8_t kLnxFontAscii[95][8] = {
+        {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00},{0x18,0x18,0x18,0x18,0x18,0x00,0x18,0x00},
+        {0x66,0x66,0x66,0x00,0x00,0x00,0x00,0x00},{0x66,0x66,0xFF,0x66,0xFF,0x66,0x66,0x00},
+        {0x18,0x3E,0x60,0x3C,0x06,0x7C,0x18,0x00},{0x62,0x64,0x08,0x10,0x26,0x46,0x00,0x00},
+        {0x38,0x44,0x38,0x54,0x48,0x44,0x3A,0x00},{0x18,0x18,0x30,0x00,0x00,0x00,0x00,0x00},
+        {0x0C,0x18,0x30,0x30,0x30,0x18,0x0C,0x00},{0x30,0x18,0x0C,0x0C,0x0C,0x18,0x30,0x00},
+        {0x00,0x66,0x3C,0xFF,0x3C,0x66,0x00,0x00},{0x00,0x18,0x18,0x7E,0x18,0x18,0x00,0x00},
+        {0x00,0x00,0x00,0x00,0x00,0x18,0x18,0x30},{0x00,0x00,0x00,0x7E,0x00,0x00,0x00,0x00},
+        {0x00,0x00,0x00,0x00,0x00,0x18,0x18,0x00},{0x02,0x04,0x08,0x10,0x20,0x40,0x80,0x00},
+        {0x3C,0x66,0x6E,0x76,0x66,0x66,0x3C,0x00},{0x18,0x38,0x18,0x18,0x18,0x18,0x7E,0x00},
+        {0x3C,0x66,0x06,0x1C,0x30,0x60,0x7E,0x00},{0x3C,0x66,0x06,0x1C,0x06,0x66,0x3C,0x00},
+        {0x0C,0x1C,0x3C,0x6C,0x7E,0x0C,0x0C,0x00},{0x7E,0x60,0x7C,0x06,0x06,0x66,0x3C,0x00},
+        {0x3C,0x60,0x7C,0x66,0x66,0x66,0x3C,0x00},{0x7E,0x06,0x0C,0x18,0x30,0x30,0x30,0x00},
+        {0x3C,0x66,0x66,0x3C,0x66,0x66,0x3C,0x00},{0x3C,0x66,0x66,0x3E,0x06,0x0C,0x38,0x00},
+        {0x00,0x18,0x18,0x00,0x18,0x18,0x00,0x00},{0x00,0x18,0x18,0x00,0x18,0x18,0x30,0x00},
+        {0x0C,0x18,0x30,0x60,0x30,0x18,0x0C,0x00},{0x00,0x00,0x7E,0x00,0x7E,0x00,0x00,0x00},
+        {0x30,0x18,0x0C,0x06,0x0C,0x18,0x30,0x00},{0x3C,0x66,0x0C,0x18,0x18,0x00,0x18,0x00},
+        {0x3C,0x66,0x6E,0x6A,0x6E,0x60,0x3C,0x00},{0x18,0x3C,0x66,0x66,0x7E,0x66,0x66,0x00},
+        {0x7C,0x66,0x66,0x7C,0x66,0x66,0x7C,0x00},{0x3C,0x66,0x60,0x60,0x60,0x66,0x3C,0x00},
+        {0x78,0x6C,0x66,0x66,0x66,0x6C,0x78,0x00},{0x7E,0x60,0x60,0x78,0x60,0x60,0x7E,0x00},
+        {0x7E,0x60,0x60,0x78,0x60,0x60,0x60,0x00},{0x3C,0x66,0x60,0x6E,0x66,0x66,0x3E,0x00},
+        {0x66,0x66,0x66,0x7E,0x66,0x66,0x66,0x00},{0x3C,0x18,0x18,0x18,0x18,0x18,0x3C,0x00},
+        {0x1E,0x0C,0x0C,0x0C,0x6C,0x6C,0x38,0x00},{0x66,0x6C,0x78,0x70,0x78,0x6C,0x66,0x00},
+        {0x60,0x60,0x60,0x60,0x60,0x60,0x7E,0x00},{0xC6,0xEE,0xFE,0xD6,0xC6,0xC6,0xC6,0x00},
+        {0x66,0x76,0x7E,0x7E,0x6E,0x66,0x66,0x00},{0x3C,0x66,0x66,0x66,0x66,0x66,0x3C,0x00},
+        {0x7C,0x66,0x66,0x7C,0x60,0x60,0x60,0x00},{0x3C,0x66,0x66,0x66,0x6A,0x6C,0x36,0x00},
+        {0x7C,0x66,0x66,0x7C,0x6C,0x66,0x66,0x00},{0x3C,0x66,0x60,0x3C,0x06,0x66,0x3C,0x00},
+        {0x7E,0x18,0x18,0x18,0x18,0x18,0x18,0x00},{0x66,0x66,0x66,0x66,0x66,0x66,0x3C,0x00},
+        {0x66,0x66,0x66,0x66,0x66,0x3C,0x18,0x00},{0xC6,0xC6,0xC6,0xD6,0xFE,0xEE,0xC6,0x00},
+        {0x66,0x66,0x3C,0x18,0x3C,0x66,0x66,0x00},{0x66,0x66,0x66,0x3C,0x18,0x18,0x18,0x00},
+        {0x7E,0x06,0x0C,0x18,0x30,0x60,0x7E,0x00},{0x3C,0x30,0x30,0x30,0x30,0x30,0x3C,0x00},
+        {0x80,0x40,0x20,0x10,0x08,0x04,0x02,0x00},{0x3C,0x0C,0x0C,0x0C,0x0C,0x0C,0x3C,0x00},
+        {0x18,0x3C,0x66,0x00,0x00,0x00,0x00,0x00},{0x00,0x00,0x00,0x00,0x00,0x00,0xFF,0x00},
+        {0x30,0x18,0x0C,0x00,0x00,0x00,0x00,0x00},{0x00,0x00,0x3C,0x06,0x3E,0x66,0x3E,0x00},
+        {0x60,0x60,0x7C,0x66,0x66,0x66,0x7C,0x00},{0x00,0x00,0x3C,0x66,0x60,0x66,0x3C,0x00},
+        {0x06,0x06,0x3E,0x66,0x66,0x66,0x3E,0x00},{0x00,0x00,0x3C,0x66,0x7E,0x60,0x3C,0x00},
+        {0x1C,0x30,0x7C,0x30,0x30,0x30,0x30,0x00},{0x00,0x00,0x3E,0x66,0x66,0x3E,0x06,0x7C},
+        {0x60,0x60,0x7C,0x66,0x66,0x66,0x66,0x00},{0x18,0x00,0x38,0x18,0x18,0x18,0x3C,0x00},
+        {0x0C,0x00,0x1C,0x0C,0x0C,0x6C,0x6C,0x38},{0x60,0x60,0x66,0x6C,0x78,0x6C,0x66,0x00},
+        {0x38,0x18,0x18,0x18,0x18,0x18,0x3C,0x00},{0x00,0x00,0xEC,0xFE,0xD6,0xC6,0xC6,0x00},
+        {0x00,0x00,0x7C,0x66,0x66,0x66,0x66,0x00},{0x00,0x00,0x3C,0x66,0x66,0x66,0x3C,0x00},
+        {0x00,0x00,0x7C,0x66,0x66,0x7C,0x60,0x60},{0x00,0x00,0x3E,0x66,0x66,0x3E,0x06,0x06},
+        {0x00,0x00,0x7C,0x66,0x60,0x60,0x60,0x00},{0x00,0x00,0x3E,0x60,0x3C,0x06,0x7C,0x00},
+        {0x30,0x30,0x7C,0x30,0x30,0x34,0x18,0x00},{0x00,0x00,0x66,0x66,0x66,0x66,0x3E,0x00},
+        {0x00,0x00,0x66,0x66,0x66,0x3C,0x18,0x00},{0x00,0x00,0xC6,0xC6,0xD6,0xFE,0x6C,0x00},
+        {0x00,0x00,0x66,0x3C,0x18,0x3C,0x66,0x00},{0x00,0x00,0x66,0x66,0x66,0x3E,0x06,0x7C},
+        {0x00,0x00,0x7E,0x0C,0x18,0x30,0x7E,0x00},{0x0E,0x18,0x18,0x70,0x18,0x18,0x0E,0x00},
+        {0x18,0x18,0x18,0x18,0x18,0x18,0x18,0x00},{0x70,0x18,0x18,0x0E,0x18,0x18,0x70,0x00},
+        {0x72,0x9C,0x00,0x00,0x00,0x00,0x00,0x00}
+    };
+    static const uint8_t kLnxFontCyr[64][8] = {
+        {0x18,0x3C,0x66,0x66,0x7E,0x66,0x66,0x00},{0x7E,0x60,0x60,0x7C,0x66,0x66,0x7C,0x00},
+        {0x7C,0x66,0x66,0x7C,0x66,0x66,0x7C,0x00},{0x7E,0x62,0x60,0x60,0x60,0x60,0x60,0x00},
+        {0x1E,0x36,0x36,0x66,0x66,0xFF,0xC3,0x00},{0x7E,0x60,0x60,0x78,0x60,0x60,0x7E,0x00},
+        {0xDB,0xDB,0x7E,0x3C,0x7E,0xDB,0xDB,0x00},{0x3C,0x66,0x06,0x1C,0x06,0x66,0x3C,0x00},
+        {0x66,0x66,0x6E,0x7E,0x76,0x66,0x66,0x00},{0x3C,0x00,0x66,0x6E,0x7E,0x76,0x66,0x00},
+        {0x66,0x6C,0x78,0x70,0x78,0x6C,0x66,0x00},{0x1E,0x36,0x66,0x66,0x66,0x66,0xC6,0x00},
+        {0xC6,0xEE,0xFE,0xD6,0xC6,0xC6,0xC6,0x00},{0x66,0x66,0x66,0x7E,0x66,0x66,0x66,0x00},
+        {0x3C,0x66,0x66,0x66,0x66,0x66,0x3C,0x00},{0x7E,0x66,0x66,0x66,0x66,0x66,0x66,0x00},
+        {0x7C,0x66,0x66,0x7C,0x60,0x60,0x60,0x00},{0x3C,0x66,0x60,0x60,0x60,0x66,0x3C,0x00},
+        {0x7E,0x18,0x18,0x18,0x18,0x18,0x18,0x00},{0x66,0x66,0x66,0x3E,0x06,0x66,0x3C,0x00},
+        {0x18,0x7E,0xDB,0xDB,0xDB,0x7E,0x18,0x00},{0x66,0x66,0x3C,0x18,0x3C,0x66,0x66,0x00},
+        {0x66,0x66,0x66,0x66,0x66,0xFF,0x03,0x00},{0x66,0x66,0x66,0x3E,0x06,0x06,0x06,0x00},
+        {0xDB,0xDB,0xDB,0xDB,0xDB,0xDB,0xFF,0x00},{0xDB,0xDB,0xDB,0xDB,0xDB,0xFF,0x03,0x00},
+        {0xE0,0x60,0x60,0x7C,0x66,0x66,0x7C,0x00},{0xC6,0xC6,0xC6,0xF6,0xDE,0xDE,0xF6,0x00},
+        {0x60,0x60,0x60,0x7C,0x66,0x66,0x7C,0x00},{0x3C,0x66,0x06,0x3E,0x06,0x66,0x3C,0x00},
+        {0xCC,0xDE,0xD6,0xF6,0xD6,0xDE,0xCC,0x00},{0x3E,0x66,0x66,0x3E,0x36,0x66,0x66,0x00},
+        {0x00,0x00,0x3C,0x06,0x3E,0x66,0x3E,0x00},{0x0E,0x30,0x60,0x7C,0x66,0x66,0x3C,0x00},
+        {0x00,0x00,0x7C,0x66,0x7C,0x66,0x7C,0x00},{0x00,0x00,0x7E,0x62,0x60,0x60,0x60,0x00},
+        {0x00,0x00,0x3E,0x36,0x66,0xFF,0xC3,0x00},{0x00,0x00,0x3C,0x66,0x7E,0x60,0x3C,0x00},
+        {0x00,0x00,0xDB,0x7E,0x3C,0x7E,0xDB,0x00},{0x00,0x00,0x3C,0x66,0x1C,0x66,0x3C,0x00},
+        {0x00,0x00,0x66,0x6E,0x7E,0x76,0x66,0x00},{0x18,0x00,0x66,0x6E,0x7E,0x76,0x66,0x00},
+        {0x00,0x00,0x66,0x6C,0x78,0x6C,0x66,0x00},{0x00,0x00,0x3E,0x66,0x66,0x66,0xC6,0x00},
+        {0x00,0x00,0xC6,0xEE,0xFE,0xD6,0xC6,0x00},{0x00,0x00,0x66,0x66,0x7E,0x66,0x66,0x00},
+        {0x00,0x00,0x3C,0x66,0x66,0x66,0x3C,0x00},{0x00,0x00,0x7E,0x66,0x66,0x66,0x66,0x00},
+        {0x00,0x00,0x7C,0x66,0x66,0x7C,0x60,0x60},{0x00,0x00,0x3C,0x66,0x60,0x66,0x3C,0x00},
+        {0x00,0x00,0x7E,0x18,0x18,0x18,0x18,0x00},{0x00,0x00,0x66,0x66,0x66,0x3E,0x06,0x7C},
+        {0x00,0x18,0x7E,0xDB,0xDB,0x7E,0x18,0x18},{0x00,0x00,0x66,0x3C,0x18,0x3C,0x66,0x00},
+        {0x00,0x00,0x66,0x66,0x66,0xFF,0x03,0x00},{0x00,0x00,0x66,0x66,0x3E,0x06,0x06,0x00},
+        {0x00,0x00,0xDB,0xDB,0xDB,0xDB,0xFF,0x00},{0x00,0x00,0xDB,0xDB,0xDB,0xFF,0x03,0x00},
+        {0x00,0x00,0xE0,0x60,0x7C,0x66,0x7C,0x00},{0x00,0x00,0xC6,0xC6,0xF6,0xDE,0xF6,0x00},
+        {0x00,0x00,0x60,0x60,0x7C,0x66,0x7C,0x00},{0x00,0x00,0x3C,0x66,0x3E,0x66,0x3C,0x00},
+        {0x00,0x00,0xCC,0xDE,0xF6,0xDE,0xCC,0x00},{0x00,0x00,0x3E,0x66,0x3E,0x36,0x66,0x00}
+    };
+
+    static const LnxGlyph& lnx_get_glyph(uint32_t cp, int px_size, bool bold) {
+        lnx_init_freetype();
+        int sz = max(8, min(96, px_size));
+        uint64_t key = ((uint64_t)cp << 16) | ((uint64_t)(sz & 0x7FFF) << 1) | (bold ? 1ULL : 0ULL);
+        auto it = g_lnx.glyph_cache.find(key);
+        if (it != g_lnx.glyph_cache.end()) return it->second;
+
+        LnxGlyph g;
+        LnxFTFaceRec* face = bold ? g_lnx.ft_face_bold : g_lnx.ft_face_reg;
+        if (face && g_lnx.pFT_Set_Pixel_Sizes && g_lnx.pFT_Load_Char) {
+            g_lnx.pFT_Set_Pixel_Sizes(face, 0, (unsigned int)sz);
+            if (g_lnx.pFT_Load_Char(face, (unsigned long)cp, 4 /* FT_LOAD_RENDER */) == 0 && face->glyph) {
+                const LnxFTBitmap& bm = face->glyph->bitmap;
+                g.w = (int)bm.width;
+                g.h = (int)bm.rows;
+                g.left = face->glyph->bitmap_left;
+                g.top = face->glyph->bitmap_top;
+                g.advance = max(1, (int)(face->glyph->advance_x >> 6));
+                if (g.w > 0 && g.h > 0 && bm.buffer) {
+                    g.alpha.resize((size_t)g.w * (size_t)g.h);
+                    int p = bm.pitch;
+                    for (int y = 0; y < g.h; ++y) {
+                        const uint8_t* src = (p >= 0) ? (bm.buffer + (size_t)y * (size_t)p)
+                                                      : (bm.buffer + (size_t)(g.h - 1 - y) * (size_t)(-p));
+                        std::memcpy(&g.alpha[(size_t)y * (size_t)g.w], src, (size_t)g.w);
+                    }
+                }
+                return g_lnx.glyph_cache.emplace(key, std::move(g)).first->second;
+            }
+        }
+
+        // Bilinear 8x8 fallback
+        const uint8_t* rows = nullptr;
+        static const uint8_t kYoU[8] = {0x66,0x00,0x7E,0x60,0x78,0x60,0x7E,0x00};
+        static const uint8_t kYoL[8] = {0x66,0x00,0x3C,0x66,0x7E,0x60,0x3C,0x00};
+        static const uint8_t kQ[8]   = {0x3C,0x66,0x0C,0x18,0x18,0x00,0x18,0x00};
+        if (cp >= 0x20u && cp <= 0x7Eu) rows = kLnxFontAscii[cp - 0x20u];
+        else if (cp >= 0x0410u && cp <= 0x044Fu) rows = kLnxFontCyr[cp - 0x0410u];
+        else if (cp == 0x0401u) rows = kYoU;
+        else if (cp == 0x0451u) rows = kYoL;
+        else rows = kQ;
+
+        g.w = sz;
+        g.h = sz;
+        g.left = 0;
+        g.top = (int)(sz * 0.82f);
+        g.advance = max(5, (int)(sz * 0.62f));
+        g.alpha.resize((size_t)g.w * (size_t)g.h);
+        auto sample8 = [&](float u, float v) -> float {
+            float fx = u * 7.0f;
+            float fy = v * 7.0f;
+            int x0 = max(0, min(7, (int)fx));
+            int y0 = max(0, min(7, (int)fy));
+            int x1 = min(7, x0 + 1);
+            int y1 = min(7, y0 + 1);
+            float tx = fx - x0, ty = fy - y0;
+            float s00 = ((rows[y0] >> (7 - x0)) & 1) ? 1.0f : 0.0f;
+            float s10 = ((rows[y0] >> (7 - x1)) & 1) ? 1.0f : 0.0f;
+            float s01 = ((rows[y1] >> (7 - x0)) & 1) ? 1.0f : 0.0f;
+            float s11 = ((rows[y1] >> (7 - x1)) & 1) ? 1.0f : 0.0f;
+            return (s00 * (1.0f - tx) + s10 * tx) * (1.0f - ty) + (s01 * (1.0f - tx) + s11 * tx) * ty;
+        };
+        for (int y = 0; y < g.h; ++y) {
+            for (int x = 0; x < g.w; ++x) {
+                float cov = sample8((float)x / max(1, g.w - 1), (float)y / max(1, g.h - 1));
+                if (bold) cov = min(1.0f, cov * 1.25f);
+                g.alpha[(size_t)y * (size_t)g.w + (size_t)x] = (uint8_t)max(0, min(255, (int)(cov * 255.0f)));
+            }
+        }
+        return g_lnx.glyph_cache.emplace(key, std::move(g)).first->second;
+    }
+
+    static int lnx_measure_text_w(const wstring& text, int px_size, bool bold) {
+        int w = 0, max_w = 0;
+        for (wchar_t ch : text) {
+            if (ch == L'\n') {
+                max_w = max(max_w, w);
+                w = 0;
+                continue;
+            }
+            if (ch == L'\r') continue;
+            w += lnx_get_glyph((uint32_t)ch, px_size, bold).advance;
+        }
+        return max(max_w, w);
+    }
+
+    static inline void lnx_blend_px_alpha(uint32_t& dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t a) {
+        if (a == 0) return;
+        if (a == 255) {
+            dst = 0xFF000000u | ((uint32_t)sr << 16) | ((uint32_t)sg << 8) | (uint32_t)sb;
+            return;
+        }
+        uint32_t d = dst;
+        uint32_t dr = (d >> 16) & 0xFFu;
+        uint32_t dg = (d >> 8) & 0xFFu;
+        uint32_t db = d & 0xFFu;
+        uint32_t inv = 255u - (uint32_t)a;
+        uint32_t rr = (sr * (uint32_t)a + dr * inv + 127u) / 255u;
+        uint32_t gg = (sg * (uint32_t)a + dg * inv + 127u) / 255u;
+        uint32_t bb = (sb * (uint32_t)a + db * inv + 127u) / 255u;
+        dst = 0xFF000000u | (rr << 16) | (gg << 8) | bb;
+    }
+
+    static void lnx_draw_text(uint32_t* fb, int bw, int bh, const wstring& text,
+                              int rx, int ry, int rw, int rh,
+                              int px_size, bool bold, uint8_t r, uint8_t g_c, uint8_t b, uint8_t alpha,
+                              int h_align, int v_align) {
+        if (!fb || text.empty() || rw <= 0 || rh <= 0 || alpha == 0) return;
+        int clip_x0 = max(0, rx), clip_y0 = max(0, ry);
+        int clip_x1 = min(bw, rx + rw), clip_y1 = min(bh, ry + rh);
+        if (clip_x0 >= clip_x1 || clip_y0 >= clip_y1) return;
+
+        std::vector<wstring> lines;
+        size_t start = 0;
+        for (size_t i = 0; i <= text.size(); ++i) {
+            if (i == text.size() || text[i] == L'\n') {
+                wstring ln = text.substr(start, i - start);
+                if (!ln.empty() && ln.back() == L'\r') ln.pop_back();
+                lines.push_back(std::move(ln));
+                start = i + 1;
+            }
+        }
+        int line_h = max(px_size + 4, (int)(px_size * 1.25f));
+        int total_h = (int)lines.size() * line_h;
+        int base_y = (v_align == 1) ? (ry + (rh - total_h) / 2 + px_size) : (ry + px_size);
+
+        for (size_t li = 0; li < lines.size(); ++li) {
+            const wstring& ln = lines[li];
+            int lw = lnx_measure_text_w(ln, px_size, bold);
+            int pen_x = rx;
+            if (h_align == 1) pen_x = rx + (rw - lw) / 2;
+            else if (h_align == 2) pen_x = rx + rw - lw;
+            int baseline_y = base_y + (int)li * line_h;
+
+            for (wchar_t ch : ln) {
+                const LnxGlyph& gl = lnx_get_glyph((uint32_t)ch, px_size, bold);
+                int gx = pen_x + gl.left;
+                int gy = baseline_y - gl.top;
+                if (gl.w > 0 && gl.h > 0 && !gl.alpha.empty()) {
+                    int y0 = max(clip_y0, gy), y1 = min(clip_y1, gy + gl.h);
+                    int x0 = max(clip_x0, gx), x1 = min(clip_x1, gx + gl.w);
+                    for (int py = y0; py < y1; ++py) {
+                        uint32_t* dst_row = fb + (size_t)py * (size_t)bw;
+                        const uint8_t* g_row = &gl.alpha[(size_t)(py - gy) * (size_t)gl.w];
+                        for (int px = x0; px < x1; ++px) {
+                            uint8_t ga = g_row[px - gx];
+                            if (ga > 0) {
+                                uint8_t final_a = (alpha == 255) ? ga : (uint8_t)(((uint32_t)ga * (uint32_t)alpha) / 255u);
+                                lnx_blend_px_alpha(dst_row[px], r, g_c, b, final_a);
+                            }
+                        }
+                    }
+                }
+                pen_x += gl.advance;
+            }
+        }
+    }
+
+    // SSE2-accelerated pixel primitives
+    static inline void lnx_sse2_fill_u32(uint32_t* dst, size_t count, uint32_t color) {
+        if (!dst || count == 0) return;
+#if GRASS_GUI_HAS_SSE2
+        while (count > 0 && (reinterpret_cast<uintptr_t>(dst) & 15u) != 0) {
+            *dst++ = color; --count;
+        }
+        if (count >= 4) {
+            const __m128i v = _mm_set1_epi32((int)color);
+            while (count >= 16) {
+                _mm_store_si128(reinterpret_cast<__m128i*>(dst + 0), v);
+                _mm_store_si128(reinterpret_cast<__m128i*>(dst + 4), v);
+                _mm_store_si128(reinterpret_cast<__m128i*>(dst + 8), v);
+                _mm_store_si128(reinterpret_cast<__m128i*>(dst + 12), v);
+                dst += 16; count -= 16;
+            }
+            while (count >= 4) {
+                _mm_store_si128(reinterpret_cast<__m128i*>(dst), v);
+                dst += 4; count -= 4;
+            }
+        }
+#endif
+        while (count > 0) { *dst++ = color; --count; }
+    }
+
+    static inline void lnx_sse2_copy_u32(uint32_t* dst, const uint32_t* src, size_t count) {
+        if (!dst || !src || count == 0 || dst == src) return;
+#if GRASS_GUI_HAS_SSE2
+        while (count > 0 && (reinterpret_cast<uintptr_t>(dst) & 15u) != 0) {
+            *dst++ = *src++; --count;
+        }
+        if ((reinterpret_cast<uintptr_t>(src) & 15u) == 0) {
+            while (count >= 16) {
+                _mm_store_si128(reinterpret_cast<__m128i*>(dst + 0), _mm_load_si128(reinterpret_cast<const __m128i*>(src + 0)));
+                _mm_store_si128(reinterpret_cast<__m128i*>(dst + 4), _mm_load_si128(reinterpret_cast<const __m128i*>(src + 4)));
+                _mm_store_si128(reinterpret_cast<__m128i*>(dst + 8), _mm_load_si128(reinterpret_cast<const __m128i*>(src + 8)));
+                _mm_store_si128(reinterpret_cast<__m128i*>(dst + 12), _mm_load_si128(reinterpret_cast<const __m128i*>(src + 12)));
+                src += 16; dst += 16; count -= 16;
+            }
+            while (count >= 4) {
+                _mm_store_si128(reinterpret_cast<__m128i*>(dst), _mm_load_si128(reinterpret_cast<const __m128i*>(src)));
+                src += 4; dst += 4; count -= 4;
+            }
+        } else {
+            while (count >= 4) {
+                _mm_store_si128(reinterpret_cast<__m128i*>(dst), _mm_loadu_si128(reinterpret_cast<const __m128i*>(src)));
+                src += 4; dst += 4; count -= 4;
+            }
+        }
+#endif
+        while (count > 0) { *dst++ = *src++; --count; }
+    }
+
+    static inline void lnx_sse2_blend_span(uint32_t* dst, size_t count, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t a) {
+        if (!dst || count == 0 || a == 0) return;
+        if (a == 255) {
+            lnx_sse2_fill_u32(dst, count, 0xFF000000u | ((uint32_t)sr << 16) | ((uint32_t)sg << 8) | (uint32_t)sb);
+            return;
+        }
+#if GRASS_GUI_HAS_SSE2
+        while (count > 0 && (reinterpret_cast<uintptr_t>(dst) & 15u) != 0) {
+            lnx_blend_px_alpha(*dst++, sr, sg, sb, a);
+            --count;
+        }
+        if (count >= 4) {
+            const uint16_t a16 = (uint16_t)a;
+            const uint16_t inv16 = (uint16_t)(255u - a16);
+            const __m128i zero = _mm_setzero_si128();
+            const __m128i v_inv = _mm_set1_epi16((short)inv16);
+            const __m128i v_src = _mm_set_epi16(
+                (short)(255u * 255u), (short)(sr * a16), (short)(sg * a16), (short)(sb * a16),
+                (short)(255u * 255u), (short)(sr * a16), (short)(sg * a16), (short)(sb * a16));
+            const __m128i v_alpha_mask = _mm_set1_epi32((int)0xFF000000u);
+            while (count >= 4) {
+                __m128i d = _mm_load_si128(reinterpret_cast<const __m128i*>(dst));
+                __m128i lo = _mm_unpacklo_epi8(d, zero);
+                __m128i hi = _mm_unpackhi_epi8(d, zero);
+                lo = _mm_add_epi16(_mm_mullo_epi16(lo, v_inv), v_src);
+                hi = _mm_add_epi16(_mm_mullo_epi16(hi, v_inv), v_src);
+                lo = _mm_srli_epi16(lo, 8);
+                hi = _mm_srli_epi16(hi, 8);
+                __m128i res = _mm_or_si128(_mm_packus_epi16(lo, hi), v_alpha_mask);
+                _mm_store_si128(reinterpret_cast<__m128i*>(dst), res);
+                dst += 4;
+                count -= 4;
+            }
+        }
+#endif
+        while (count > 0) {
+            lnx_blend_px_alpha(*dst++, sr, sg, sb, a);
+            --count;
+        }
+    }
+
+    static void lnx_sse2_box_blur(uint32_t* buf, int bw, int bh,
+                                  int rx, int ry, int rw, int rh,
+                                  int radius, int passes, std::vector<uint32_t>& scratch) {
+        if (!buf || radius < 1 || rw <= 0 || rh <= 0) return;
+        int x0 = max(0, rx), y0 = max(0, ry);
+        int x1 = min(bw, rx + rw), y1 = min(bh, ry + rh);
+        if (x0 >= x1 || y0 >= y1) return;
+        int r = min(radius, 24);
+        int span_w = x1 - x0;
+        int span_h = y1 - y0;
+        size_t need = (size_t)span_w * (size_t)span_h;
+        if (scratch.size() < need) scratch.resize(need);
+        uint32_t* tmp = scratch.data();
+        int actual_passes = max(1, min(passes, 4));
+        const uint32_t cnt = (uint32_t)(2 * r + 1);
+        const uint32_t inv_cnt = (1u << 16) / cnt;
+
+        for (int p = 0; p < actual_passes; ++p) {
+            for (int y = 0; y < span_h; ++y) {
+                const uint32_t* src_row = buf + (size_t)(y0 + y) * (size_t)bw;
+                uint32_t* dst_row = tmp + (size_t)y * (size_t)span_w;
+                uint32_t sr = 0, sg = 0, sb = 0;
+                for (int kx = -r; kx <= r; ++kx) {
+                    int sx = min(x1 - 1, max(x0, x0 + kx));
+                    uint32_t c = src_row[sx];
+                    sr += (c >> 16) & 0xFFu; sg += (c >> 8) & 0xFFu; sb += c & 0xFFu;
+                }
+                for (int x = 0; x < span_w; ++x) {
+                    uint32_t rr = (sr * inv_cnt) >> 16;
+                    uint32_t gg = (sg * inv_cnt) >> 16;
+                    uint32_t bb = (sb * inv_cnt) >> 16;
+                    dst_row[x] = 0xFF000000u | (rr << 16) | (gg << 8) | bb;
+                    int out_x = max(x0, x0 + x - r);
+                    int in_x  = min(x1 - 1, x0 + x + r + 1);
+                    uint32_t co = src_row[out_x];
+                    uint32_t ci = src_row[in_x];
+                    sr = sr - ((co >> 16) & 0xFFu) + ((ci >> 16) & 0xFFu);
+                    sg = sg - ((co >> 8) & 0xFFu) + ((ci >> 8) & 0xFFu);
+                    sb = sb - (co & 0xFFu) + (ci & 0xFFu);
+                }
+            }
+            for (int x = 0; x < span_w; ++x) {
+                uint32_t sr = 0, sg = 0, sb = 0;
+                for (int ky = -r; ky <= r; ++ky) {
+                    int sy = min(span_h - 1, max(0, ky));
+                    uint32_t c = tmp[(size_t)sy * (size_t)span_w + (size_t)x];
+                    sr += (c >> 16) & 0xFFu; sg += (c >> 8) & 0xFFu; sb += c & 0xFFu;
+                }
+                for (int y = 0; y < span_h; ++y) {
+                    uint32_t rr = (sr * inv_cnt) >> 16;
+                    uint32_t gg = (sg * inv_cnt) >> 16;
+                    uint32_t bb = (sb * inv_cnt) >> 16;
+                    buf[(size_t)(y0 + y) * (size_t)bw + (size_t)(x0 + x)] =
+                        0xFF000000u | (rr << 16) | (gg << 8) | bb;
+                    int out_y = max(0, y - r);
+                    int in_y  = min(span_h - 1, y + r + 1);
+                    uint32_t co = tmp[(size_t)out_y * (size_t)span_w + (size_t)x];
+                    uint32_t ci = tmp[(size_t)in_y * (size_t)span_w + (size_t)x];
+                    sr = sr - ((co >> 16) & 0xFFu) + ((ci >> 16) & 0xFFu);
+                    sg = sg - ((co >> 8) & 0xFFu) + ((ci >> 8) & 0xFFu);
+                    sb = sb - (co & 0xFFu) + (ci & 0xFFu);
+                }
+            }
+        }
+    }
+
+    static inline float lnx_sdf_round_rect(float px, float py, float rx, float ry, float rw, float rh, float rad) {
+        float hw = rw * 0.5f, hh = rh * 0.5f;
+        float r = min(rad, min(hw, hh));
+        float cx = rx + hw, cy = ry + hh;
+        float qx = fabsf(px - cx) - (hw - r);
+        float qy = fabsf(py - cy) - (hh - r);
+        float out_d = sqrtf(max(0.0f, qx) * max(0.0f, qx) + max(0.0f, qy) * max(0.0f, qy));
+        float in_d = min(max(qx, qy), 0.0f);
+        return out_d + in_d - r;
+    }
+
+    static void lnx_draw_rounded_rect_aa(uint32_t* fb, int bw, int bh,
+                                         float fx, float fy, float fw, float fh, float rad,
+                                         uint8_t r, uint8_t g_c, uint8_t b, uint8_t a,
+                                         bool has_grad = false, uint8_t r2 = 0, uint8_t g2 = 0, uint8_t b2 = 0) {
+        if (!fb || fw <= 0.5f || fh <= 0.5f || a == 0) return;
+        int x0 = max(0, (int)floorf(fx)), y0 = max(0, (int)floorf(fy));
+        int x1 = min(bw, (int)ceilf(fx + fw)), y1 = min(bh, (int)ceilf(fy + fh));
+        if (x0 >= x1 || y0 >= y1) return;
+        float eff_r = min(rad, min(fw, fh) * 0.5f);
+        int ir = (int)ceilf(eff_r) + 1;
+
+        for (int y = y0; y < y1; ++y) {
+            uint32_t* row = fb + (size_t)y * (size_t)bw;
+            uint8_t cr = r, cg = g_c, cb = b;
+            if (has_grad) {
+                float t = max(0.0f, min(1.0f, ((float)y - fy) / max(1.0f, fh)));
+                cr = (uint8_t)(r + (r2 - r) * t);
+                cg = (uint8_t)(g_c + (g2 - g_c) * t);
+                cb = (uint8_t)(b + (b2 - b) * t);
+            }
+            bool in_y_mid = (y >= y0 + ir && y < y1 - ir);
+            if (in_y_mid && x1 - x0 > 2 * ir) {
+                for (int x = x0; x < x0 + ir; ++x) {
+                    float d = lnx_sdf_round_rect((float)x + 0.5f, (float)y + 0.5f, fx, fy, fw, fh, eff_r);
+                    float cov = max(0.0f, min(1.0f, 0.5f - d));
+                    if (cov > 0.0f) lnx_blend_px_alpha(row[x], cr, cg, cb, (uint8_t)(cov * a));
+                }
+                lnx_sse2_blend_span(row + x0 + ir, (size_t)(x1 - x0 - 2 * ir), cr, cg, cb, a);
+                for (int x = x1 - ir; x < x1; ++x) {
+                    float d = lnx_sdf_round_rect((float)x + 0.5f, (float)y + 0.5f, fx, fy, fw, fh, eff_r);
+                    float cov = max(0.0f, min(1.0f, 0.5f - d));
+                    if (cov > 0.0f) lnx_blend_px_alpha(row[x], cr, cg, cb, (uint8_t)(cov * a));
+                }
+            } else {
+                for (int x = x0; x < x1; ++x) {
+                    float d = lnx_sdf_round_rect((float)x + 0.5f, (float)y + 0.5f, fx, fy, fw, fh, eff_r);
+                    float cov = max(0.0f, min(1.0f, 0.5f - d));
+                    if (cov > 0.0f) lnx_blend_px_alpha(row[x], cr, cg, cb, (uint8_t)(cov * a));
+                }
+            }
+        }
+    }
+
+    static void lnx_draw_rounded_border_aa(uint32_t* fb, int bw, int bh,
+                                           float fx, float fy, float fw, float fh, float rad, float stroke,
+                                           uint8_t r, uint8_t g_c, uint8_t b, uint8_t a) {
+        if (!fb || stroke <= 0.0f || a == 0) return;
+        int x0 = max(0, (int)floorf(fx - 1.0f)), y0 = max(0, (int)floorf(fy - 1.0f));
+        int x1 = min(bw, (int)ceilf(fx + fw + 1.0f)), y1 = min(bh, (int)ceilf(fy + fh + 1.0f));
+        float eff_r = min(rad, min(fw, fh) * 0.5f);
+        for (int y = y0; y < y1; ++y) {
+            uint32_t* row = fb + (size_t)y * (size_t)bw;
+            for (int x = x0; x < x1; ++x) {
+                float d = lnx_sdf_round_rect((float)x + 0.5f, (float)y + 0.5f, fx, fy, fw, fh, eff_r);
+                float bd = fabsf(d + stroke * 0.5f) - stroke * 0.5f;
+                float cov = max(0.0f, min(1.0f, 0.5f - bd));
+                if (cov > 0.0f) lnx_blend_px_alpha(row[x], r, g_c, b, (uint8_t)(cov * a));
+            }
+        }
+    }
+
+    static void lnx_draw_circle_aa(uint32_t* fb, int bw, int bh, float cx, float cy, float rad,
+                                   uint8_t r, uint8_t g_c, uint8_t b, uint8_t a) {
+        int x0 = max(0, (int)floorf(cx - rad - 1.0f)), y0 = max(0, (int)floorf(cy - rad - 1.0f));
+        int x1 = min(bw, (int)ceilf(cx + rad + 1.0f)), y1 = min(bh, (int)ceilf(cy + rad + 1.0f));
+        for (int y = y0; y < y1; ++y) {
+            uint32_t* row = fb + (size_t)y * (size_t)bw;
+            float dy = ((float)y + 0.5f) - cy;
+            for (int x = x0; x < x1; ++x) {
+                float dx = ((float)x + 0.5f) - cx;
+                float dist = sqrtf(dx * dx + dy * dy);
+                float cov = max(0.0f, min(1.0f, rad + 0.5f - dist));
+                if (cov > 0.0f) lnx_blend_px_alpha(row[x], r, g_c, b, (uint8_t)(cov * a));
+            }
+        }
+    }
+
+    static void lnx_render_software_frame(const GuiRenderState& state, uint32_t* fb, int cw, int ch) {
+        if (!fb || cw <= 0 || ch <= 0) return;
+        size_t total_px = (size_t)cw * (size_t)ch;
+
+        auto pack_rgb = [](uint8_t r, uint8_t g, uint8_t b) -> uint32_t {
+            return 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+        };
+
+        uint64_t bh_hash = 1469598103934665603ULL;
+        auto mix_h = [&](uint64_t v) { bh_hash ^= v; bh_hash *= 1099511628211ULL; };
+        mix_h((uint64_t)cw); mix_h((uint64_t)ch);
+        mix_h((uint64_t)state.bg_color);
+        mix_h((uint64_t)(state.window_blur.blur_radius * 10.0f));
+        mix_h((uint64_t)state.window_blur.blur_passes);
+        mix_h(((uint64_t)state.window_blur.tint_r << 24) | ((uint64_t)state.window_blur.tint_g << 16) |
+              ((uint64_t)state.window_blur.tint_b << 8) | (uint64_t)state.window_blur.tint_a);
+        mix_h((uint64_t)(state.window_blur.has_tint ? 1 : 0));
+
+        if (bh_hash != g_lnx.cached_bg_hash || g_lnx.cached_bg.size() != total_px) {
+            g_lnx.cached_bg.resize(total_px);
+            uint8_t br = GetRValue(state.bg_color), bg_c = GetGValue(state.bg_color), bb = GetBValue(state.bg_color);
+            for (int y = 0; y < ch; ++y) {
+                uint8_t gr = (uint8_t)min(255, (int)br + (y * 12) / max(1, ch));
+                uint8_t gg = (uint8_t)min(255, (int)bg_c + (y * 16) / max(1, ch));
+                uint8_t gb = (uint8_t)min(255, (int)bb + (y * 24) / max(1, ch));
+                lnx_sse2_fill_u32(g_lnx.cached_bg.data() + (size_t)y * (size_t)cw, (size_t)cw, pack_rgb(gr, gg, gb));
+            }
+            if (state.window_blur.blur_radius > 0.5f) {
+                lnx_sse2_box_blur(g_lnx.cached_bg.data(), cw, ch, 0, 0, cw, ch,
+                                  (int)state.window_blur.blur_radius, state.window_blur.blur_passes, g_lnx.blur_scratch);
+            }
+            if (state.window_blur.has_tint && state.window_blur.tint_a > 0) {
+                lnx_sse2_blend_span(g_lnx.cached_bg.data(), total_px,
+                                    state.window_blur.tint_r, state.window_blur.tint_g,
+                                    state.window_blur.tint_b, state.window_blur.tint_a);
+            }
+            g_lnx.cached_bg_hash = bh_hash;
+        }
+        lnx_sse2_copy_u32(fb, g_lnx.cached_bg.data(), total_px);
+
+        if (state.particles_active && state.particles) {
+            uint8_t pr = GetRValue(state.particle_color);
+            uint8_t pg = GetGValue(state.particle_color);
+            uint8_t pb = GetBValue(state.particle_color);
+            for (const auto& pt : *state.particles) {
+                uint8_t pa = (uint8_t)max(10, min(220, (int)pt.alpha));
+                lnx_draw_circle_aa(fb, cw, ch, pt.x, pt.y, pt.size * 1.8f, pr, pg, pb, (uint8_t)(pa / 3));
+                lnx_draw_circle_aa(fb, cw, ch, pt.x, pt.y, pt.size, pr, pg, pb, pa);
+            }
+        }
+
+        auto draw_scene3d_lnx = [&](const UIElement& elem, const Scene3DData& sc) {
+            int x0 = max(0, elem.x), y0 = max(0, elem.y);
+            int x1 = min(cw, elem.x + elem.w), y1 = min(ch, elem.y + elem.h);
+            if (x0 >= x1 || y0 >= y1 || elem.w <= 0 || elem.h <= 0) return;
+
+            if (g_lnx.zbuf.size() != total_px) g_lnx.zbuf.assign(total_px, 1e9f);
+            for (int y = y0; y < y1; ++y) {
+                float t = (float)(y - elem.y) / (float)max(1, elem.h);
+                uint8_t sr = (uint8_t)(sc.sky_top_r * (1.0f - t) + sc.sky_bot_r * t);
+                uint8_t sg = (uint8_t)(sc.sky_top_g * (1.0f - t) + sc.sky_bot_g * t);
+                uint8_t sb = (uint8_t)(sc.sky_top_b * (1.0f - t) + sc.sky_bot_b * t);
+                uint32_t sky_px = pack_rgb(sr, sg, sb);
+                size_t row = (size_t)y * (size_t)cw;
+                for (int x = x0; x < x1; ++x) {
+                    g_lnx.zbuf[row + (size_t)x] = 1e9f;
+                    float d = lnx_sdf_round_rect((float)x + 0.5f, (float)y + 0.5f, (float)elem.x, (float)elem.y, (float)elem.w, (float)elem.h, (float)elem.radius);
+                    if (d <= 0.0f) fb[row + (size_t)x] = sky_px;
+                }
+            }
+
+            Mat4f view = build_view_matrix(sc.camera.pos, sc.camera.look, { 0.0f, 1.0f, 0.0f });
+            Mat4f proj = build_proj_matrix(sc.camera.fov, (float)elem.w / (float)elem.h, sc.camera.near_z, sc.camera.far_z);
+            Mat4f vp = mat4_mul(proj, view);
+            Vec3f sunL = v3_norm({ -sc.sun.dir.x, -sc.sun.dir.y, -sc.sun.dir.z });
+
+            auto render_obj = [&](const Scene3DObject& obj) {
+                const MeshData3D& mesh = get_or_build_mesh(obj.kind, obj.mesh_path);
+                if (mesh.vertices.empty() || mesh.indices.empty()) return;
+                Mat4f model = build_object_matrix(obj);
+                Mat4f mvp = mat4_mul(vp, model);
+
+                struct XVert { float sx, sy, sz; float r, g, b; bool valid; };
+                std::vector<XVert> xverts(mesh.vertices.size());
+                for (size_t vi = 0; vi < mesh.vertices.size(); ++vi) {
+                    const auto& mv = mesh.vertices[vi];
+                    float cp[4], wp[4], wn4[4];
+                    transform_point4(mvp, mv.px, mv.py, mv.pz, 1.0f, cp);
+                    if (cp[3] <= 0.05f) { xverts[vi].valid = false; continue; }
+                    transform_point4(model, mv.px, mv.py, mv.pz, 1.0f, wp);
+                    transform_point4(model, mv.nx, mv.ny, mv.nz, 0.0f, wn4);
+                    Vec3f N = v3_norm({ wn4[0], wn4[1], wn4[2] });
+                    Vec3f V = v3_norm({ sc.camera.pos.x - wp[0], sc.camera.pos.y - wp[1], sc.camera.pos.z - wp[2] });
+
+                    float br = obj.r / 255.0f, bg_f = obj.g / 255.0f, bb_f = obj.b / 255.0f;
+                    float lr = br * (sc.amb_r / 255.0f) * sc.amb_intensity;
+                    float lg = bg_f * (sc.amb_g / 255.0f) * sc.amb_intensity;
+                    float lb = bb_f * (sc.amb_b / 255.0f) * sc.amb_intensity;
+
+                    float ndl_s = max(0.0f, v3_dot(N, sunL));
+                    if (ndl_s > 0.0f) {
+                        Vec3f H = v3_norm({ sunL.x + V.x, sunL.y + V.y, sunL.z + V.z });
+                        float sp = powf(max(0.0f, v3_dot(N, H)), 24.0f) * (0.25f + 0.6f * obj.metal);
+                        lr += (br * ndl_s + sp) * (sc.sun.r / 255.0f) * sc.sun.intensity;
+                        lg += (bg_f * ndl_s + sp) * (sc.sun.g / 255.0f) * sc.sun.intensity;
+                        lb += (bb_f * ndl_s + sp) * (sc.sun.b / 255.0f) * sc.sun.intensity;
+                    }
+                    for (size_t li = 0; li < sc.lights.size() && li < 8; ++li) {
+                        const auto& l = sc.lights[li];
+                        Vec3f d = { l.pos.x - wp[0], l.pos.y - wp[1], l.pos.z - wp[2] };
+                        float dist = sqrtf(v3_dot(d, d));
+                        if (dist < l.range) {
+                            float att = 1.0f - dist / max(0.1f, l.range); att *= att;
+                            Vec3f L = { d.x / max(0.001f, dist), d.y / max(0.001f, dist), d.z / max(0.001f, dist) };
+                            float ndl = max(0.0f, v3_dot(N, L));
+                            lr += br * ndl * (l.r / 255.0f) * l.intensity * att;
+                            lg += bg_f * ndl * (l.g / 255.0f) * l.intensity * att;
+                            lb += bb_f * ndl * (l.b / 255.0f) * l.intensity * att;
+                        }
+                    }
+                    lr += (obj.emit_r / 255.0f) * obj.emit_power;
+                    lg += (obj.emit_g / 255.0f) * obj.emit_power;
+                    lb += (obj.emit_b / 255.0f) * obj.emit_power;
+
+                    if (sc.has_fog) {
+                        float cd = sqrtf((sc.camera.pos.x - wp[0]) * (sc.camera.pos.x - wp[0]) +
+                                         (sc.camera.pos.y - wp[1]) * (sc.camera.pos.y - wp[1]) +
+                                         (sc.camera.pos.z - wp[2]) * (sc.camera.pos.z - wp[2]));
+                        float ft = max(0.0f, min(1.0f, (cd - sc.fog_start) / max(0.1f, sc.fog_end - sc.fog_start)));
+                        lr = lr * (1.0f - ft) + (sc.fog_r / 255.0f) * ft;
+                        lg = lg * (1.0f - ft) + (sc.fog_g / 255.0f) * ft;
+                        lb = lb * (1.0f - ft) + (sc.fog_b / 255.0f) * ft;
+                    }
+                    float ndcX = cp[0] / cp[3], ndcY = cp[1] / cp[3], ndcZ = cp[2] / cp[3];
+                    xverts[vi].sx = elem.x + (ndcX * 0.5f + 0.5f) * elem.w;
+                    xverts[vi].sy = elem.y + (0.5f - ndcY * 0.5f) * elem.h;
+                    xverts[vi].sz = ndcZ;
+                    xverts[vi].r = max(0.0f, min(1.0f, lr));
+                    xverts[vi].g = max(0.0f, min(1.0f, lg));
+                    xverts[vi].b = max(0.0f, min(1.0f, lb));
+                    xverts[vi].valid = (ndcZ >= 0.0f && ndcZ <= 1.0f);
+                }
+
+                uint8_t oa = obj.is_glass3d ? (uint8_t)max(20, min(240, (int)(obj.glass_opacity * 255.0f))) : obj.a;
+                for (size_t ii = 0; ii + 2 < mesh.indices.size(); ii += 3) {
+                    const XVert& v0 = xverts[mesh.indices[ii]];
+                    const XVert& v1 = xverts[mesh.indices[ii + 1]];
+                    const XVert& v2 = xverts[mesh.indices[ii + 2]];
+                    if (!v0.valid || !v1.valid || !v2.valid) continue;
+                    float area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v1.sy - v0.sy) * (v2.sx - v0.sx);
+                    if (fabsf(area) < 0.01f) continue;
+                    float invA = 1.0f / area;
+                    int minX = max(x0, (int)floorf(min(v0.sx, min(v1.sx, v2.sx))));
+                    int maxX = min(x1 - 1, (int)ceilf(max(v0.sx, max(v1.sx, v2.sx))));
+                    int minY = max(y0, (int)floorf(min(v0.sy, min(v1.sy, v2.sy))));
+                    int maxY = min(y1 - 1, (int)ceilf(max(v0.sy, max(v1.sy, v2.sy))));
+                    for (int py = minY; py <= maxY; ++py) {
+                        for (int px = minX; px <= maxX; ++px) {
+                            float fx = px + 0.5f, fy = py + 0.5f;
+                            float w0 = ((v1.sx - fx) * (v2.sy - fy) - (v1.sy - fy) * (v2.sx - fx)) * invA;
+                            float w1 = ((v2.sx - fx) * (v0.sy - fy) - (v2.sy - fy) * (v0.sx - fx)) * invA;
+                            float w2 = 1.0f - w0 - w1;
+                            if (w0 < -0.001f || w1 < -0.001f || w2 < -0.001f) continue;
+                            float pz = w0 * v0.sz + w1 * v1.sz + w2 * v2.sz;
+                            size_t idx = (size_t)py * (size_t)cw + (size_t)px;
+                            if (pz >= g_lnx.zbuf[idx]) continue;
+                            if (!obj.is_glass3d) g_lnx.zbuf[idx] = pz;
+                            uint8_t cr = (uint8_t)((w0 * v0.r + w1 * v1.r + w2 * v2.r) * 255.0f);
+                            uint8_t cg = (uint8_t)((w0 * v0.g + w1 * v1.g + w2 * v2.g) * 255.0f);
+                            uint8_t cb_u = (uint8_t)((w0 * v0.b + w1 * v1.b + w2 * v2.b) * 255.0f);
+                            if (oa < 255) lnx_blend_px_alpha(fb[idx], cr, cg, cb_u, oa);
+                            else fb[idx] = pack_rgb(cr, cg, cb_u);
+                        }
+                    }
+                }
+            };
+            for (const auto& obj : sc.objects) if (obj.visible && !obj.is_glass3d) render_obj(obj);
+            for (const auto& obj : sc.objects) if (obj.visible && obj.is_glass3d) render_obj(obj);
+            if (elem.has_border && elem.border_width > 0) {
+                lnx_draw_rounded_border_aa(fb, cw, ch, (float)elem.x, (float)elem.y, (float)elem.w, (float)elem.h, (float)elem.radius,
+                                           (float)elem.border_width, GetRValue(elem.border_color), GetGValue(elem.border_color), GetBValue(elem.border_color), 255);
+            }
+        };
+
+        auto draw_elem_lnx = [&](const UIElement& elem) {
+            if (elem.is_scene3d && state.scenes3d && elem.scene3d_index >= 0 &&
+                elem.scene3d_index < (int)state.scenes3d->size()) {
+                draw_scene3d_lnx(elem, (*state.scenes3d)[elem.scene3d_index]);
+                return;
+            }
+
+            float ex = (float)elem.x, ey = (float)elem.y, ew = (float)elem.w, eh = (float)elem.h, er = (float)elem.radius;
+            if (elem.animated && elem.anim_type == "pulse") {
+                float pScale = 1.0f + 0.03f * sinf(elem.pulse_phase);
+                float oldW = ew, oldH = eh;
+                ew *= pScale; eh *= pScale;
+                ex -= (ew - oldW) * 0.5f;
+                ey -= (eh - oldH) * 0.5f;
+            }
+
+            bool use_25d = elem.has_25d_transform() || (elem.parent_idx >= 0 && elem.parent_idx < (int)state.elements->size() &&
+                           (*state.elements)[elem.parent_idx].has_25d_transform());
+            UI25DQuad q25{};
+            int bx0 = max(0, (int)floorf(ex)), by0 = max(0, (int)floorf(ey));
+            int bx1 = min(cw, (int)ceilf(ex + ew)), by1 = min(ch, (int)ceilf(ey + eh));
+            if (use_25d) {
+                q25 = compute_element_25d_quad(elem, state.elements);
+                float mnX = min(min(q25.sx[0], q25.sx[1]), min(q25.sx[2], q25.sx[3]));
+                float mxX = max(max(q25.sx[0], q25.sx[1]), max(q25.sx[2], q25.sx[3]));
+                float mnY = min(min(q25.sy[0], q25.sy[1]), min(q25.sy[2], q25.sy[3]));
+                float mxY = max(max(q25.sy[0], q25.sy[1]), max(q25.sy[2], q25.sy[3]));
+                bx0 = max(0, (int)floorf(mnX)); by0 = max(0, (int)floorf(mnY));
+                bx1 = min(cw, (int)ceilf(mxX)); by1 = min(ch, (int)ceilf(mxY));
+            }
+
+            if (elem.backdrop_blur > 0.5f && bx0 < bx1 && by0 < by1) {
+                lnx_sse2_box_blur(fb, cw, ch, bx0, by0, bx1 - bx0, by1 - by0,
+                                  max(1, (int)(elem.backdrop_blur * 0.5f)), max(1, min(3, elem.blur_passes)), g_lnx.blur_scratch);
+            }
+
+            if (elem.has_shadow && !use_25d) {
+                lnx_draw_rounded_rect_aa(fb, cw, ch, ex - 4.0f, ey + 5.0f, ew + 8.0f, eh + 8.0f, er + 4.0f,
+                                         GetRValue(elem.shadow_color), GetGValue(elem.shadow_color), GetBValue(elem.shadow_color), 65);
+            }
+            if (elem.has_glow && !use_25d) {
+                lnx_draw_rounded_rect_aa(fb, cw, ch, ex - 3.0f, ey - 3.0f, ew + 6.0f, eh + 6.0f, er + 3.0f,
+                                         GetRValue(elem.glow_color), GetGValue(elem.glow_color), GetBValue(elem.glow_color), 55);
+            }
+
+            uint8_t fill_r = elem.has_blur_tint ? elem.blur_tint_r : GetRValue(elem.btn_color);
+            uint8_t fill_g = elem.has_blur_tint ? elem.blur_tint_g : GetGValue(elem.btn_color);
+            uint8_t fill_b = elem.has_blur_tint ? elem.blur_tint_b : GetBValue(elem.btn_color);
+            uint8_t fill_a = elem.has_blur_tint ? elem.blur_tint_a : elem.bg_alpha;
+
+            if (elem.is_container && !elem.has_custom_btn_color && !elem.has_blur_tint) {
+                fill_r = 22; fill_g = 27; fill_b = 34; fill_a = (elem.backdrop_blur > 0.5f) ? 160 : 220;
+            }
+            if (elem.type == "label" && !elem.has_custom_btn_color) {
+                fill_a = 0;
+            }
+            if (elem.type == "enter" && !elem.has_custom_btn_color) {
+                fill_r = 24; fill_g = 24; fill_b = 27; fill_a = 235;
+            }
+            if (elem.type == "button") {
+                if (elem.is_pressed && elem.has_active_color) {
+                    fill_r = GetRValue(elem.active_color); fill_g = GetGValue(elem.active_color); fill_b = GetBValue(elem.active_color);
+                } else if (elem.is_hovered && elem.has_hover_color) {
+                    fill_r = GetRValue(elem.hover_color); fill_g = GetGValue(elem.hover_color); fill_b = GetBValue(elem.hover_color);
+                } else if (elem.is_hovered) {
+                    fill_r = (uint8_t)min(255, (int)fill_r + 18);
+                    fill_g = (uint8_t)min(255, (int)fill_g + 18);
+                    fill_b = (uint8_t)min(255, (int)fill_b + 18);
+                }
+            }
+
+            if (fill_a > 0) {
+                if (use_25d) {
+                    for (int y = by0; y < by1; ++y) {
+                        uint32_t* row = fb + (size_t)y * (size_t)cw;
+                        for (int x = bx0; x < bx1; ++x) {
+                            if (point_in_25d_quad((float)x + 0.5f, (float)y + 0.5f, q25)) {
+                                lnx_blend_px_alpha(row[x], fill_r, fill_g, fill_b, fill_a);
+                            }
+                        }
+                    }
+                } else {
+                    bool grad = elem.has_gradient && !(elem.is_hovered && elem.has_hover_color) && !(elem.is_pressed && elem.has_active_color);
+                    lnx_draw_rounded_rect_aa(fb, cw, ch, ex, ey, ew, eh, er,
+                                             grad ? GetRValue(elem.grad_color1) : fill_r,
+                                             grad ? GetGValue(elem.grad_color1) : fill_g,
+                                             grad ? GetBValue(elem.grad_color1) : fill_b,
+                                             fill_a, grad,
+                                             GetRValue(elem.grad_color2), GetGValue(elem.grad_color2), GetBValue(elem.grad_color2));
+                }
+            }
+
+            if (elem.has_border && elem.border_width > 0 && !use_25d) {
+                lnx_draw_rounded_border_aa(fb, cw, ch, ex, ey, ew, eh, er, (float)elem.border_width,
+                                           GetRValue(elem.border_color), GetGValue(elem.border_color), GetBValue(elem.border_color), 255);
+            }
+
+            uint8_t tr = GetRValue(elem.txt_color), tg = GetGValue(elem.txt_color), tb = GetBValue(elem.txt_color);
+            uint8_t ta = (uint8_t)max(0, min(255, elem.alpha));
+
+            if (elem.type == "button") {
+                lnx_draw_text(fb, cw, ch, elem.text, (int)ex + elem.pad, (int)ey + (elem.is_pressed ? 1 : 0),
+                              (int)ew - elem.pad * 2, (int)eh, elem.f_size, elem.font_bold, tr, tg, tb, ta, 1, 1);
+            } else if (elem.type == "label" || elem.type == "clock") {
+                int ha = (elem.align == 1) ? 1 : ((elem.align == 3) ? 2 : 0);
+                lnx_draw_text(fb, cw, ch, elem.text, (int)ex + elem.pad, (int)ey,
+                              (int)ew - elem.pad * 2, (int)eh, elem.f_size, elem.font_bold, tr, tg, tb, ta, ha, 1);
+            } else if (elem.type == "enter") {
+                int padX = max(10, elem.pad);
+                if (elem.text.empty() && !elem.placeholder.empty()) {
+                    lnx_draw_text(fb, cw, ch, elem.placeholder, (int)ex + padX, (int)ey, (int)ew - padX * 2, (int)eh,
+                                  elem.f_size, elem.font_bold, GetRValue(elem.placeholder_color), GetGValue(elem.placeholder_color), GetBValue(elem.placeholder_color), 220, 0, 1);
+                } else if (!elem.text.empty()) {
+                    lnx_draw_text(fb, cw, ch, elem.text, (int)ex + padX, (int)ey, (int)ew - padX * 2, (int)eh,
+                                  elem.f_size, elem.font_bold, tr, tg, tb, 255, 0, 1);
+                }
+                if (elem.is_focused) {
+                    wstring prefix = (elem.caret_pos > 0 && !elem.text.empty()) ? elem.text.substr(0, min(elem.caret_pos, elem.text.size())) : L"";
+                    int cx_off = lnx_measure_text_w(prefix, elem.f_size, elem.font_bold);
+                    int caret_x = (int)ex + padX + cx_off + 2;
+                    int cy0 = max(0, (int)ey + ((int)eh - elem.f_size) / 2);
+                    int cy1 = min(ch, cy0 + elem.f_size + 2);
+                    uint8_t ca = (uint8_t)(80 + 175 * (sinf(state.caret_pulse_phase) * 0.5f + 0.5f));
+                    for (int py = cy0; py < cy1; ++py) {
+                        if (caret_x >= 0 && caret_x < cw) lnx_blend_px_alpha(fb[(size_t)py * (size_t)cw + (size_t)caret_x], 34, 197, 94, ca);
+                        if (caret_x + 1 >= 0 && caret_x + 1 < cw) lnx_blend_px_alpha(fb[(size_t)py * (size_t)cw + (size_t)(caret_x + 1)], 34, 197, 94, ca);
+                    }
+                }
+            } else if (elem.type == "progress") {
+                lnx_draw_rounded_rect_aa(fb, cw, ch, ex, ey, ew, eh, er, 24, 24, 27, 220);
+                double pVal = max(0.0, min(100.0, elem.progress_val));
+                float pw = (float)(ew * (pVal / 100.0));
+                if (pw > 1.0f) lnx_draw_rounded_rect_aa(fb, cw, ch, ex, ey, pw, eh, er, 34, 197, 94, 255);
+                wstring pText = elem.text.empty() ? (to_wstring((int)pVal) + L"%") : elem.text;
+                lnx_draw_text(fb, cw, ch, pText, (int)ex, (int)ey, (int)ew, (int)eh, max(10, elem.f_size - 2), true, 255, 255, 255, 255, 1, 1);
+            } else if (elem.type == "slider") {
+                float track_y = ey + eh * 0.5f - 3.0f;
+                lnx_draw_rounded_rect_aa(fb, cw, ch, ex, track_y, ew, 6.0f, 3.0f, 39, 39, 42, 230);
+                double span = max(0.0001, elem.slider_max - elem.slider_min);
+                double pct = max(0.0, min(1.0, (elem.slider_val - elem.slider_min) / span));
+                float fw = (float)(ew * pct);
+                if (fw > 1.0f) lnx_draw_rounded_rect_aa(fb, cw, ch, ex, track_y, fw, 6.0f, 3.0f, 34, 197, 94, 255);
+                lnx_draw_circle_aa(fb, cw, ch, ex + fw, ey + eh * 0.5f, 8.0f, 244, 244, 245, 255);
+            } else if (elem.type == "checkbox") {
+                float box_sz = 18.0f, box_x = ex, box_y = ey + (eh - box_sz) * 0.5f;
+                lnx_draw_rounded_rect_aa(fb, cw, ch, box_x, box_y, box_sz, box_sz, 4.0f,
+                                         elem.is_checked ? 22 : 24, elem.is_checked ? 163 : 24, elem.is_checked ? 74 : 27, 255);
+                lnx_draw_rounded_border_aa(fb, cw, ch, box_x, box_y, box_sz, box_sz, 4.0f, 1.5f,
+                                           elem.is_checked ? 34 : 63, elem.is_checked ? 197 : 63, elem.is_checked ? 94 : 70, 255);
+                lnx_draw_text(fb, cw, ch, elem.text, (int)(ex + box_sz + 8.0f), (int)ey,
+                              (int)(ew - box_sz - 8.0f), (int)eh, elem.f_size, false, tr, tg, tb, 255, 0, 1);
+            } else if (elem.type == "list") {
+                int item_h = 24;
+                for (size_t li = 0; li < elem.list_items.size(); ++li) {
+                    int iy = (int)ey + 4 + (int)(li * item_h) - elem.list_scroll_y;
+                    if (iy + item_h < (int)ey || iy > (int)(ey + eh)) continue;
+                    bool is_sel = ((int)li == elem.list_selected_idx);
+                    if (is_sel) lnx_draw_rounded_rect_aa(fb, cw, ch, ex + 4.0f, (float)iy, ew - 8.0f, (float)item_h, 6.0f, 22, 101, 52, 230);
+                    lnx_draw_text(fb, cw, ch, elem.list_items[li], (int)ex + 10, iy, (int)ew - 20, item_h,
+                                  elem.f_size, false, is_sel ? 255 : 212, is_sel ? 255 : 212, is_sel ? 255 : 216, 255, 0, 1);
+                }
+            }
+        };
+
+        if (state.elements) {
+            for (const auto& elem : *state.elements) {
+                if (!is_element_visible_in_state(elem, state.active_tab)) continue;
+                if (elem.is_container) draw_elem_lnx(elem);
+            }
+            for (const auto& elem : *state.elements) {
+                if (!is_element_visible_in_state(elem, state.active_tab)) continue;
+                if (!elem.is_container) draw_elem_lnx(elem);
+            }
+        }
+
+        if (state.is_modern_frameless && state.header_style != HeaderStyle::None) {
+            int hH = state.header_bar_height;
+            if (state.header_style == HeaderStyle::Emerald) {
+                lnx_draw_rounded_rect_aa(fb, cw, ch, 0, 0, (float)cw, (float)hH, 0, 6, 78, 59, 255, true, 2, 44, 34);
+            } else if (state.header_style == HeaderStyle::Glass) {
+                lnx_draw_rounded_rect_aa(fb, cw, ch, 0, 0, (float)cw, (float)hH, 0, 30, 41, 59, 200, true, 15, 23, 42);
+            } else {
+                lnx_draw_rounded_rect_aa(fb, cw, ch, 0, 0, (float)cw, (float)hH, 0,
+                                         GetRValue(state.header_bg_color), GetGValue(state.header_bg_color), GetBValue(state.header_bg_color), 235);
+            }
+            int tw = lnx_measure_text_w(state.window_title, 13, true);
+            HeaderLayout hl = compute_header_layout(cw, (float)tw);
+            lnx_draw_text(fb, cw, ch, state.window_title, (int)hl.title_x, 0, cw - (int)hl.title_x - 20, hH, 13, true,
+                          GetRValue(state.header_txt_color), GetGValue(state.header_txt_color), GetBValue(state.header_txt_color), 255, 0, 1);
+
+            if (state.header_style == HeaderStyle::Dots || state.header_style == HeaderStyle::Minimal) {
+                float dotY = hH * 0.5f;
+                lnx_draw_circle_aa(fb, cw, ch, (float)hl.dot_red_x + 6.0f, dotY, 6.0f, 239, 68, 68, 255);
+                lnx_draw_circle_aa(fb, cw, ch, (float)hl.dot_yel_x + 6.0f, dotY, 6.0f, 245, 158, 11, 255);
+                lnx_draw_circle_aa(fb, cw, ch, (float)hl.dot_grn_x + 6.0f, dotY, 6.0f, 34, 197, 94, 255);
+            } else if (state.header_buttons_mode != "none") {
+                lnx_draw_rounded_rect_aa(fb, cw, ch, (float)hl.min_btn_x, 6.0f, 32.0f, (float)hH - 12.0f, 6.0f, 51, 65, 85, 160);
+                lnx_draw_text(fb, cw, ch, L"-", hl.min_btn_x, 4, 32, hH - 8, 13, true, 226, 232, 240, 255, 1, 1);
+                lnx_draw_rounded_rect_aa(fb, cw, ch, (float)hl.max_btn_x, 6.0f, 32.0f, (float)hH - 12.0f, 6.0f, 51, 65, 85, 160);
+                lnx_draw_text(fb, cw, ch, L"[]", hl.max_btn_x, 4, 32, hH - 8, 11, true, 226, 232, 240, 255, 1, 1);
+                lnx_draw_rounded_rect_aa(fb, cw, ch, (float)hl.cls_btn_x, 6.0f, 32.0f, (float)hH - 12.0f, 6.0f, 220, 38, 38, 190);
+                lnx_draw_text(fb, cw, ch, L"x", hl.cls_btn_x, 4, 32, hH - 8, 13, true, 255, 255, 255, 255, 1, 1);
+            }
+        }
+
+        if (state.win_border_width > 0) {
+            lnx_draw_rounded_border_aa(fb, cw, ch, 0.0f, 0.0f, (float)cw, (float)ch, (float)state.app_border_radius,
+                                       (float)state.win_border_width, GetRValue(state.win_border_color), GetGValue(state.win_border_color), GetBValue(state.win_border_color), 255);
+        }
+
+        if (!state.hovered_tooltip.empty()) {
+            int ttw = lnx_measure_text_w(state.hovered_tooltip, 12, false) + 16;
+            int tth = 24;
+            int ttx = min(cw - ttw - 4, max(4, state.tooltip_x + 12));
+            int tty = min(ch - tth - 4, max(4, state.tooltip_y + 18));
+            lnx_draw_rounded_rect_aa(fb, cw, ch, (float)ttx, (float)tty, (float)ttw, (float)tth, 6.0f, 24, 24, 27, 240);
+            lnx_draw_rounded_border_aa(fb, cw, ch, (float)ttx, (float)tty, (float)ttw, (float)tth, 6.0f, 1.0f, 63, 63, 70, 255);
+            lnx_draw_text(fb, cw, ch, state.hovered_tooltip, ttx + 8, tty, ttw - 16, tth, 12, false, 244, 244, 245, 255, 0, 1);
+        }
+    }
+
+    static void lnx_release_buffers() {
+        if (g_lnx.dpy && g_lnx.use_shm && g_lnx.pXShmDetach) {
+            g_lnx.pXShmDetach(g_lnx.dpy, &g_lnx.shm_info);
+            if (g_lnx.pXSync) g_lnx.pXSync(g_lnx.dpy, 0);
+        }
+        if (g_lnx.ximg) {
+            if (!g_lnx.use_shm) g_lnx.ximg->data = nullptr;
+            if (g_lnx.ximg->f.destroy_image) g_lnx.ximg->f.destroy_image(g_lnx.ximg);
+            g_lnx.ximg = nullptr;
+        }
+        if (g_lnx.use_shm && g_lnx.shm_info.shmaddr && g_lnx.shm_info.shmaddr != reinterpret_cast<char*>(-1)) {
+            shmdt(g_lnx.shm_info.shmaddr);
+            g_lnx.shm_info.shmaddr = nullptr;
+        }
+        if (g_lnx.owns_fb_buf && g_lnx.fb_buf) {
+            free(g_lnx.fb_buf);
+        }
+        g_lnx.fb_buf = nullptr;
+        g_lnx.owns_fb_buf = false;
+        g_lnx.use_shm = false;
+        g_lnx.buf_w = 0;
+        g_lnx.buf_h = 0;
+    }
+
+    static bool lnx_ensure_buffers(int w, int h) {
+        w = max(1, w);
+        h = max(1, h);
+        if (g_lnx.ximg && g_lnx.fb_buf && g_lnx.buf_w == w && g_lnx.buf_h == h) return true;
+        lnx_release_buffers();
+
+        if (g_lnx.pXShmQueryExtension && g_lnx.pXShmCreateImage &&
+            g_lnx.pXShmAttach && g_lnx.pXShmPutImage &&
+            g_lnx.pXShmQueryExtension(g_lnx.dpy)) {
+            LnxXImage* ximg = g_lnx.pXShmCreateImage(
+                g_lnx.dpy, g_lnx.vis, (unsigned int)g_lnx.depth, 2 /* ZPixmap */,
+                nullptr, &g_lnx.shm_info, (unsigned int)w, (unsigned int)h);
+            if (ximg) {
+                size_t shm_bytes = (size_t)ximg->bytes_per_line * (size_t)h;
+                int shmid = shmget(IPC_PRIVATE, shm_bytes, IPC_CREAT | 0600);
+                if (shmid >= 0) {
+                    char* addr = static_cast<char*>(shmat(shmid, nullptr, 0));
+                    shmctl(shmid, IPC_RMID, nullptr);
+                    if (addr && addr != reinterpret_cast<char*>(-1)) {
+                        g_lnx.shm_info.shmid = shmid;
+                        g_lnx.shm_info.shmaddr = addr;
+                        g_lnx.shm_info.readOnly = 0;
+                        ximg->data = addr;
+                        if (g_lnx.pXShmAttach(g_lnx.dpy, &g_lnx.shm_info)) {
+                            if (g_lnx.pXSync) g_lnx.pXSync(g_lnx.dpy, 0);
+                            g_lnx.ximg = ximg;
+                            g_lnx.use_shm = true;
+                            g_lnx.fb_buf = reinterpret_cast<uint32_t*>(addr);
+                            g_lnx.buf_w = w;
+                            g_lnx.buf_h = h;
+                            g_lnx.buf_stride_px = ximg->bytes_per_line / 4;
+                            g_lnx.owns_fb_buf = false;
+                            return true;
+                        }
+                        shmdt(addr);
+                    }
+                }
+                if (ximg->f.destroy_image) ximg->f.destroy_image(ximg);
+            }
+        }
+
+        void* ram_buf = nullptr;
+        int pitch = w * 4;
+        if (posix_memalign(&ram_buf, 16, (size_t)pitch * (size_t)h) == 0 && ram_buf) {
+            LnxXImage* ximg = g_lnx.pXCreateImage(
+                g_lnx.dpy, g_lnx.vis, (unsigned int)g_lnx.depth, 2 /* ZPixmap */, 0,
+                static_cast<char*>(ram_buf), (unsigned int)w, (unsigned int)h, 32, pitch);
+            if (ximg) {
+                g_lnx.ximg = ximg;
+                g_lnx.use_shm = false;
+                g_lnx.fb_buf = static_cast<uint32_t*>(ram_buf);
+                g_lnx.buf_w = w;
+                g_lnx.buf_h = h;
+                g_lnx.buf_stride_px = ximg->bytes_per_line / 4;
+                g_lnx.owns_fb_buf = true;
+                return true;
+            }
+            free(ram_buf);
+        }
+        return false;
+    }
+
+    static void lnx_send_wm_state(unsigned long action, unsigned long atom1, unsigned long atom2 = 0) {
+        if (!g_lnx.dpy || !g_lnx.win || !g_lnx.pXSendEvent || !g_lnx.atom_net_wm_state) return;
+        LnxXEvent ev = {};
+        ev.xclient.type = 33;
+        ev.xclient.window = g_lnx.win;
+        ev.xclient.message_type = g_lnx.atom_net_wm_state;
+        ev.xclient.format = 32;
+        ev.xclient.data.l[0] = (long)action;
+        ev.xclient.data.l[1] = (long)atom1;
+        ev.xclient.data.l[2] = (long)atom2;
+        ev.xclient.data.l[3] = 1;
+        g_lnx.pXSendEvent(g_lnx.dpy, g_lnx.root, 0, (1L << 20) | (1L << 19), &ev);
+        if (g_lnx.pXFlush) g_lnx.pXFlush(g_lnx.dpy);
+    }
+
+    static void lnx_start_wm_drag(int root_x, int root_y) {
+        if (!g_lnx.dpy || !g_lnx.win || !g_lnx.pXSendEvent || !g_lnx.atom_net_wm_moveresize) return;
+        if (g_lnx.pXUngrabPointer) g_lnx.pXUngrabPointer(g_lnx.dpy, 0UL);
+        LnxXEvent ev = {};
+        ev.xclient.type = 33;
+        ev.xclient.window = g_lnx.win;
+        ev.xclient.message_type = g_lnx.atom_net_wm_moveresize;
+        ev.xclient.format = 32;
+        ev.xclient.data.l[0] = root_x;
+        ev.xclient.data.l[1] = root_y;
+        ev.xclient.data.l[2] = 8;
+        ev.xclient.data.l[3] = 1;
+        ev.xclient.data.l[4] = 1;
+        g_lnx.pXSendEvent(g_lnx.dpy, g_lnx.root, 0, (1L << 20) | (1L << 19), &ev);
+        if (g_lnx.pXFlush) g_lnx.pXFlush(g_lnx.dpy);
+    }
+
+    bool linux_is_window_open() {
+        return g_lnx.is_open;
+    }
+
+    void set_window_topmost(bool topmost) {
+        window_is_topmost = topmost;
+        if (g_lnx.is_open && g_lnx.atom_net_wm_above) {
+            lnx_send_wm_state(topmost ? 1 : 0, g_lnx.atom_net_wm_above);
+        }
+    }
+
+    void bring_window_to_front() {
+        if (g_lnx.dpy && g_lnx.win && g_lnx.pXRaiseWindow) {
+            g_lnx.pXRaiseWindow(g_lnx.dpy, g_lnx.win);
+            if (g_lnx.pXFlush) g_lnx.pXFlush(g_lnx.dpy);
+        }
+    }
+#endif
+
     int show_window() {
         SurfaceMode active_mode = resolve_active_mode();
 
@@ -3955,6 +5463,688 @@ using namespace std;
             return run_from_file(next_file);
         }
         return 0;
+#elif defined(__linux__)
+        float dpi_scale = 1.0f;
+        if (g_auto_size_display) {
+            dpi_scale = get_dpi_scale();
+            if (dpi_scale > 1.05f) {
+                win_w = (int)(win_w * dpi_scale);
+                win_h = (int)(win_h * dpi_scale);
+                base_design_w = win_w;
+                base_design_h = win_h;
+                header_bar_height = (int)(header_bar_height * dpi_scale);
+                if (app_border_radius > 0) app_border_radius = (int)(app_border_radius * dpi_scale);
+                for (auto& elem : elements) {
+                    elem.x = (int)(elem.x * dpi_scale);
+                    elem.y = (int)(elem.y * dpi_scale);
+                    elem.orig_y = elem.y;
+                    elem.w = (int)(elem.w * dpi_scale);
+                    elem.h = (int)(elem.h * dpi_scale);
+                    elem.f_size = (int)(elem.f_size * dpi_scale);
+                    elem.radius = (int)(elem.radius * dpi_scale);
+                    elem.pad = (int)(elem.pad * dpi_scale);
+                    elem.orig_design_x = elem.x;
+                    elem.orig_design_y = elem.y;
+                    elem.orig_design_w = elem.w;
+                    elem.orig_design_h = elem.h;
+                    elem.orig_design_f_size = elem.f_size;
+                    elem.orig_design_radius = elem.radius;
+                }
+            }
+        }
+        if (base_design_w <= 0) base_design_w = win_w;
+        if (base_design_h <= 0) base_design_h = win_h;
+        for (auto& elem : elements) {
+            if (elem.orig_design_x < 0) elem.orig_design_x = elem.x;
+            if (elem.orig_design_y < 0) elem.orig_design_y = elem.y;
+            if (elem.orig_design_w < 0) elem.orig_design_w = elem.w;
+            if (elem.orig_design_h < 0) elem.orig_design_h = elem.h;
+            if (elem.orig_design_f_size < 0) elem.orig_design_f_size = elem.f_size;
+            if (elem.orig_design_radius < 0) elem.orig_design_radius = elem.radius;
+            unpack_cached_vars(elem.text);
+            if (elem.is_clock) elem.text = format_current_time_now(elem.clock_format);
+            if (elem.align == 1 || (window_auto_center_elements && elem.align != 2 && elem.align != 3)) {
+                elem.align = 1;
+                elem.x = (win_w - elem.w) / 2;
+            } else if (elem.align == 2) {
+                elem.x = (int)(40 * (g_auto_size_display ? dpi_scale : 1.0f));
+            } else if (elem.align == 3) {
+                elem.x = win_w - elem.w - (int)(24 * (g_auto_size_display ? dpi_scale : 1.0f));
+            }
+        }
+
+        if (!lnx_load_libs()) {
+            std::cerr << "[GrassGUI]: libX11.so.6 not available.\n";
+            return 1;
+        }
+        void* dpy = g_lnx.pXOpenDisplay(nullptr);
+        if (!dpy) {
+            std::cerr << "[GrassGUI]: Cannot open X11 display (check DISPLAY / XWayland).\n";
+            return 1;
+        }
+
+        int scr = g_lnx.pXDefaultScreen(dpy);
+        unsigned long root = g_lnx.pXRootWindow(dpy, scr);
+        void* vis = g_lnx.pXDefaultVisual(dpy, scr);
+        int depth = g_lnx.pXDefaultDepth(dpy, scr);
+        int scr_w = g_lnx.pXDisplayWidth ? g_lnx.pXDisplayWidth(dpy, scr) : 1920;
+        int scr_h = g_lnx.pXDisplayHeight ? g_lnx.pXDisplayHeight(dpy, scr) : 1080;
+        int win_x = max(0, (scr_w - win_w) / 2);
+        int win_y = max(0, (scr_h - win_h) / 2);
+
+        bool is_modern_frameless = (active_mode == SurfaceMode::Borderless) ||
+                                   (app_border_radius > 0) ||
+                                   (current_header_style != HeaderStyle::Native);
+
+        LnxXSetWindowAttributes swa = {};
+        swa.background_pixel = ((uint32_t)GetRValue(bg_color) << 16) | ((uint32_t)GetGValue(bg_color) << 8) | (uint32_t)GetBValue(bg_color);
+        swa.border_pixel = 0;
+        swa.event_mask = 0x00008000L | 0x00020000L | 0x00000001L | 0x00000002L |
+                         0x00000004L | 0x00000008L | 0x00000040L | 0x00200000L;
+
+        unsigned long win = g_lnx.pXCreateWindow(
+            dpy, root, win_x, win_y, (unsigned int)max(1, win_w), (unsigned int)max(1, win_h),
+            0, depth, 1 /* InputOutput */, vis,
+            (1L << 1) | (1L << 3) | (1L << 11), &swa);
+        if (!win) {
+            g_lnx.pXCloseDisplay(dpy);
+            return 1;
+        }
+
+        g_lnx.dpy = dpy;
+        g_lnx.screen = scr;
+        g_lnx.root = root;
+        g_lnx.vis = vis;
+        g_lnx.depth = depth;
+        g_lnx.win = win;
+        g_lnx.gc = g_lnx.pXCreateGC ? g_lnx.pXCreateGC(dpy, win, 0, nullptr) : nullptr;
+        g_lnx.is_open = true;
+        g_lnx.is_maximized = start_in_fullscreen;
+        g_lnx.needs_redraw = true;
+
+        string title_u8 = wstring_to_utf8(window_title);
+        if (title_u8.empty()) title_u8 = "GrassGreen UI";
+        if (g_lnx.pXStoreName) g_lnx.pXStoreName(dpy, win, title_u8.c_str());
+        if (g_lnx.pXInternAtom) {
+            g_lnx.wm_delete = g_lnx.pXInternAtom(dpy, "WM_DELETE_WINDOW", 0);
+            g_lnx.atom_net_wm_name = g_lnx.pXInternAtom(dpy, "_NET_WM_NAME", 0);
+            g_lnx.atom_utf8_string = g_lnx.pXInternAtom(dpy, "UTF8_STRING", 0);
+            g_lnx.atom_net_wm_state = g_lnx.pXInternAtom(dpy, "_NET_WM_STATE", 0);
+            g_lnx.atom_net_wm_above = g_lnx.pXInternAtom(dpy, "_NET_WM_STATE_ABOVE", 0);
+            g_lnx.atom_net_wm_max_v = g_lnx.pXInternAtom(dpy, "_NET_WM_STATE_MAXIMIZED_VERT", 0);
+            g_lnx.atom_net_wm_max_h = g_lnx.pXInternAtom(dpy, "_NET_WM_STATE_MAXIMIZED_HORZ", 0);
+            g_lnx.atom_net_wm_full = g_lnx.pXInternAtom(dpy, "_NET_WM_STATE_FULLSCREEN", 0);
+            g_lnx.atom_net_wm_moveresize = g_lnx.pXInternAtom(dpy, "_NET_WM_MOVERESIZE", 0);
+
+            if (g_lnx.wm_delete && g_lnx.pXSetWMProtocols) {
+                g_lnx.pXSetWMProtocols(dpy, win, &g_lnx.wm_delete, 1);
+            }
+            if (g_lnx.atom_net_wm_name && g_lnx.atom_utf8_string && g_lnx.pXChangeProperty) {
+                g_lnx.pXChangeProperty(dpy, win, g_lnx.atom_net_wm_name, g_lnx.atom_utf8_string, 8, 0,
+                                       reinterpret_cast<const unsigned char*>(title_u8.c_str()), (int)title_u8.size());
+            }
+            if (is_modern_frameless && g_lnx.pXChangeProperty) {
+                unsigned long motif_atom = g_lnx.pXInternAtom(dpy, "_MOTIF_WM_HINTS", 0);
+                if (motif_atom) {
+                    struct { unsigned long flags, functions, decorations; long input_mode; unsigned long status; } mhints = { 2, 0, 0, 0, 0 };
+                    g_lnx.pXChangeProperty(dpy, win, motif_atom, motif_atom, 32, 0,
+                                           reinterpret_cast<const unsigned char*>(&mhints), 5);
+                }
+            }
+        }
+        if (g_lnx.pXCreateFontCursor) {
+            g_lnx.cur_arrow = g_lnx.pXCreateFontCursor(dpy, 68);
+            g_lnx.cur_hand  = g_lnx.pXCreateFontCursor(dpy, 60);
+            g_lnx.cur_xterm = g_lnx.pXCreateFontCursor(dpy, 152);
+        }
+
+        if (g_lnx.pXMapWindow) g_lnx.pXMapWindow(dpy, win);
+        if (window_is_topmost || window_z_index > 0) set_window_topmost(true);
+        if (start_in_fullscreen && g_lnx.atom_net_wm_full) lnx_send_wm_state(1, g_lnx.atom_net_wm_full);
+        if (g_lnx.pXFlush) g_lnx.pXFlush(dpy);
+
+        lnx_ensure_buffers(win_w, win_h);
+
+        g_last_spin_tick = grass_get_ticks_ms();
+        uint64_t last_frame_ms = g_last_spin_tick;
+        uint64_t last_clock_ms = g_last_spin_tick;
+
+        while (g_lnx.is_open) {
+            while (g_lnx.pXPending && g_lnx.pXNextEvent && g_lnx.pXPending(dpy) > 0) {
+                LnxXEvent ev = {};
+                g_lnx.pXNextEvent(dpy, &ev);
+                switch (ev.type) {
+                    case 33: {
+                        if (g_lnx.wm_delete != 0 && (unsigned long)ev.xclient.data.l[0] == g_lnx.wm_delete) {
+                            g_lnx.is_open = false;
+                        }
+                        break;
+                    }
+                    case 17: {
+                        g_lnx.is_open = false;
+                        break;
+                    }
+                    case 12: {
+                        g_lnx.needs_redraw = true;
+                        break;
+                    }
+                    case 22: {
+                        int nw = ev.xconfigure.width;
+                        int nh = ev.xconfigure.height;
+                        if (nw > 0 && nh > 0 && (nw != win_w || nh != win_h)) {
+                            win_w = nw;
+                            win_h = nh;
+                            update_particles_for_size(nw, nh);
+                            apply_responsive_scaling(nw, nh);
+                            float u_scale = min((float)nw / (float)max(1, base_design_w),
+                                                (float)nh / (float)max(1, base_design_h));
+                            for (auto& elem : elements) {
+                                if (elem.align == 1 || (window_auto_center_elements && elem.align != 2 && elem.align != 3)) {
+                                    elem.x = (win_w - elem.w) / 2;
+                                } else if (elem.align == 3) {
+                                    int margin = max(8, (int)(24.0f * u_scale));
+                                    elem.x = win_w - elem.w - margin;
+                                }
+                            }
+                            lnx_ensure_buffers(nw, nh);
+                            g_lnx.needs_redraw = true;
+                        }
+                        break;
+                    }
+                    case 6: {
+                        int mx = ev.xmotion.x;
+                        int my = ev.xmotion.y;
+                        g_last_mouse_x = mx;
+                        g_last_mouse_y = my;
+                        if (g_orbit_dragging && g_orbit_scene_idx >= 0 && g_orbit_scene_idx < (int)g_scenes3d.size()) {
+                            Scene3DCamera& cam = g_scenes3d[g_orbit_scene_idx].camera;
+                            init_camera_orbit_if_needed(cam);
+                            int dx = mx - g_orbit_last_x;
+                            int dy = my - g_orbit_last_y;
+                            g_orbit_last_x = mx; g_orbit_last_y = my;
+                            if (g_orbit_drag_mode == 1) {
+                                cam.orbit_yaw -= (float)dx * 0.0085f;
+                                cam.orbit_pitch = max(-1.45f, min(1.45f, cam.orbit_pitch + (float)dy * 0.0085f));
+                                apply_camera_orbit_pos(cam);
+                            } else if (g_orbit_drag_mode == 2) {
+                                float sy = sinf(cam.orbit_yaw), cy = cosf(cam.orbit_yaw);
+                                float pan_s = cam.orbit_dist * 0.002f;
+                                cam.look.x += (-cy * (float)dx) * pan_s;
+                                cam.look.z += (sy * (float)dx) * pan_s;
+                                cam.look.y += ((float)dy) * pan_s;
+                                apply_camera_orbit_pos(cam);
+                            }
+                            g_lnx.needs_redraw = true;
+                        }
+                        if (is_dragging_header_buttons) {
+                            header_buttons_offset = drag_buttons_initial_offset + (mx - drag_buttons_start_x);
+                            g_lnx.needs_redraw = true;
+                            break;
+                        }
+                        for (auto& elem : elements) {
+                            if (elem.type == "slider" && elem.is_slider_dragging) {
+                                float pct = max(0.0f, min(1.0f, (float)(mx - elem.x) / (float)max(1, elem.w)));
+                                elem.slider_val = elem.slider_min + pct * (elem.slider_max - elem.slider_min);
+                                fire_on_change(elem);
+                                g_lnx.needs_redraw = true;
+                            }
+                        }
+                        bool is_hand = false, is_ibeam = false;
+                        wstring new_tt = L"";
+                        for (auto& elem : elements) {
+                            if (!is_elem_visible(elem)) continue;
+                            bool inside = hit_test_ui_element(elem, mx, my);
+                            if (elem.hover_tilt_max > 0.01f) {
+                                if (inside) {
+                                    float cx = elem.x + elem.w * 0.5f, cy = elem.y + elem.h * 0.5f;
+                                    float nx = max(-1.0f, min(1.0f, (mx - cx) / max(1.0f, elem.w * 0.5f)));
+                                    float ny = max(-1.0f, min(1.0f, (my - cy) / max(1.0f, elem.h * 0.5f)));
+                                    elem.target_tilt_x = -ny * elem.hover_tilt_max;
+                                    elem.target_tilt_y = nx * elem.hover_tilt_max;
+                                } else {
+                                    elem.target_tilt_x = 0.0f;
+                                    elem.target_tilt_y = 0.0f;
+                                }
+                                if (fabsf(elem.target_tilt_x - elem.cur_tilt_x) > 0.02f || fabsf(elem.target_tilt_y - elem.cur_tilt_y) > 0.02f) {
+                                    g_lnx.needs_redraw = true;
+                                }
+                            }
+                            if (elem.is_hovered != inside) {
+                                elem.is_hovered = inside;
+                                g_lnx.needs_redraw = true;
+                            }
+                            if (inside) {
+                                if (!elem.tooltip.empty()) new_tt = elem.tooltip;
+                                if (!elem.is_disabled) {
+                                    if (elem.cursor_type == "pointer" || elem.type == "button" || elem.type == "checkbox" || elem.type == "slider") is_hand = true;
+                                    else if (elem.cursor_type == "text" || elem.type == "enter") is_ibeam = true;
+                                }
+                            }
+                        }
+                        if (g_hovered_tooltip != new_tt) {
+                            g_hovered_tooltip = new_tt;
+                            g_hovered_tooltip_pt = { mx, my };
+                            g_lnx.needs_redraw = true;
+                        }
+                        int want_cur = is_hand ? 1 : (is_ibeam ? 2 : 0);
+                        if (want_cur != g_lnx.cur_cursor_kind && g_lnx.pXDefineCursor) {
+                            unsigned long cid = (want_cur == 1) ? g_lnx.cur_hand : ((want_cur == 2) ? g_lnx.cur_xterm : g_lnx.cur_arrow);
+                            if (cid) g_lnx.pXDefineCursor(dpy, win, cid);
+                            g_lnx.cur_cursor_kind = want_cur;
+                        }
+                        break;
+                    }
+                    case 4: {
+                        int mx = ev.xbutton.x;
+                        int my = ev.xbutton.y;
+                        unsigned int btn = ev.xbutton.button_or_keycode;
+                        g_last_mouse_x = mx;
+                        g_last_mouse_y = my;
+
+                        if (btn == 4 || btn == 5) {
+                            int delta = (btn == 4) ? 1 : -1;
+                            for (int i = (int)elements.size() - 1; i >= 0; --i) {
+                                auto& elem = elements[i];
+                                if (!is_elem_visible(elem)) continue;
+                                if (elem.is_scene3d && elem.scene3d_index >= 0 && elem.scene3d_index < (int)g_scenes3d.size() &&
+                                    hit_test_ui_element(elem, mx, my)) {
+                                    Scene3DCamera& cam = g_scenes3d[elem.scene3d_index].camera;
+                                    if (cam.orbit_enabled) {
+                                        init_camera_orbit_if_needed(cam);
+                                        cam.orbit_dist = max(0.8f, min(150.0f, cam.orbit_dist * (delta > 0 ? 0.88f : 1.12f)));
+                                        apply_camera_orbit_pos(cam);
+                                        g_lnx.needs_redraw = true;
+                                        break;
+                                    }
+                                }
+                                if (elem.type == "list" && hit_test_ui_element(elem, mx, my)) {
+                                    elem.list_scroll_y = max(0, elem.list_scroll_y - delta * 24);
+                                    g_lnx.needs_redraw = true;
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+                        if (btn == 2) {
+                            for (int i = (int)elements.size() - 1; i >= 0; --i) {
+                                const auto& elem = elements[i];
+                                if (is_elem_visible(elem) && elem.is_scene3d && elem.scene3d_index >= 0 &&
+                                    elem.scene3d_index < (int)g_scenes3d.size() && hit_test_ui_element(elem, mx, my)) {
+                                    if (g_scenes3d[elem.scene3d_index].camera.orbit_enabled) {
+                                        g_orbit_dragging = true;
+                                        g_orbit_drag_mode = 2;
+                                        g_orbit_scene_idx = elem.scene3d_index;
+                                        g_orbit_last_x = mx; g_orbit_last_y = my;
+                                        break;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        if (btn == 3) {
+                            for (int i = (int)elements.size() - 1; i >= 0; --i) {
+                                const auto& elem = elements[i];
+                                if (is_elem_visible(elem) && elem.is_scene3d && elem.scene3d_index >= 0 &&
+                                    elem.scene3d_index < (int)g_scenes3d.size() && hit_test_ui_element(elem, mx, my)) {
+                                    if (g_scenes3d[elem.scene3d_index].camera.orbit_enabled) {
+                                        g_orbit_dragging = true;
+                                        g_orbit_drag_mode = 1;
+                                        g_orbit_scene_idx = elem.scene3d_index;
+                                        g_orbit_last_x = mx; g_orbit_last_y = my;
+                                        break;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        if (btn == 1) {
+                            if (is_modern_frameless && current_header_style != HeaderStyle::None && my < header_bar_height) {
+                                HeaderLayout hl = compute_header_layout(win_w);
+                                bool hit_sys = false;
+                                if (current_header_style == HeaderStyle::Dots || current_header_style == HeaderStyle::Minimal) {
+                                    int dotY = (header_bar_height - 12) / 2;
+                                    if (my >= dotY - 2 && my <= dotY + 14) {
+                                        if (mx >= hl.dot_red_x - 2 && mx <= hl.dot_red_x + 14) { g_lnx.is_open = false; break; }
+                                        if (mx >= hl.dot_yel_x - 2 && mx <= hl.dot_yel_x + 14) {
+                                            if (g_lnx.pXIconifyWindow) g_lnx.pXIconifyWindow(dpy, win, scr);
+                                            hit_sys = true;
+                                        }
+                                        if (mx >= hl.dot_grn_x - 2 && mx <= hl.dot_grn_x + 14) {
+                                            g_lnx.is_maximized = !g_lnx.is_maximized;
+                                            lnx_send_wm_state(g_lnx.is_maximized ? 1 : 0, g_lnx.atom_net_wm_max_v, g_lnx.atom_net_wm_max_h);
+                                            hit_sys = true;
+                                        }
+                                    }
+                                } else if (header_buttons_mode != "none" && my >= 4 && my <= header_bar_height - 4) {
+                                    if (mx >= hl.cls_btn_x && mx <= hl.cls_btn_x + hl.btn_size_w) { g_lnx.is_open = false; break; }
+                                    if (mx >= hl.max_btn_x && mx <= hl.max_btn_x + hl.btn_size_w) {
+                                        g_lnx.is_maximized = !g_lnx.is_maximized;
+                                        lnx_send_wm_state(g_lnx.is_maximized ? 1 : 0, g_lnx.atom_net_wm_max_v, g_lnx.atom_net_wm_max_h);
+                                        hit_sys = true;
+                                    }
+                                    if (mx >= hl.min_btn_x && mx <= hl.min_btn_x + hl.btn_size_w) {
+                                        if (g_lnx.pXIconifyWindow) g_lnx.pXIconifyWindow(dpy, win, scr);
+                                        hit_sys = true;
+                                    }
+                                }
+                                if (!hit_sys) {
+                                    lnx_start_wm_drag(ev.xbutton.x_root, ev.xbutton.y_root);
+                                }
+                                break;
+                            }
+
+                            bool hit_input = false, hit_button = false;
+                            for (int i = (int)elements.size() - 1; i >= 0; --i) {
+                                if (i >= (int)elements.size()) continue;
+                                if (!is_elem_visible(elements[i]) || elements[i].is_disabled) continue;
+                                if (hit_test_ui_element(elements[i], mx, my)) {
+                                    if (elements[i].is_scene3d) {
+                                        hit_button = true;
+                                        int s3d_idx = elements[i].scene3d_index;
+                                        if (s3d_idx >= 0 && s3d_idx < (int)g_scenes3d.size() && g_scenes3d[s3d_idx].camera.orbit_enabled) {
+                                            g_orbit_dragging = true;
+                                            g_orbit_drag_mode = 1;
+                                            g_orbit_scene_idx = s3d_idx;
+                                            g_orbit_last_x = mx; g_orbit_last_y = my;
+                                        }
+                                        UIElement elem_copy = elements[i];
+                                        fire_on_click(elem_copy);
+                                        g_lnx.needs_redraw = true;
+                                        break;
+                                    }
+                                    if (elements[i].type == "button") {
+                                        hit_button = true;
+                                        elements[i].is_pressed = true;
+                                        UIElement elem_copy = elements[i];
+                                        fire_on_click(elem_copy);
+                                        if (elem_copy.has_tab_switch && !elem_copy.target_tab_name.empty()) {
+                                            switch_tab(elem_copy.target_tab_name);
+                                        }
+                                        if (elem_copy.has_switch_event && !elem_copy.switch_target.empty()) {
+                                            pending_switch_file = elem_copy.switch_target;
+                                            g_lnx.is_open = false;
+                                        }
+                                        if (elem_copy.has_click_action) {
+                                            wstring transfer_text = L"";
+                                            if (!elem_copy.target_input_id.empty()) {
+                                                for (auto& inp : elements) {
+                                                    if (inp.id == elem_copy.target_input_id && inp.type == "enter") {
+                                                        transfer_text = inp.text;
+                                                        if (elem_copy.trigger_clear_on_click) {
+                                                            inp.text.clear(); inp.caret_pos = 0; input_values_utf8[inp.id] = "";
+                                                        }
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            if (!elem_copy.target_label_id.empty() && !transfer_text.empty()) {
+                                                for (auto& lbl : elements) {
+                                                    if (lbl.id == elem_copy.target_label_id && lbl.type == "label") {
+                                                        lbl.text = transfer_text; break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        g_lnx.needs_redraw = true;
+                                        break;
+                                    } else if (elements[i].type == "checkbox") {
+                                        elements[i].is_checked = !elements[i].is_checked;
+                                        UIElement elem_copy = elements[i];
+                                        fire_on_change(elem_copy);
+                                        g_lnx.needs_redraw = true;
+                                        break;
+                                    } else if (elements[i].type == "slider") {
+                                        elements[i].is_slider_dragging = true;
+                                        float pct = max(0.0f, min(1.0f, (float)(mx - elements[i].x) / (float)max(1, elements[i].w)));
+                                        elements[i].slider_val = elements[i].slider_min + pct * (elements[i].slider_max - elements[i].slider_min);
+                                        UIElement elem_copy = elements[i];
+                                        fire_on_change(elem_copy);
+                                        g_lnx.needs_redraw = true;
+                                        break;
+                                    } else if (elements[i].type == "list") {
+                                        int clicked_idx = (my - elements[i].y - 4 + elements[i].list_scroll_y) / 24;
+                                        if (clicked_idx >= 0 && clicked_idx < (int)elements[i].list_items.size()) {
+                                            elements[i].list_selected_idx = clicked_idx;
+                                            UIElement elem_copy = elements[i];
+                                            fire_on_change(elem_copy);
+                                            g_lnx.needs_redraw = true;
+                                        }
+                                        break;
+                                    } else if (elements[i].type == "enter") {
+                                        hit_input = true;
+                                        if (focused_elem_idx != i) {
+                                            if (focused_elem_idx >= 0 && focused_elem_idx < (int)elements.size()) {
+                                                elements[focused_elem_idx].is_focused = false;
+                                            }
+                                            focused_elem_idx = i;
+                                            elements[i].is_focused = true;
+                                            elements[i].caret_pos = elements[i].text.length();
+                                            caret_pulse_phase = 0.0f;
+                                            g_lnx.needs_redraw = true;
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!hit_input && focused_elem_idx != -1) {
+                                if (focused_elem_idx >= 0 && focused_elem_idx < (int)elements.size()) {
+                                    elements[focused_elem_idx].is_focused = false;
+                                }
+                                focused_elem_idx = -1;
+                                g_lnx.needs_redraw = true;
+                            }
+                            if (!hit_input && !hit_button && current_header_style == HeaderStyle::None) {
+                                lnx_start_wm_drag(ev.xbutton.x_root, ev.xbutton.y_root);
+                            }
+                        }
+                        break;
+                    }
+                    case 5: {
+                        g_orbit_dragging = false;
+                        is_dragging_header_buttons = false;
+                        for (auto& elem : elements) {
+                            if (elem.is_pressed || elem.is_slider_dragging) g_lnx.needs_redraw = true;
+                            elem.is_pressed = false;
+                            elem.is_slider_dragging = false;
+                        }
+                        break;
+                    }
+                    case 2: {
+                        if (g_lnx.pXLookupString) {
+                            char kbuf[32] = {};
+                            unsigned long keysym = 0;
+                            int n = g_lnx.pXLookupString(&ev.xkey, kbuf, (int)sizeof(kbuf) - 1, &keysym, nullptr);
+                            if (keysym == 0xFF1B) {
+                                g_lnx.is_open = false;
+                                break;
+                            }
+                            if (focused_elem_idx >= 0 && focused_elem_idx < (int)elements.size()) {
+                                auto& elem = elements[focused_elem_idx];
+                                if (elem.type == "enter") {
+                                    if (keysym == 0xFF08) {
+                                        if (elem.caret_pos > 0 && !elem.text.empty()) {
+                                            elem.text.erase(elem.caret_pos - 1, 1);
+                                            elem.caret_pos--;
+                                            caret_pulse_phase = 0.0f;
+                                            if (!elem.id.empty()) input_values_utf8[elem.id] = wstring_to_utf8(elem.text);
+                                            fire_on_change(elem);
+                                            g_lnx.needs_redraw = true;
+                                        }
+                                    } else if (keysym == 0xFF51 && elem.caret_pos > 0) {
+                                        elem.caret_pos--; caret_pulse_phase = 0.0f; g_lnx.needs_redraw = true;
+                                    } else if (keysym == 0xFF53 && elem.caret_pos < elem.text.length()) {
+                                        elem.caret_pos++; caret_pulse_phase = 0.0f; g_lnx.needs_redraw = true;
+                                    } else if (keysym == 0xFF50) {
+                                        elem.caret_pos = 0; caret_pulse_phase = 0.0f; g_lnx.needs_redraw = true;
+                                    } else if (keysym == 0xFF57) {
+                                        elem.caret_pos = elem.text.length(); caret_pulse_phase = 0.0f; g_lnx.needs_redraw = true;
+                                    } else if (n > 0 && (unsigned char)kbuf[0] >= 32) {
+                                        kbuf[n] = '\0';
+                                        wstring ins = utf8_to_wstring(kbuf);
+                                        if (!ins.empty()) {
+                                            elem.text.insert(elem.caret_pos, ins);
+                                            elem.caret_pos += ins.length();
+                                            caret_pulse_phase = 0.0f;
+                                            if (!elem.id.empty()) input_values_utf8[elem.id] = wstring_to_utf8(elem.text);
+                                            fire_on_change(elem);
+                                            g_lnx.needs_redraw = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    case 3:
+                        break;
+                }
+            }
+
+            if (!g_lnx.is_open) break;
+
+            uint64_t now_ms = grass_get_ticks_ms();
+            float dt = (float)(now_ms - g_last_spin_tick) * 0.001f;
+            if (dt > 0.1f) dt = 0.1f;
+            g_last_spin_tick = now_ms;
+            g_anim_time_sec += dt;
+
+            for (auto& sc : g_scenes3d) {
+                for (auto& obj : sc.objects) {
+                    if (obj.visible && (fabsf(obj.spin.x) > 0.001f || fabsf(obj.spin.y) > 0.001f || fabsf(obj.spin.z) > 0.001f)) {
+                        obj.rot.x += obj.spin.x * dt;
+                        obj.rot.y += obj.spin.y * dt;
+                        obj.rot.z += obj.spin.z * dt;
+                        g_lnx.needs_redraw = true;
+                    }
+                }
+            }
+            if (particles_active && !g_particles.empty()) {
+                for (auto& p : g_particles) {
+                    p.x += p.vx;
+                    p.y += p.vy;
+                    if (p.x < 0) p.x += win_w; else if (p.x >= win_w) p.x -= win_w;
+                    if (p.y < 0) p.y += win_h; else if (p.y >= win_h) p.y -= win_h;
+                    p.pulse_t += p.pulse_speed;
+                    p.alpha = p.base_alpha + sinf(p.pulse_t) * 40.0f;
+                }
+                g_lnx.needs_redraw = true;
+            }
+            for (auto& elem : elements) {
+                if (elem.hover_tilt_max > 0.01f &&
+                    (fabsf(elem.target_tilt_x - elem.cur_tilt_x) > 0.01f || fabsf(elem.target_tilt_y - elem.cur_tilt_y) > 0.01f)) {
+                    elem.cur_tilt_x += (elem.target_tilt_x - elem.cur_tilt_x) * min(1.0f, dt * 12.0f);
+                    elem.cur_tilt_y += (elem.target_tilt_y - elem.cur_tilt_y) * min(1.0f, dt * 12.0f);
+                    g_lnx.needs_redraw = true;
+                }
+                if (elem.animated) {
+                    if (elem.anim_type == "pulse" || elem.anim_type == "glow") {
+                        elem.pulse_phase += dt * 4.0f;
+                        g_lnx.needs_redraw = true;
+                    } else if (elem.anim_progress < 1.0f) {
+                        elem.anim_progress = min(1.0f, elem.anim_progress + dt * 1000.0f / max(1, elem.anim_duration));
+                        elem.alpha = (int)(255.0f * elem.anim_progress);
+                        if (elem.anim_type == "slide-up") elem.y = elem.orig_y + (int)(15.0f * (1.0f - elem.anim_progress));
+                        g_lnx.needs_redraw = true;
+                    }
+                }
+            }
+            if (focused_elem_idx != -1) {
+                caret_pulse_phase += dt * 4.5f;
+                g_lnx.needs_redraw = true;
+            }
+            if (now_ms - last_clock_ms >= 1000) {
+                last_clock_ms = now_ms;
+                for (auto& elem : elements) {
+                    if (elem.is_clock) {
+                        elem.text = format_current_time_now(elem.clock_format);
+                        g_lnx.needs_redraw = true;
+                    }
+                }
+            }
+            for (auto& te : g_window_timers) {
+                if (te.interval_ms > 0 && now_ms - te.last_tick >= (uint64_t)te.interval_ms) {
+                    te.last_tick = now_ms;
+                    if (te.native_callback) te.native_callback();
+                    else if (te.callback_ip != 0 && g_vm_callback_runner) g_vm_callback_runner(te.callback_ip);
+                    g_lnx.needs_redraw = true;
+                }
+            }
+
+            if (g_lnx.needs_redraw && g_lnx.fb_buf && g_lnx.ximg) {
+                g_lnx.needs_redraw = false;
+                GuiRenderState state;
+                state.width = win_w;
+                state.height = win_h;
+                state.bg_color = bg_color;
+                state.bg_alpha = window_bg_alpha;
+                state.window_is_glass = window_is_glass;
+                state.app_border_radius = app_border_radius;
+                state.win_border_width = win_border_width;
+                state.win_border_color = win_border_color;
+                state.header_style = current_header_style;
+                state.header_bg_color = header_bg_color;
+                state.has_custom_header_color = has_custom_header_color;
+                state.header_txt_color = header_txt_color;
+                state.header_bar_height = header_bar_height;
+                state.header_buttons_mode = header_buttons_mode;
+                state.header_buttons_pos = header_buttons_pos;
+                state.header_buttons_offset = header_buttons_offset;
+                state.header_title_align = header_title_align;
+                state.window_title = window_title;
+                state.is_modern_frameless = is_modern_frameless;
+                state.is_maximized = g_lnx.is_maximized;
+                state.cursor_x = g_last_mouse_x;
+                state.cursor_y = g_last_mouse_y;
+                state.window_blur = window_blur;
+                state.particles_active = particles_active;
+                state.particle_color = particle_color;
+                state.caret_pulse_phase = caret_pulse_phase;
+                state.hovered_tooltip = g_hovered_tooltip;
+                state.tooltip_x = g_hovered_tooltip_pt.x;
+                state.tooltip_y = g_hovered_tooltip_pt.y;
+                state.particles = &g_particles;
+                state.elements = &elements;
+                state.scenes3d = &g_scenes3d;
+                state.time_sec = (float)g_anim_time_sec;
+                state.active_tab = current_active_tab;
+                state.active_surface_mode = active_mode;
+
+                lnx_render_software_frame(state, g_lnx.fb_buf, g_lnx.buf_w, g_lnx.buf_h);
+
+                if (g_lnx.use_shm && g_lnx.pXShmPutImage) {
+                    g_lnx.pXShmPutImage(dpy, win, g_lnx.gc, g_lnx.ximg, 0, 0, 0, 0,
+                                        (unsigned int)g_lnx.buf_w, (unsigned int)g_lnx.buf_h, 0);
+                } else if (g_lnx.pXPutImage) {
+                    g_lnx.pXPutImage(dpy, win, g_lnx.gc, g_lnx.ximg, 0, 0, 0, 0,
+                                     (unsigned int)g_lnx.buf_w, (unsigned int)g_lnx.buf_h);
+                }
+                if (g_lnx.pXFlush) g_lnx.pXFlush(dpy);
+            }
+
+            uint64_t elapsed = grass_get_ticks_ms() - last_frame_ms;
+            if (elapsed < 16) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(16 - elapsed));
+            }
+            last_frame_ms = grass_get_ticks_ms();
+        }
+
+        lnx_release_buffers();
+        if (g_lnx.pXFreeCursor) {
+            if (g_lnx.cur_arrow) { g_lnx.pXFreeCursor(dpy, g_lnx.cur_arrow); g_lnx.cur_arrow = 0; }
+            if (g_lnx.cur_hand)  { g_lnx.pXFreeCursor(dpy, g_lnx.cur_hand);  g_lnx.cur_hand = 0; }
+            if (g_lnx.cur_xterm) { g_lnx.pXFreeCursor(dpy, g_lnx.cur_xterm); g_lnx.cur_xterm = 0; }
+        }
+        if (g_lnx.gc && g_lnx.pXFreeGC) { g_lnx.pXFreeGC(dpy, g_lnx.gc); g_lnx.gc = nullptr; }
+        if (g_lnx.win && g_lnx.pXDestroyWindow) { g_lnx.pXDestroyWindow(dpy, g_lnx.win); g_lnx.win = 0; }
+        if (g_lnx.pXCloseDisplay) g_lnx.pXCloseDisplay(dpy);
+        g_lnx.dpy = nullptr;
+        g_lnx.is_open = false;
+
+        if (!pending_switch_file.empty()) {
+            string next_file = pending_switch_file;
+            return run_from_file(next_file);
+        }
+        return 0;
 #else
         GuiRenderState state;
         state.width = win_w;
@@ -4023,9 +6213,7 @@ using namespace std;
             elem->text = utf8_to_wstring(val);
             elem->template_text = elem->text;
             unpack_cached_vars(elem->text);
-            if (g_hwnd_main && IsWindow(g_hwnd_main)) {
-                InvalidateRect(g_hwnd_main, NULL, FALSE);
-            }
+            request_redraw();
         }
     }
 
@@ -4051,9 +6239,7 @@ using namespace std;
                 elem->text = utf8_to_wstring(to_string((long long)val));
                 elem->template_text = elem->text;
             }
-            if (g_hwnd_main && IsWindow(g_hwnd_main)) {
-                InvalidateRect(g_hwnd_main, NULL, FALSE);
-            }
+            request_redraw();
         }
     }
 
@@ -4071,9 +6257,7 @@ using namespace std;
                 elem->template_text = elem->text;
                 unpack_cached_vars(elem->text);
             }
-            if (g_hwnd_main && IsWindow(g_hwnd_main)) {
-                InvalidateRect(g_hwnd_main, NULL, FALSE);
-            }
+            request_redraw();
         }
     }
 
@@ -4111,9 +6295,7 @@ using namespace std;
         UIElement* elem = find_element_by_id(id);
         if (elem) {
             elem->txt_color = hex_to_rgb(hex);
-            if (g_hwnd_main && IsWindow(g_hwnd_main)) {
-                InvalidateRect(g_hwnd_main, NULL, FALSE);
-            }
+            request_redraw();
         }
     }
 
@@ -4122,9 +6304,7 @@ using namespace std;
         if (elem) {
             elem->btn_color = hex_to_rgb(hex);
             elem->has_custom_btn_color = true;
-            if (g_hwnd_main && IsWindow(g_hwnd_main)) {
-                InvalidateRect(g_hwnd_main, NULL, FALSE);
-            }
+            request_redraw();
         }
     }
 
@@ -4132,9 +6312,7 @@ using namespace std;
         UIElement* elem = find_element_by_id(id);
         if (elem) {
             elem->is_visible = visible;
-            if (g_hwnd_main && IsWindow(g_hwnd_main)) {
-                InvalidateRect(g_hwnd_main, NULL, FALSE);
-            }
+            request_redraw();
         }
     }
 
@@ -4148,9 +6326,7 @@ using namespace std;
         UIElement* elem = find_element_by_id(id);
         if (elem && elem->type == "list") {
             elem->list_items.push_back(utf8_to_wstring(text));
-            if (g_hwnd_main && IsWindow(g_hwnd_main)) {
-                InvalidateRect(g_hwnd_main, NULL, FALSE);
-            }
+            request_redraw();
         }
     }
 
@@ -4160,9 +6336,7 @@ using namespace std;
             elem->list_items.clear();
             elem->list_selected_idx = -1;
             elem->list_scroll_y = 0;
-            if (g_hwnd_main && IsWindow(g_hwnd_main)) {
-                InvalidateRect(g_hwnd_main, NULL, FALSE);
-            }
+            request_redraw();
         }
     }
 
@@ -4187,14 +6361,15 @@ using namespace std;
                 unpack_cached_vars(elem.text);
             }
         }
-        if (g_hwnd_main && IsWindow(g_hwnd_main)) {
-            InvalidateRect(g_hwnd_main, NULL, FALSE);
-        }
+        request_redraw();
     }
 
     bool is_window_active() {
 #if defined(_WIN32)
         return g_hwnd_main != NULL && IsWindow(g_hwnd_main);
+#elif defined(__linux__)
+        extern bool linux_is_window_open();
+        return linux_is_window_open();
 #else
         return false;
 #endif
@@ -4257,7 +6432,7 @@ using namespace std;
         TimerEntry te;
         te.interval_ms = interval_ms;
         te.callback_ip = callback_ip;
-        te.last_tick = GetTickCount64();
+        te.last_tick = grass_get_ticks_ms();
         g_window_timers.push_back(te);
 #if defined(_WIN32)
         if (g_hwnd_main && IsWindow(g_hwnd_main)) {
@@ -4282,7 +6457,7 @@ using namespace std;
         TimerEntry te;
         te.interval_ms = interval_ms;
         te.native_callback = fn;
-        te.last_tick = GetTickCount64();
+        te.last_tick = grass_get_ticks_ms();
         g_window_timers.push_back(te);
 #if defined(_WIN32)
         if (g_hwnd_main && IsWindow(g_hwnd_main)) {
@@ -4644,6 +6819,28 @@ using namespace std;
         }
 
         draw_tooltip_overlay(graphics, state, width, height);
+#elif defined(__linux__)
+        if (!bgra_pixels || width <= 0 || height <= 0) return;
+        if (state.elements) {
+            for (const auto& elem : *state.elements) {
+                if (!is_element_visible_in_state(elem, state.active_tab)) continue;
+                uint8_t tr = GetRValue(elem.txt_color), tg = GetGValue(elem.txt_color), tb = GetBValue(elem.txt_color);
+                uint8_t ta = (uint8_t)max(0, min(255, elem.alpha));
+                if (elem.type == "button") {
+                    lnx_draw_text(bgra_pixels, width, height, elem.text, elem.x + elem.pad, elem.y,
+                                  elem.w - elem.pad * 2, elem.h, elem.f_size, elem.font_bold, tr, tg, tb, ta, 1, 1);
+                } else if (elem.type == "label" || elem.type == "clock") {
+                    int ha = (elem.align == 1) ? 1 : ((elem.align == 3) ? 2 : 0);
+                    lnx_draw_text(bgra_pixels, width, height, elem.text, elem.x + elem.pad, elem.y,
+                                  elem.w - elem.pad * 2, elem.h, elem.f_size, elem.font_bold, tr, tg, tb, ta, ha, 1);
+                } else if (elem.type == "enter") {
+                    int padX = max(10, elem.pad);
+                    const wstring& txt = elem.text.empty() ? elem.placeholder : elem.text;
+                    lnx_draw_text(bgra_pixels, width, height, txt, elem.x + padX, elem.y,
+                                  elem.w - padX * 2, elem.h, elem.f_size, elem.font_bold, tr, tg, tb, 255, 0, 1);
+                }
+            }
+        }
 #else
         (void)state; (void)bgra_pixels; (void)width; (void)height;
 #endif
@@ -5464,6 +7661,10 @@ using namespace std;
         SelectObject(memDC, hOldBitmap);
         DeleteObject(hBitmap);
         DeleteDC(memDC);
+#elif defined(__linux__)
+        if (native_paint_ctx) {
+            lnx_render_software_frame(state, static_cast<uint32_t*>(native_paint_ctx), max(1, state.width), max(1, state.height));
+        }
 #else
         (void)native_paint_ctx;
         std::cout << "[GrassGUI]: Visual surface active in Linux console/freestanding mode: " << wstring_to_utf8(state.window_title) << "\n";
@@ -5825,6 +8026,8 @@ using namespace std;
     static void request_redraw() {
 #if defined(_WIN32)
         if (g_hwnd_main && IsWindow(g_hwnd_main)) InvalidateRect(g_hwnd_main, NULL, FALSE);
+#elif defined(__linux__)
+        g_lnx.needs_redraw = true;
 #endif
     }
 

@@ -591,7 +591,18 @@ namespace grass::codegen {
                         continue;
                     } else if (member_name == "len" || member_name == "size") {
                         last_struct_name_.clear();
-                        base = builder_.create_call("grass_array_len", ctx_.get_i64_type(), { base });
+                        ir::IRType* bt = builder_.get_function()->has_value(base) ? builder_.get_function()->get_value(base).type : nullptr;
+                        if (bt && bt->is_pointer() && bt->element_type && bt->element_type->is_i8()) {
+                            base = builder_.create_call("grass_strlen", ctx_.get_i64_type(), { base });
+                        } else {
+                            base = builder_.create_call("grass_array_len", ctx_.get_i64_type(), { base });
+                        }
+                        continue;
+                    } else if (member_name == "substr" && !args.empty()) {
+                        last_struct_name_.clear();
+                        std::vector<ir::ValueId> sub_args = { base, args[0] };
+                        sub_args.push_back(args.size() >= 2 ? args[1] : builder_.create_const_i64(-1));
+                        base = builder_.create_call("grass_substr", ctx_.get_ptr_type(ctx_.get_i8_type()), sub_args);
                         continue;
                     } else if (oop_mgr_ && !receiver_struct.empty()) {
                         const auto* cd = oop_mgr_->get_class(receiver_struct);

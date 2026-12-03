@@ -155,12 +155,6 @@ void DisassembleBytecode(const vector<uint8_t>& code, bool lang_ru) {
             case OP_LOAD_VAR:     cout << "OP_LOAD_VAR     \"" << readString() << "\"\n"; break;
             case OP_STORE_VAR:    cout << "OP_STORE_VAR    \"" << readString() << "\"\n"; break;
             case OP_DEF_VAR:      cout << "OP_DEF_VAR      \"" << readString() << "\"\n"; break;
-            case OP_CONST_CHAR: {
-                uint8_t ch = (ip < code.size()) ? code[ip++] : 0;
-                cout << "OP_CONST_CHAR   " << (int)ch << "\n";
-                break;
-            }
-            case OP_TO_CHAR:      cout << "OP_TO_CHAR\n"; break;
             case OP_POP:          cout << "OP_POP\n"; break;
             case OP_ADD:          cout << "OP_ADD\n"; break;
             case OP_SUB:          cout << "OP_SUB\n"; break;

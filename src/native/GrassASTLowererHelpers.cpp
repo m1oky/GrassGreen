@@ -224,6 +224,20 @@ namespace grass::codegen {
         return nullptr;
     }
 
+    const ASTLowerer::VarBinding* ASTLowerer::lookup_static_field(const std::string& cls_name, const std::string& field_name) const {
+        auto cit = static_fields_.find(cls_name);
+        if (cit == static_fields_.end()) return nullptr;
+        auto fit = cit->second.find(field_name);
+        return (fit != cit->second.end()) ? &fit->second : nullptr;
+    }
+
+    ASTLowerer::VarBinding* ASTLowerer::lookup_static_field_mut(const std::string& cls_name, const std::string& field_name) {
+        auto cit = static_fields_.find(cls_name);
+        if (cit == static_fields_.end()) return nullptr;
+        auto fit = cit->second.find(field_name);
+        return (fit != cit->second.end()) ? &fit->second : nullptr;
+    }
+
     ir::ValueId ASTLowerer::var_addr(const VarBinding* var) {
         if (!var) return 0;
         if (var->is_global) {

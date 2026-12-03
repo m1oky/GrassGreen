@@ -607,6 +607,7 @@ namespace grass::backend {
                                           uint32_t* out_iat_rva = nullptr,
                                           uint32_t* out_iat_size = nullptr);
         static std::vector<WinLibraryImport> get_default_windows_imports();
+        static std::string detect_dll_for_symbol(const std::string& raw_name);
 
         static uint16_t coff_machine_for_arch(TargetArch arch);
         static uint16_t coff_reloc_type(TargetArch arch, RelocType type);

@@ -144,7 +144,7 @@ namespace grass::backend {
         return true;
     }
 
-    static std::string detect_dll_for_symbol(const std::string& raw_name) {
+    std::string GrassObjWriter::detect_dll_for_symbol(const std::string& raw_name) {
         std::string s = raw_name;
         if (s.rfind("__imp_", 0) == 0) {
             s = s.substr(6);
@@ -193,14 +193,27 @@ namespace grass::backend {
         if (advapi_syms.find(s) != advapi_syms.end()) return "ADVAPI32.dll";
 
         static const std::unordered_set<std::string> crt_syms = {
-            "printf", "puts", "putchar", "scanf", "getchar",
+            "printf", "puts", "putchar", "scanf", "sscanf", "getchar",
+            "vprintf", "vfprintf", "vsprintf", "vsnprintf",
+            "fopen", "fclose", "fread", "fwrite", "fgets", "fgetc", "fputc",
+            "fseek", "ftell", "rewind", "fflush", "feof", "ferror", "perror", "strerror",
+            "remove", "rename", "tmpfile",
             "malloc", "free", "calloc", "realloc",
-            "exit", "_exit", "abort",
-            "memset", "memcpy", "memmove", "memcmp",
-            "strlen", "strcmp", "strncmp", "strcpy", "strncpy", "strcat",
+            "exit", "_exit", "abort", "atexit", "system", "getenv",
+            "memset", "memcpy", "memmove", "memcmp", "memchr",
+            "strlen", "strcmp", "strncmp", "strcpy", "strncpy", "strcat", "strncat",
+            "strchr", "strrchr", "strstr", "strpbrk", "strspn", "strcspn", "strtok",
+            "strdup", "_strdup", "_stricmp", "_strnicmp",
             "sprintf", "snprintf", "fprintf", "fputs",
-            "sin", "cos", "tan", "sqrt", "pow", "floor", "ceil", "fabs",
-            "abs", "labs", "llabs", "atoi", "atof", "atol", "strtoll", "strtoull"
+            "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
+            "sinh", "cosh", "tanh", "exp", "log", "log10", "sqrt", "pow",
+            "floor", "ceil", "fabs", "fmod", "round", "trunc",
+            "abs", "labs", "llabs", "atoi", "atof", "atol", "atoll",
+            "strtol", "strtoul", "strtod", "strtof", "strtoll", "strtoull",
+            "qsort", "bsearch", "rand", "srand", "time", "clock", "difftime",
+            "isalnum", "isalpha", "iscntrl", "isdigit", "isgraph", "islower",
+            "isprint", "ispunct", "isspace", "isupper", "isxdigit", "tolower", "toupper",
+            "_getch", "_getche", "_kbhit"
         };
         if (crt_syms.find(s) != crt_syms.end()) return "msvcrt.dll";
 
@@ -233,7 +246,10 @@ namespace grass::backend {
             "backdrop_blur", "border_radius_app",
             "obj_pos", "obj_rot", "obj_scale", "obj_color", "obj_visible",
             "cam_pos", "cam_look", "cam_fov", "light_pos", "light_color", "raycast_hit",
-            "grass_native_thread_spawn", "grass_native_thread_id"
+            "grass_native_thread_spawn", "grass_native_thread_id",
+            "grass_float_to_str", "grass_to_upper", "grass_to_lower", "grass_trim",
+            "grass_strlen", "grass_substr", "grass_str_contains", "grass_str_replace",
+            "grass_str_to_double"
         };
         if (s.rfind("g2d_", 0) == 0 || s.rfind("gfx_", 0) == 0 ||
             s.rfind("g3d_", 0) == 0 || s.rfind("phys_", 0) == 0 ||

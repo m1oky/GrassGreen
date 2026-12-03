@@ -454,20 +454,9 @@ __attribute__((constructor)) static void grass_auto_init_sig(void) {
         // Если нативный .exe импортирует GUI/Runtime функции из grassvm.dll, копируем её рядом с .exe
         bool needs_vm_dll = false;
         for (const auto& s : unit.symbols) {
-            if (s.is_external) {
-                if (s.name.rfind("gui_", 0) == 0 || s.name.rfind("g2d_", 0) == 0 ||
-                    s.name.rfind("gfx_", 0) == 0 || s.name.rfind("g3d_", 0) == 0 ||
-                    s.name.rfind("phys_", 0) == 0 || s.name.rfind("vdpp_", 0) == 0 ||
-                    s.name.rfind("grass_display_", 0) == 0 ||
-                    s.name.rfind("obj_", 0) == 0 || s.name.rfind("cam_", 0) == 0 ||
-                    s.name.rfind("light_", 0) == 0 || s.name == "raycast_hit" ||
-                    s.name == "set_text" || s.name == "get_text" ||
-                    s.name == "set_val" || s.name == "set_val_num" || s.name == "get_val" ||
-                    s.name == "surface" || s.name == "grass_float_to_str" ||
-                    s.name == "blur" || s.name == "backdrop_blur" || s.name == "border_radius_app") {
-                    needs_vm_dll = true;
-                    break;
-                }
+            if (s.is_external && backend::GrassObjWriter::detect_dll_for_symbol(s.name) == "grassvm.dll") {
+                needs_vm_dll = true;
+                break;
             }
         }
         if (needs_vm_dll) {

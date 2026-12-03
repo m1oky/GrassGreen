@@ -8,7 +8,12 @@ set -e
 echo "[GrassCompiler] Building GrassGreen v4.3.0 on Linux..."
 mkdir -p bin
 
-g++ -std=c++20 -O3 -s -static -static-libgcc -static-libstdc++ -Isrc -Iinclude \
+ARCH_FLAGS=""
+if [ "$(uname -m)" = "x86_64" ] || [ "$(uname -m)" = "amd64" ]; then
+    ARCH_FLAGS="-msse2"
+fi
+
+g++ -std=c++20 -O3 -s $ARCH_FLAGS -static -static-libgcc -static-libstdc++ -Isrc -Iinclude \
   src/cli/grassc.cpp \
   src/frontend/GrassDiagnostic.cpp \
   src/frontend/GrassLexer.cpp \
@@ -59,7 +64,7 @@ g++ -std=c++20 -O3 -s -static -static-libgcc -static-libstdc++ -Isrc -Iinclude \
   src/media/FastMath.cpp \
   src/media/GrassMath3D.cpp \
   -o bin/grassc \
-  -pthread -ldl -lGL
+  -ldl -lpthread -lGL
 
 cp bin/grassc bin/grg
 chmod +x bin/grassc bin/grg
@@ -69,7 +74,7 @@ g++ -std=c++17 -O3 -Isrc -Iinclude src/cli/gpm.cpp -o bin/gpm
 chmod +x bin/gpm
 
 echo "[GrassCompiler] Building libgrassvm shared library..."
-g++ -std=c++17 -O3 -shared -fPIC src/vm/grassvm_capi.cpp src/media/GrassDisplay.cpp -Isrc -Iinclude -o bin/libgrassvm.so
+g++ -std=c++17 -O3 $ARCH_FLAGS -shared -fPIC src/vm/grassvm_capi.cpp src/media/GrassDisplay.cpp -Isrc -Iinclude -o bin/libgrassvm.so -ldl -lpthread
 
 echo "[GrassCompiler] Build SUCCESSFUL: bin/grassc, bin/grg, bin/gpm, bin/libgrassvm.so"
 
