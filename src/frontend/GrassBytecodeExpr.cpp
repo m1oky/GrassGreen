@@ -259,8 +259,7 @@ void BytecodeCompiler::parsePrimary() {
     }
     if (peek().kind == TOK_STRING) {
         string s = advance().text;
-        emitByte(OP_CONST_STR);
-        emitString(s);
+        emitVMStringWithInterp(s);
         return;
     }
     if (match(TOK_LPAREN)) {

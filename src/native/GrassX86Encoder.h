@@ -154,6 +154,7 @@ namespace grass::backend {
         void call_label(LabelId label);
         void call_r(Reg r);
         void call_extern(const std::string& symbol);
+        void jmp_extern(const std::string& symbol);
         void jmp_label(LabelId label);
         void jmp_short_label(LabelId label);
         void jmp_r(Reg r);
@@ -318,11 +319,15 @@ namespace grass::backend {
         void vzeroupper();
 
         // External symbol relocations
+        void set_pic_mode(bool enabled) { pic_mode_ = enabled; }
+        bool pic_mode() const { return pic_mode_; }
         void lea_symbol(Reg reg, const std::string& symbol);
+        void mov_got_symbol(Reg reg, const std::string& symbol);
         void mov_symbol_addr(Reg reg, const std::string& symbol);
 
     private:
         TargetArch arch_;
+        bool pic_mode_ = false;
         std::vector<uint8_t> code_;
         std::vector<RelocEntry> relocations_;
 

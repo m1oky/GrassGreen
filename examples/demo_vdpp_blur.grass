@@ -2,16 +2,13 @@
 !vd++!
 
 int main() {
-    take clicks = 0;
-
     window {
         border-radius-app(18);
         header("glass");
-        title("GrassGreen 5.0 — !vd++!");
+        title("GrassGreen 5.1.0 — !vd++! Blur");
         size(720, 480);
         color("#0d1117");
 
-        // Hyprland-style GPU Dual Kawase Blur окна
         blur(24);
         blur-passes(4);
         blur-tint("#0d111799");
@@ -20,58 +17,63 @@ int main() {
 
         particles(32, "#22c55e", 0.9);
 
-        label "GrassGreen v5.0 — !vd++!" {
-            id(lbl_title);
-            window-ob(40, 56);
-            size(640, 34);
-            middle();
-            text-color("#4ade80");
-            font-size(22);
-            font-style("Segoe UI");
-            glow("#22c55e", 8);
-        }
+        panel(stage) {
+            size(640, 380);
+            align(center);
+            bg(#0d111700);
 
-        label "Direct3D 11 / OpenGL 3.3+ SDF + Dual Kawase Frosted Glass" {
-            window-ob(40, 92);
-            size(640, 24);
-            middle();
-            text-color("#cbd5e1");
-            font-size(13);
-        }
-        label "1 слой блюра" {
-            window-ob(40, 110);
-            size(640, 24);
-            middle();
-            text-color("#f8fafc");
-            font-size(16);
-        }
+            label "GrassGreen 5.1.0 — !vd++!" {
+                id(lbl_title);
+                window-ob(0, 12);
+                size(640, 34);
+                middle();
+                text-color("#4ade80");
+                font-size(22);
+                font-style("Segoe UI");
+                glow("#22c55e", 8);
+            }
 
-        // Вложенная карточка с локальным матовым стеклом (backdrop-blur)
-        card {
-            id(glass_card);
-            window-ob(70, 140);
-            size(580, 270);
-            border-radius(16);
-            backdrop-blur(14);
-            blur-passes(4);
-            blur-tint("#1e293b88");
-            blur-noise(0.02);
-            blur-vibrancy(1.25);
-            border(1, "#475569");
-            shadow(18, "#000000");
+            label "Dual Kawase Blur: D3D11 / OpenGL 3.3+ / Software" {
+                window-ob(0, 50);
+                size(640, 24);
+                middle();
+                text-color("#cbd5e1");
+                font-size(13);
+            }
 
-            label "2 слой блюра" {
-                id(lbl_card_head);
-                window-ob(100, 165);
-                size(520, 28);
+            label "Окно: blur 24 px, passes 4" {
+                window-ob(0, 78);
+                size(640, 24);
                 middle();
                 text-color("#f8fafc");
-                font-size(16);
+                font-size(15);
+            }
+
+            card {
+                id(glass_card);
+                window-ob(30, 118);
+                size(580, 244);
+                border-radius(16);
+                backdrop-blur(14);
+                blur-passes(4);
+                blur-tint("#1e293b88");
+                blur-noise(0.02);
+                blur-vibrancy(1.25);
+                border(1, "#475569");
+                shadow(18, "#000000");
+
+                label "Карточка: backdrop-blur 14 px" {
+                    id(lbl_card_head);
+                    window-ob(30, 24);
+                    size(520, 28);
+                    middle();
+                    text-color("#f8fafc");
+                    font-size(16);
+                }
             }
         }
     }
-            
 
-    gout << "vd++ GPU blur demo finished cleanly." << endl;
+    gout << "vd++ blur demo finished." << endl;
     return 0;
 }

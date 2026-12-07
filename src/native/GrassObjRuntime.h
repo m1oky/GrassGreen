@@ -13,6 +13,7 @@ namespace grass::backend {
         std::unordered_set<std::string>& defined_symbols;
         const std::unordered_set<std::string>& needed_symbols;
         bool& any_injected;
+        bool is_dll = false;
 
         void add_rodata_str(const std::string& sym_name, const std::string& text);
         void add_data_buffer(const std::string& sym_name, size_t size_bytes);

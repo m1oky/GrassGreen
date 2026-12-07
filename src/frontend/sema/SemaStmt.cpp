@@ -249,7 +249,8 @@ void GrassSema::checkStructDecl(const StructDeclAST* st) {
 }
 
 void GrassSema::checkClassDecl(const ClassDeclAST* cls) {
-    auto it = structs_.find(cls->name);
+    auto it = structs_.find(qualifyName(cls->name));
+    if (it == structs_.end()) it = structs_.find(cls->name);
     if (it == structs_.end()) return;
     current_struct_ = &it->second;
 
@@ -338,7 +339,7 @@ void GrassSema::checkClassDecl(const ClassDeclAST* cls) {
 
         VariableSymbol this_sym;
         this_sym.name = "this";
-        this_sym.type = SemaType::Ptr(SemaType::CustomStruct(cls->name));
+        this_sym.type = SemaType::Ptr(SemaType::CustomStruct(current_struct_->name));
         this_sym.span = m->span;
         this_sym.is_initialized = true;
         current_scope_->declareVariable(this_sym);
@@ -464,13 +465,15 @@ void GrassSema::checkVarDeclStmt(const VarDeclStmtAST* vdecl) {
     }
 
     SemaType decl_type = resolveType(vdecl->type_name, vdecl->pointer_depth, vdecl->type_ref.span.isValid() ? vdecl->type_ref.span : vdecl->span);
+    if (vdecl->type_ref.ref_kind != RefKind::None) decl_type.is_reference = true;
 
-    if (vdecl->is_extern_c) {
+    if (vdecl->is_extern_c || vdecl->is_export_c) {
         std::string g_ru, g_en;
         if (!isCABICompatibleType(decl_type, false, g_ru, g_en)) {
+            std::string abi_kind = vdecl->is_extern_c ? "extern \"C\"" : "export \"C\"";
             reportError(vdecl->span, "E220",
-                        "Несовместимость с C-ABI во внешнем символе extern \"C\" '" + vdecl->var_name + "': " + g_ru,
-                        "Внешний символ C должен иметь C-совместимый тип");
+                        "Несовместимость с C-ABI в глобальном символе " + abi_kind + " '" + vdecl->var_name + "': " + g_ru,
+                        "Экспортируемый или внешний C-символ должен иметь C-совместимый тип");
         }
     }
 
@@ -565,7 +568,10 @@ void GrassSema::checkVarDeclStmt(const VarDeclStmtAST* vdecl) {
     sym.is_const = vdecl->is_const;
     sym.is_volatile = vdecl->is_volatile || vdecl->type_ref.is_volatile;
     sym.is_extern_c = vdecl->is_extern_c;
-    sym.is_initialized = (vdecl->init_expr != nullptr || vdecl->is_direct_ctor || vdecl->is_extern_c);
+    sym.is_export_c = vdecl->is_export_c;
+    sym.is_extern_cpp = vdecl->is_extern_cpp;
+    sym.is_export_cpp = vdecl->is_export_cpp;
+    sym.is_initialized = (vdecl->init_expr != nullptr || vdecl->is_direct_ctor || vdecl->is_extern_c || vdecl->is_extern_cpp);
     vdecl->inferred_type = decl_type.toString();
     current_scope_->declareVariable(sym);
 

@@ -687,14 +687,14 @@ namespace grass::opt {
             opts.unroll_factor = 4;
             opts.enable_inlining = true;
             opts.enable_licm = true;
-            opts.enable_unrolling = true;
+            opts.enable_unrolling = false;
             opts.enable_strength_reduction = true;
         } else {
             opts.inline_threshold = 40;
             opts.unroll_factor = 4;
             opts.enable_inlining = true;
             opts.enable_licm = true;
-            opts.enable_unrolling = true;
+            opts.enable_unrolling = false;
             opts.enable_strength_reduction = true;
         }
 

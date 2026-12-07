@@ -112,8 +112,7 @@ namespace grass::codegen {
         if (peek().kind == TOK_STRING) {
             last_struct_name_.clear();
             std::string s = advance().text;
-            std::string sym = add_rodata_string(s);
-            return builder_.create_call(sym, ctx_.get_ptr_type(ctx_.get_i8_type()), {});
+            return emit_string_with_interp(s, error);
         }
 
         // Boolean literals: true / false
@@ -187,7 +186,9 @@ namespace grass::codegen {
                 }
                 consume(TOK_RPAREN, "Expected ')' closing 'new' arguments!", error);
             }
-            if (oop_mgr_ && oop_mgr_->has_class(cname)) {
+            std::string rcname = resolve_class_name(cname);
+            if (!rcname.empty() && oop_mgr_ && oop_mgr_->has_class(rcname)) {
+                cname = rcname;
                 const auto* cd = oop_mgr_->get_class(cname);
                 ir::ValueId raw_obj = mem_mgr_
                     ? mem_mgr_->emit_alloc_const(builder_, cd->total_size, cname + "_new_raw")
@@ -231,6 +232,7 @@ namespace grass::codegen {
             }
             ir::ValueId res = coerce_type(inner, tgt_t);
             if (cvol || is_volatile_ptr(inner)) mark_value_volatile(res);
+            if (is_unsigned_type_name(tn)) mark_ptr_pointee_unsigned(res);
             return res;
         }
 
@@ -411,16 +413,41 @@ namespace grass::codegen {
                     call_ret_type = ctx_.get_ptr_type();
                 }
 
-                if (oop_mgr_ && oop_mgr_->has_class(ident)) {
-                    const auto* cd = oop_mgr_->get_class(ident);
-                    ir::ValueId obj_ptr = builder_.create_alloca(cd->ir_struct_type, 1, static_cast<uint32_t>(cd->alignment), ident + "_tmp");
+                std::string resolved_ctor_cls = resolve_class_name(ident);
+                if (!resolved_ctor_cls.empty() && oop_mgr_ && oop_mgr_->has_class(resolved_ctor_cls)) {
+                    const auto* cd = oop_mgr_->get_class(resolved_ctor_cls);
+                    ir::ValueId obj_ptr = builder_.create_alloca(cd->ir_struct_type, 1, static_cast<uint32_t>(cd->alignment), resolved_ctor_cls + "_tmp");
                     emit_zero_struct(obj_ptr, cd->ir_struct_type);
                     if (cd->has_vtable) {
-                        oop_mgr_->emit_vtable_init(builder_, obj_ptr, ident);
+                        oop_mgr_->emit_vtable_init(builder_, obj_ptr, resolved_ctor_cls);
                     }
-                    emit_ctor_call(obj_ptr, ident, args);
-                    last_struct_name_ = ident;
+                    emit_ctor_call(obj_ptr, resolved_ctor_cls, args);
+                    last_struct_name_ = resolved_ctor_cls;
                     return obj_ptr;
+                }
+
+                // ClassName::static_method(args)
+                if (!module_.get_function(target_call_name)) {
+                    size_t sep = ident.rfind("::");
+                    if (sep != std::string::npos && oop_mgr_) {
+                        std::string cls_part = resolve_class_name(ident.substr(0, sep));
+                        std::string meth_part = ident.substr(sep + 2);
+                        if (!cls_part.empty()) {
+                            const auto* scd = oop_mgr_->get_class(cls_part);
+                            const auto* smd = scd ? scd->find_method(meth_part) : nullptr;
+                            if (smd && smd->is_static) {
+                                ir::ValueId res = oop_mgr_->emit_call_method(builder_, ir::kInvalidValueId, cls_part, meth_part, args);
+                                if (smd->return_type && smd->return_type->is_struct()) {
+                                    last_struct_name_ = smd->return_type->struct_name;
+                                } else if (smd->return_type && smd->return_type->is_pointer() && smd->return_type->element_type && smd->return_type->element_type->is_struct()) {
+                                    last_struct_name_ = smd->return_type->element_type->struct_name;
+                                } else {
+                                    last_struct_name_.clear();
+                                }
+                                return res;
+                            }
+                        }
+                    }
                 }
 
                 // Implicit 'this' method call inside class method: foo(args) -> this->foo(args)
@@ -668,9 +695,36 @@ namespace grass::codegen {
                 if (target_fn) {
                     call_ret_type = target_fn->return_type;
                     for (size_t i = 0; i < args.size() && i < target_fn->arguments.size(); ++i) {
-                        args[i] = coerce_type(args[i], target_fn->arguments[i].type);
+                        ir::IRType* param_t = target_fn->arguments[i].type;
+                        ir::IRType* arg_t = builder_.get_function()->has_value(args[i])
+                            ? builder_.get_function()->get_value(args[i]).type : nullptr;
+                        if ((target_fn->is_extern_cpp || target_fn->is_export_cpp) &&
+                            param_t && param_t->is_pointer() && arg_t && !arg_t->is_pointer() &&
+                            param_t->element_type && !param_t->element_type->is_void() &&
+                            !param_t->element_type->is_struct()) {
+                            ir::IRType* et = param_t->element_type;
+                            ir::ValueId ref_tmp = builder_.create_alloca(et, 1, 0, "ref_arg_tmp");
+                            ir::ValueId coerced = coerce_type(args[i], et);
+                            builder_.create_store(coerced, ref_tmp);
+                            args[i] = ref_tmp;
+                        } else {
+                            args[i] = coerce_type(args[i], param_t);
+                        }
                     }
                 } else if (std_fn) {
+                    if (ident == "set_glass" && args.size() >= 2 && args.size() < 5) {
+                        if (args.size() == 2) args.push_back(builder_.create_const_f64(-1.0));
+                        if (args.size() == 3) args.push_back(builder_.create_const_int(ctx_.get_ptr_type(), 0));
+                        if (args.size() == 4) args.push_back(builder_.create_const_f64(-1.0));
+                    } else if (ident == "set_glass_refraction" && args.size() == 2) {
+                        args.push_back(builder_.create_const_f64(-1.0));
+                    } else if (ident == "set_glass_noise" && args.size() == 2) {
+                        args.push_back(builder_.create_const_f64(1.0));
+                    } else if (ident == "set_glass_flute" && args.size() == 3) {
+                        args.push_back(builder_.create_const_f64(0.0));
+                    } else if (ident == "invalidate_mica_cache" && args.empty()) {
+                        args.push_back(builder_.create_const_int(ctx_.get_ptr_type(), 0));
+                    }
                     for (size_t i = 0; i < args.size() && i < std_fn->param_types.size(); ++i) {
                         args[i] = coerce_type(args[i], std_fn->param_types[i]);
                     }
@@ -698,9 +752,21 @@ namespace grass::codegen {
                                          ident == "grass_str_replace" || ident == "raycast_hit" ||
                                          ident == "get_text" || ident == "gui_get" ||
                                          ident == "get_selected" || ident == "vdpp_info");
-                ir::ValueId call_res = builder_.create_call(target_fn ? target_fn->name : target_call_name, call_ret_type, args);
+                std::string called_name = target_fn ? target_fn->name : target_call_name;
+                ir::ValueId call_res = builder_.create_call(called_name, call_ret_type, args);
+                if (target_fn && target_fn->cpp_lowered) {
+                    if (auto* bb = builder_.get_insert_block(); bb && !bb->instructions.empty()) {
+                        bb->instructions.back()->cpp_lowered_call = target_fn->cpp_lowered;
+                    }
+                }
                 if (force_i8_ptr_ret && call_ret_type && !call_ret_type->is_pointer()) {
                     call_res = coerce_type(call_res, ctx_.get_ptr_type(ctx_.get_i8_type()));
+                }
+                if (unsigned_ret_funcs_.count(called_name) || unsigned_ret_funcs_.count(target_call_name) || unsigned_ret_funcs_.count(ident)) {
+                    mark_val_unsigned(call_res);
+                }
+                if (unsigned_pointee_ret_funcs_.count(called_name) || unsigned_pointee_ret_funcs_.count(target_call_name) || unsigned_pointee_ret_funcs_.count(ident)) {
+                    mark_ptr_pointee_unsigned(call_res);
                 }
                 return call_res;
             }
@@ -772,6 +838,7 @@ namespace grass::codegen {
             last_struct_name_.clear();
             if (match(TOK_INC)) {
                 ir::ValueId cur = emit_load_maybe_volatile(vaddr, var->is_volatile, ident);
+                if (var->is_unsigned) mark_val_unsigned(cur);
                 ir::ValueId one = builder_.create_const_int(var->type, 1);
                 ir::ValueId next = builder_.create_add(cur, one);
                 emit_store_maybe_volatile(next, vaddr, var->is_volatile);
@@ -779,12 +846,18 @@ namespace grass::codegen {
             }
             if (match(TOK_DEC)) {
                 ir::ValueId cur = emit_load_maybe_volatile(vaddr, var->is_volatile, ident);
+                if (var->is_unsigned) mark_val_unsigned(cur);
                 ir::ValueId one = builder_.create_const_int(var->type, 1);
                 ir::ValueId next = builder_.create_sub(cur, one);
                 emit_store_maybe_volatile(next, vaddr, var->is_volatile);
                 return cur; // Postfix returns old value
             }
             ir::ValueId loaded = emit_load_maybe_volatile(vaddr, var->is_volatile, ident);
+            if (var->is_reference && var->type && var->type->is_pointer() && var->struct_type_name.empty()) {
+                loaded = emit_load_maybe_volatile(loaded, var->is_volatile, ident + "_deref");
+            }
+            if (var->is_unsigned) mark_val_unsigned(loaded);
+            if (var->is_pointee_unsigned) mark_ptr_pointee_unsigned(loaded);
             if (var->is_array && var->array_elem_type) {
                 expr_array_elem_types_[loaded] = var->array_elem_type;
                 if (!var->array_elem_struct.empty()) {

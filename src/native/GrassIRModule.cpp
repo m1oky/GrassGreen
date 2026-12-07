@@ -352,10 +352,15 @@ namespace grass::ir {
                     } else {
                         IRType* ret_val_t = get_value(inst->operands[0]).type;
                         if (return_type && ret_val_t && !return_type->equals(ret_val_t)) {
-                            error_out = "Return value type mismatch in function '" + name + "': expected " +
-                                        (return_type ? return_type->to_string() : "null") + ", got " +
-                                        (ret_val_t ? ret_val_t->to_string() : "null");
-                            return false;
+                            bool struct_ptr_match = return_type->is_struct() && ret_val_t->is_pointer() &&
+                                (!ret_val_t->element_type || ret_val_t->element_type->is_void() ||
+                                 ret_val_t->element_type->equals(return_type));
+                            if (!struct_ptr_match) {
+                                error_out = "Return value type mismatch in function '" + name + "': expected " +
+                                            (return_type ? return_type->to_string() : "null") + ", got " +
+                                            (ret_val_t ? ret_val_t->to_string() : "null");
+                                return false;
+                            }
                         }
                     }
                 }

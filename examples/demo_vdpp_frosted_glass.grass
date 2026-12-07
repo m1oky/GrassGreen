@@ -1,0 +1,254 @@
+!GrassGreen!
+!vd++!
+
+int main() {
+    take orb_x = 80;
+    take orb_y = 74;
+    take orb_vx = 4;
+    take orb_vy = 3;
+
+    take pill_x = 540;
+    take pill_vx = -3;
+
+    take heavy_blur = 36.0;
+    take light_mode = 1;
+
+    window {
+        size-top(1040, 680);
+        title("GrassGreen !vd++! — Frosted Glass");
+        bg(#090D16);
+        border-radius-app(18);
+        header("modern");
+        header-color(#0B101B);
+        header-text-color(#F8FAFC);
+
+        panel(stage) {
+            size(960, 560);
+            align(center);
+            corner-radius(24);
+            gradient(#0F172A, #1E1B4B, 135);
+            border(1, #1E293B);
+
+            // Background shapes and text rendered behind the frosted cards
+            panel(orb_magenta) {
+                window-ob(80, 74);
+                size(240, 240);
+                corner-radius(120);
+                gradient(#EC4899, #8B5CF6, 45);
+                glow(24, #EC4899);
+            }
+
+            panel(orb_cyan) {
+                window-ob(540, 114);
+                size(280, 210);
+                corner-radius(105);
+                gradient(#06B6D4, #3B82F6, 120);
+                glow(20, #22D3EE);
+            }
+
+            panel(orb_amber) {
+                window-ob(320, 294);
+                size(220, 180);
+                corner-radius(90);
+                gradient(#F59E0B, #EF4444, 60);
+            }
+
+            label(bg_headline) {
+                window-ob(40, 36);
+                size(880, 32);
+                middle();
+                name("Dual Kawase Backdrop Blur — Direct3D 11 / OpenGL / Software");
+                font-size(18);
+                text-color(#FACC15);
+            }
+
+            label(bg_pattern) {
+                window-ob(40, 224);
+                size(880, 36);
+                middle();
+                name("A B C D E F G H I J K L M N O P Q R S T U V W X Y Z 0 1 2 3 4 5 6 7 8 9");
+                font-size(20);
+                text-color(#38BDF8);
+            }
+
+            label(bg_subpattern) {
+                window-ob(40, 364);
+                size(880, 32);
+                middle();
+                name("Background geometry and text beneath frosted glass panels");
+                font-size(17);
+                text-color(#4ADE80);
+            }
+
+            // Card A: Dark Frosted (12 px blur, 14 px radius)
+            panel(glass_subtle) {
+                window-ob(32, 135);
+                size(280, 290);
+                corner-radius(14);
+                glass-preset("frosted");
+                blur-radius(12);
+                tint-color(#0F172A);
+                tint-opacity(0.46);
+                border-color(#FFFFFF);
+                border-width(1);
+                inner-highlight(0.28);
+
+                label(lbl_a_title) {
+                    window-ob(20, 22);
+                    size(240, 28);
+                    name("Dark Frosted");
+                    font-size(19);
+                    text-color(#FFFFFF);
+                }
+
+                label(lbl_a_meta) {
+                    window-ob(20, 60);
+                    size(240, 56);
+                    name("Blur: 12 px  Radius: 14 px\nTint: #0F172A (46%)");
+                    font-size(13);
+                    text-color(#CBD5E1);
+                }
+
+                button(btn_boost_subtle) {
+                    window-ob(20, 224);
+                    size(240, 42);
+                    corner-radius(10);
+                    font-size(14);
+                    name("Set Blur: 24 px");
+                    button-color(#2563EB);
+                    hover-color(#3B82F6);
+                    text-color(#FFFFFF);
+                    on_click {
+                        set_glass_blur("glass_subtle", 24.0);
+                        set_text("lbl_a_meta", "Blur: 24 px  Radius: 14 px\nTint: #0F172A (46%)");
+                    }
+                }
+            }
+
+            // Card B: Light Frosted (24 px blur, 22 px radius)
+            panel(glass_light) {
+                window-ob(340, 135);
+                size(280, 290);
+                corner-radius(22);
+                glass-preset("frosted");
+                blur-radius(24);
+                tint-color(#F8FAFC);
+                tint-opacity(0.24);
+                border-color(#FFFFFF);
+                border-width(1);
+                inner-highlight(0.45);
+
+                label(lbl_b_title) {
+                    window-ob(20, 22);
+                    size(240, 28);
+                    name("Light Frosted");
+                    font-size(19);
+                    text-color(#0F172A);
+                }
+
+                label(lbl_b_meta) {
+                    window-ob(20, 60);
+                    size(240, 56);
+                    name("Blur: 24 px  Radius: 22 px\nHighlight: 0.45  Border: 1 px");
+                    font-size(13);
+                    text-color(#1E293B);
+                }
+
+                button(btn_toggle_tint) {
+                    window-ob(20, 224);
+                    size(240, 42);
+                    corner-radius(12);
+                    font-size(14);
+                    name("Toggle Light / Dark");
+                    button-color(#0F172A);
+                    hover-color(#1E293B);
+                    text-color(#F8FAFC);
+                    on_click {
+                        if (light_mode == 1) {
+                            light_mode = 0;
+                            set_glass_tint("glass_light", "#0B1120", 0.44);
+                            set_glass_highlight("glass_light", 0.28);
+                            set_text("lbl_b_title", "Midnight Frosted");
+                        } else {
+                            light_mode = 1;
+                            set_glass_tint("glass_light", "#F8FAFC", 0.24);
+                            set_glass_highlight("glass_light", 0.45);
+                            set_text("lbl_b_title", "Light Frosted");
+                        }
+                    }
+                }
+            }
+
+            // Card C: Heavy Frosted (36 px blur, 28 px radius)
+            panel(glass_heavy) {
+                window-ob(648, 135);
+                size(280, 290);
+                corner-radius(28);
+                glass-style("frosted", 36, "#1E1B4B", 0.36, "#C7D2FE", 1, 0.36);
+
+                label(lbl_c_title) {
+                    window-ob(20, 22);
+                    size(240, 28);
+                    name("Heavy Frosted");
+                    font-size(19);
+                    text-color(#FFFFFF);
+                }
+
+                label(lbl_c_meta) {
+                    window-ob(20, 60);
+                    size(240, 56);
+                    name("Blur: {heavy_blur} px  Radius: 28 px\nPasses: 4 (Kawase)");
+                    font-size(13);
+                    text-color(#E0E7FF);
+                }
+
+                button(btn_blur_minus) {
+                    window-ob(20, 224);
+                    size(114, 42);
+                    corner-radius(12);
+                    font-size(14);
+                    name("- Blur 8px");
+                    button-color(#4F46E5);
+                    hover-color(#6366F1);
+                    text-color(#FFFFFF);
+                    on_click {
+                        heavy_blur = heavy_blur - 8.0;
+                        if (heavy_blur < 4.0) { heavy_blur = 4.0; }
+                        set_glass_blur("glass_heavy", heavy_blur);
+                        set_text("lbl_c_meta", "Blur: {heavy_blur} px  Radius: 28 px\nPasses: 4 (Kawase)");
+                    }
+                }
+
+                button(btn_blur_plus) {
+                    window-ob(146, 224);
+                    size(114, 42);
+                    corner-radius(12);
+                    font-size(14);
+                    name("+ Blur 8px");
+                    button-color(#7C3AED);
+                    hover-color(#8B5CF6);
+                    text-color(#FFFFFF);
+                    on_click {
+                        heavy_blur = heavy_blur + 8.0;
+                        if (heavy_blur > 64.0) { heavy_blur = 64.0; }
+                        set_glass_blur("glass_heavy", heavy_blur);
+                        set_text("lbl_c_meta", "Blur: {heavy_blur} px  Radius: 28 px\nPasses: 4 (Kawase)");
+                    }
+                }
+            }
+        }
+
+        every(16) {
+            orb_x = orb_x + orb_vx;
+            orb_y = orb_y + orb_vy;
+            if (orb_x > 680 || orb_x < 24) { orb_vx = -orb_vx; }
+            if (orb_y > 280 || orb_y < 40) { orb_vy = -orb_vy; }
+            set_pos("orb_magenta", orb_x, orb_y);
+
+            pill_x = pill_x + pill_vx;
+            if (pill_x > 640 || pill_x < 32) { pill_vx = -pill_vx; }
+            set_pos("orb_cyan", pill_x, 125);
+        }
+    }
+    return 0;
+}

@@ -14,7 +14,7 @@ namespace grass::codegen {
 
     class ASTLowerer {
     private:
-        const std::vector<GrassToken>& tokens_;
+        std::vector<GrassToken> tokens_;
         size_t pos_ = 0;
         ir::IRModule& module_;
         ir::IRContext& ctx_;
@@ -48,6 +48,9 @@ namespace grass::codegen {
             bool is_global = false;
             bool is_volatile = false;
             bool is_extern = false;
+            bool is_reference = false;
+            bool is_unsigned = false;
+            bool is_pointee_unsigned = false;
             std::string global_sym;
         };
         struct ScopeFrame {
@@ -116,8 +119,24 @@ namespace grass::codegen {
         int pending_gt_count_ = 0;
         std::unordered_set<std::string> extern_c_funcs_;
         std::unordered_set<std::string> export_c_funcs_;
+        bool active_extern_c_ = false;
+        bool active_export_c_ = false;
+        bool active_extern_cpp_ = false;
+        bool active_export_cpp_ = false;
+        std::unordered_map<std::string, std::string> cpp_func_aliases_;
+        std::unordered_map<std::string, std::string> cpp_class_aliases_;
         std::unordered_set<ir::ValueId> volatile_values_;
         bool last_expr_is_volatile_ = false;
+        std::unordered_set<ir::ValueId> unsigned_values_;
+        std::unordered_set<ir::ValueId> unsigned_pointee_ptrs_;
+        std::unordered_set<std::string> unsigned_ret_funcs_;
+        std::unordered_set<std::string> unsigned_pointee_ret_funcs_;
+
+        static bool is_unsigned_type_name(const std::string& tn);
+        void mark_val_unsigned(ir::ValueId vid, bool is_u = true);
+        bool is_val_unsigned(ir::ValueId vid) const;
+        void mark_ptr_pointee_unsigned(ir::ValueId vid, bool is_u = true);
+        bool is_ptr_pointee_unsigned(ir::ValueId vid) const;
 
         void mark_inst_volatile(ir::IRInst* inst);
         void mark_value_volatile(ir::ValueId vid);
@@ -127,12 +146,22 @@ namespace grass::codegen {
         ir::IRInst* emit_store_maybe_volatile(ir::ValueId val, ir::ValueId ptr, bool is_vol);
 
         std::string extract_ui_paren_args();
+        bool is_known_interp_ident(const std::string& id) const;
+        ir::ValueId emit_cstr_concat(ir::ValueId a, ir::ValueId b);
+        ir::ValueId emit_f64_to_cstr(ir::ValueId fval);
+        ir::ValueId value_to_cstr(ir::ValueId val);
+        ir::ValueId emit_token_slice_expr(std::vector<GrassToken> expr_tokens, std::string& error);
+        ir::ValueId emit_string_with_interp(const std::string& s, std::string& error);
+        bool emit_ui_wrapped_cmd(const std::string& cmd_prefix, const std::vector<GrassToken>& expr_tokens,
+                                 const std::string& cmd_suffix, std::string& error);
         bool function_has_ui_callbacks(size_t start_pos, size_t end_pos) const;
         bool lower_ui_dsl_block(bool is_window, std::string& error);
         bool lower_single_ui_directive(std::string& error);
 
         std::string current_namespace() const;
         std::string qualify_name(const std::string& name) const;
+        std::vector<cppabi::ScopeEntry> build_namespace_scopes() const;
+        std::string resolve_class_name(const std::string& name) const;
         std::string resolve_callee(const std::string& callee) const;
         const GrassToken& peek(int offset = 0) const;
         GrassToken advance();
@@ -193,9 +222,11 @@ namespace grass::codegen {
                    native::GrassNativeMemory* mem_mgr = nullptr);
         bool lower_declaration(std::string& error);
         bool lower(std::string& error);
+        void set_gui_located(bool enable) { gui_located_ = enable; }
         const std::string& last_error_file() const { return last_error_file_; }
         int last_error_line() const { return last_error_line_; }
     private:
+        bool gui_located_ = false;
         static bool is_type_or_func_keyword(const std::string& s);
         static bool is_var_keyword(const std::string& s);
         bool is_known_user_type(const std::string& name) const;
@@ -206,15 +237,23 @@ namespace grass::codegen {
                                 std::string& out_struct_name, bool& out_is_explicit_ptr,
                                 bool& out_is_volatile, bool& out_is_vec,
                                 ir::IRType*& out_vec_elem, std::string& out_vec_elem_struct,
+                                CppTypeQual* out_qual, std::string& error);
+        bool parse_ir_type_spec(ir::IRType*& out_type, std::string& out_type_name,
+                                std::string& out_struct_name, bool& out_is_explicit_ptr,
+                                bool& out_is_volatile, bool& out_is_vec,
+                                ir::IRType*& out_vec_elem, std::string& out_vec_elem_struct,
                                 std::string& error);
         ir::IRType* parse_type_name(const std::string& name);
         bool parse_enum_definition(std::string& error);
         void emit_ctor_call(ir::ValueId obj_ptr, const std::string& class_name, const std::vector<ir::ValueId>& args);
-        bool parse_struct_definition(std::string& error, bool is_packed = false);
-        bool lower_global_var_decl(bool is_extern_c, bool is_volatile, ir::IRType* dt,
+        bool parse_struct_definition(std::string& error, bool is_packed = false,
+                                     bool is_extern_cpp = false, bool is_export_cpp = false);
+        bool lower_global_var_decl(bool is_extern_c, bool is_export_c, bool is_volatile, ir::IRType* dt,
                                    const std::string& tname, const std::string& sname,
-                                   bool is_explicit_ptr, std::string& error);
-        bool parse_function(std::string& error, bool is_extern_c = false, bool is_export_c = false);
+                                   bool is_explicit_ptr, std::string& error,
+                                   bool is_extern_cpp = false, bool is_export_cpp = false);
+        bool parse_function(std::string& error, bool is_extern_c = false, bool is_export_c = false,
+                            bool is_extern_cpp = false, bool is_export_cpp = false);
         bool parse_statement(std::string& error);
         ir::ValueId parse_expression(std::string& error);
         ir::ValueId parse_assignment(std::string& error);

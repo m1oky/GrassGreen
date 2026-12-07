@@ -450,14 +450,25 @@ SemaType GrassSema::checkCallExpr(const CallExprAST* call) {
                 for (const auto& a : call->args) checkExpr(a.get());
             }
             return SemaType::CustomStruct(st_ctor->name);
+        } else if (size_t col = call->callee.rfind("::"); col != std::string::npos) {
+            std::string cls_part = call->callee.substr(0, col);
+            std::string meth_part = call->callee.substr(col + 2);
+            if (const StructSymbol* st = findStruct(cls_part)) {
+                auto mit = st->methods.find(meth_part);
+                if (mit != st->methods.end()) {
+                    func = &mit->second;
+                }
+            }
         }
-        reportError(call->span, "E205",
-                    tr("вызов необъявленной функции '" + call->callee + "'",
-                       "Call to undeclared function '" + call->callee + "'."),
-                    hintWithTypo(call->callee, collectCallableCandidates(),
-                                 "Проверьте написание имени или объявите функцию до вызова",
-                                 "Check spelling or declare function before calling"));
-        return SemaType::Unknown();
+        if (!func) {
+            reportError(call->span, "E205",
+                        tr("вызов необъявленной функции '" + call->callee + "'",
+                           "Call to undeclared function '" + call->callee + "'."),
+                        hintWithTypo(call->callee, collectCallableCandidates(),
+                                     "Проверьте написание имени или объявите функцию до вызова",
+                                     "Check spelling or declare function before calling"));
+            return SemaType::Unknown();
+        }
     }
 
     // Argument count check

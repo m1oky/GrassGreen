@@ -13,7 +13,7 @@ if [ "$(uname -m)" = "x86_64" ] || [ "$(uname -m)" = "amd64" ]; then
     ARCH_FLAGS="-msse2"
 fi
 
-g++ -std=c++20 -O3 -s $ARCH_FLAGS -static -static-libgcc -static-libstdc++ -Isrc -Iinclude \
+g++ -std=c++20 -O3 -s $ARCH_FLAGS -static -static-libgcc -static-libstdc++ -Isrc -Iinclude -Ithird_party/cppabi-kit/include \
   src/cli/grassc.cpp \
   src/frontend/GrassDiagnostic.cpp \
   src/frontend/GrassLexer.cpp \
@@ -31,6 +31,11 @@ g++ -std=c++20 -O3 -s $ARCH_FLAGS -static -static-libgcc -static-libstdc++ -Isrc
   src/native/GrassX86Encoder.cpp \
   src/native/GrassObjWriter.cpp \
   src/native/GrassElfWriter.cpp \
+  third_party/cppabi-kit/src/calling_conv.cpp \
+  third_party/cppabi-kit/src/itanium_mangler.cpp \
+  third_party/cppabi-kit/src/layout.cpp \
+  third_party/cppabi-kit/src/msvc_mangler.cpp \
+  src/native/cpp_abi_bridge.cpp \
   src/vm/GrassOptimizer.cpp \
   src/vm/GrassJIT.cpp \
   src/vm/GrassMemory.cpp \

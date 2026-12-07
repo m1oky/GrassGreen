@@ -941,6 +941,9 @@ bool GrassVM::callBuiltinMedia(const std::string& fn, uint8_t argc, std::vector<
                     else if (fn == "vdpp_info") {
                         push(GrassValue::Str(GrassGUI::get_active_renderer_name()));
                     }
+                    else if (fn == "load_font" && argc >= 2) {
+                        push(GrassValue::Bool(GrassGUI::load_font(args[0].toString(), args[1].toString())));
+                    }
                     else if (fn == "blur" && argc >= 1) {
                         GrassGUI::set_window_blur((float)args[0].toNumber());
                         push(GrassValue::Num(1.0));
@@ -999,6 +1002,81 @@ bool GrassVM::callBuiltinMedia(const std::string& fn, uint8_t argc, std::vector<
                     }
                     else if (fn == "set_bg" && argc >= 2) {
                         GrassGUI::set_bg(args[0].toString(), args[1].toString());
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "set_pos" && argc >= 3) {
+                        GrassGUI::set_pos(args[0].toString(), (int)args[1].toNumber(), (int)args[2].toNumber());
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "set_size" && argc >= 3) {
+                        GrassGUI::set_size(args[0].toString(), (int)args[1].toNumber(), (int)args[2].toNumber());
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "set_glass" && argc >= 2) {
+                        std::string id = args[0].toString();
+                        GlassPreset gp = GrassGUI::parse_glass_preset(args[1].toString());
+                        GrassGUI::set_element_glass_preset(id, gp);
+                        if (argc >= 3 && args[2].toNumber() >= 0.0) GrassGUI::set_element_glass_blur(id, (float)args[2].toNumber());
+                        if (argc >= 4 && !args[3].toString().empty()) {
+                            float op = (argc >= 5) ? (float)args[4].toNumber() : -1.0f;
+                            GrassGUI::set_element_glass_tint(id, args[3].toString(), op);
+                        }
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "set_glass_style" && argc >= 8) {
+                        std::string id = args[0].toString();
+                        GrassGUI::set_element_glass_preset(id, GrassGUI::parse_glass_preset(args[1].toString()));
+                        GrassGUI::set_element_glass_blur(id, (float)args[2].toNumber());
+                        GrassGUI::set_element_glass_tint(id, args[3].toString(), (float)args[4].toNumber());
+                        GrassGUI::set_element_glass_border(id, args[5].toString(), (float)args[6].toNumber());
+                        GrassGUI::set_element_glass_highlight(id, (float)args[7].toNumber());
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "set_glass_blur" && argc >= 2) {
+                        GrassGUI::set_element_glass_blur(args[0].toString(), (float)args[1].toNumber());
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "set_glass_tint" && argc >= 3) {
+                        GrassGUI::set_element_glass_tint(args[0].toString(), args[1].toString(), (float)args[2].toNumber());
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "set_glass_border" && argc >= 3) {
+                        GrassGUI::set_element_glass_border(args[0].toString(), args[1].toString(), (float)args[2].toNumber());
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "set_glass_highlight" && argc >= 2) {
+                        GrassGUI::set_element_glass_highlight(args[0].toString(), (float)args[1].toNumber());
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "set_glass_noise" && argc >= 2) {
+                        float sc = (argc >= 3) ? (float)args[2].toNumber() : 1.0f;
+                        GrassGUI::set_element_glass_noise(args[0].toString(), (float)args[1].toNumber(), sc);
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "set_glass_luminosity" && argc >= 2) {
+                        GrassGUI::set_element_glass_luminosity(args[0].toString(), (float)args[1].toNumber());
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "set_glass_refraction" && argc >= 2) {
+                        float edge = (argc >= 3) ? (float)args[2].toNumber() : -1.0f;
+                        GrassGUI::set_element_glass_refraction(args[0].toString(), (float)args[1].toNumber(), edge);
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "set_glass_dispersion" && argc >= 2) {
+                        GrassGUI::set_element_glass_dispersion(args[0].toString(), (float)args[1].toNumber());
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "set_glass_specular" && argc >= 2) {
+                        GrassGUI::set_element_glass_specular(args[0].toString(), (float)args[1].toNumber());
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "set_glass_flute" && argc >= 3) {
+                        float ang = (argc >= 4) ? (float)args[3].toNumber() : 0.0f;
+                        GrassGUI::set_element_glass_flute(args[0].toString(), (float)args[1].toNumber(), (float)args[2].toNumber(), ang);
+                        push(GrassValue::Num(1.0));
+                    }
+                    else if (fn == "invalidate_mica_cache") {
+                        GrassGUI::invalidate_mica_cache(argc >= 1 ? args[0].toString() : "");
                         push(GrassValue::Num(1.0));
                     }
                     else if (fn == "set_visible" && argc >= 2) {

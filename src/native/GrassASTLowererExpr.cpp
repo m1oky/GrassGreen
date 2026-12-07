@@ -492,7 +492,7 @@ namespace grass::codegen {
                     }
                 }
                 ir::IRType* rhs_t = builder_.get_function()->get_value(rhs).type;
-                if (var->type && var->type->is_struct() && rhs_t && rhs_t->is_pointer()) {
+                if (var->type && var->type->is_struct() && rhs_t && (rhs_t->is_pointer() || rhs_t->is_struct())) {
                     emit_copy_struct(vaddr, rhs, var->type);
                 } else {
                     rhs = coerce_type(rhs, var->type);

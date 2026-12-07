@@ -1,11 +1,13 @@
-# Systems Programming Stack in GrassGreen v5.0 (`system_stack.md`)
+# Systems Programming Stack in GrassGreen v5.1.0 (`system_stack.md`)
 
-Starting with **v5.0**, GrassGreen provides a complete low-level systems programming stack for building operating systems, hardware drivers, and hybrid kernel modules alongside C and NASM:
+Starting with **v5.0–v5.1.0**, GrassGreen provides a low-level systems programming stack for operating systems, hardware drivers, hybrid kernel modules, and native C/C++ shared libraries:
 
-- Direct C/C++/NASM binary interoperability (`extern "C"` and `export "C"`).
+- Direct C/C++/NASM binary interoperability (`extern "C"` / `export "C"` and `extern "C++"` / `export "C++"`).
+- C++ ABI modes (`--cpp-abi <msvc|mingw|itanium>`) for class layout, vtables, name mangling, and `sret` lowering.
+- Shared library compilation (`--shared`, `--dll`, `--so`) for PE32+ `.dll` and ELF64 `.so`.
 - Exact binary memory layout control (`packed struct`, fixed-width integers, typed `ptr<T>`, `usize`, `volatile`).
-- Inline assembly (`asm { ... }`) and a full suite of x86-64 CPU/I/O intrinsics (`!baremetal!` / `!asm!`).
-- Direct emission of COFF Win64 (`.obj`) and ELF SysV64 (`.o`) object files with overridable `weak` kernel hooks for linking with C/C++/LD/GCC/Clang.
+- Inline assembly (`asm { ... }`) and x86-64 CPU/I/O intrinsics (`!baremetal!` / `!asm!`).
+- Direct emission of COFF Win64 (`.obj`) and ELF SysV64 (`.o`) object files with overridable `weak` kernel hooks.
 
 ---
 
@@ -37,6 +39,37 @@ export "C" u64 kernel_main(u64 fake_mmio_addr, u64 do_ports) {
     // Entry point callable directly from C or assembly bootloader
     return 0;
 }
+```
+
+### C++ ABI Interop (`extern "C++"` & `export "C++"`)
+
+GrassGreen v5.1.0 supports C++ ABI name mangling, namespaces, references, virtual tables, and `sret` calling conventions via `--cpp-abi <msvc|mingw|itanium>` and `--shared` (`--dll` / `--so`):
+
+```grass
+extern "C++" {
+    namespace Engine::Audio {
+        int mix_values(const int& a, int& b, int&& out_val);
+        class Synth {
+        public:
+            Synth(int sr);
+            virtual ~Synth();
+            virtual int eval(int x) const;
+        };
+    }
+}
+
+export "C++" {
+    namespace Engine::Math {
+        int add_ref(const int& a, int b) {
+            return a + b;
+        }
+    }
+}
+```
+
+```bash
+grg --native --shared --cpp-abi mingw lib.grass -o lib.dll
+grg --native --so --target=linux --cpp-abi itanium lib.grass -o lib.so
 ```
 
 ---

@@ -462,8 +462,12 @@ void GrassSema::pass1_registerDeclarations(const ProgramAST& program) {
             sym.name = qname;
             sym.span = st->span;
             sym.is_packed = st->is_packed;
+            sym.is_extern_cpp = st->is_extern_cpp;
+            sym.is_export_cpp = st->is_export_cpp;
             for (const auto& f : st->fields) {
-                sym.fields[f.name] = resolveType(f.type_name, f.pointer_depth, f.span);
+                SemaType ft = resolveType(f.type_name, f.pointer_depth, f.span);
+                if (f.type_ref.ref_kind != RefKind::None) ft.is_reference = true;
+                sym.fields[f.name] = ft;
                 sym.field_access[f.name] = f.access;
                 sym.field_order.push_back(f.name);
             }
@@ -473,13 +477,19 @@ void GrassSema::pass1_registerDeclarations(const ProgramAST& program) {
                 msym.return_type = (m->is_destructor || m->is_constructor)
                     ? SemaType::Void()
                     : resolveType(m->return_type, m->return_pointer_depth, m->span);
+                if (m->return_type_ref.ref_kind != RefKind::None) msym.return_type.is_reference = true;
                 msym.span = m->span;
                 msym.is_method = true;
                 msym.is_destructor = m->is_destructor;
+                msym.is_const_method = m->is_const_method;
+                msym.is_extern_cpp = m->is_extern_cpp || st->is_extern_cpp;
+                msym.is_export_cpp = m->is_export_cpp || st->is_export_cpp;
                 msym.struct_name = qname;
                 msym.has_body = (m->body != nullptr);
                 for (const auto& p : m->params) {
-                    msym.params.emplace_back(p.name, resolveType(p.type_name, p.pointer_depth, p.span));
+                    SemaType pt = resolveType(p.type_name, p.pointer_depth, p.span);
+                    if (p.type_ref.ref_kind != RefKind::None) pt.is_reference = true;
+                    msym.params.emplace_back(p.name, pt);
                 }
                 if (m->is_destructor) {
                     sym.has_explicit_destructor = true;
@@ -503,8 +513,12 @@ void GrassSema::pass1_registerDeclarations(const ProgramAST& program) {
             sym.name = qname;
             sym.span = cls->span;
             sym.base_class = cls->base_class;
+            sym.is_extern_cpp = cls->is_extern_cpp;
+            sym.is_export_cpp = cls->is_export_cpp;
             for (const auto& f : cls->fields) {
-                sym.fields[f.name] = resolveType(f.type_name, f.pointer_depth, f.span);
+                SemaType ft = resolveType(f.type_name, f.pointer_depth, f.span);
+                if (f.type_ref.ref_kind != RefKind::None) ft.is_reference = true;
+                sym.fields[f.name] = ft;
                 sym.field_access[f.name] = f.access;
                 sym.field_order.push_back(f.name);
             }
@@ -514,13 +528,19 @@ void GrassSema::pass1_registerDeclarations(const ProgramAST& program) {
                 msym.return_type = (m->is_destructor || m->is_constructor)
                     ? SemaType::Void()
                     : resolveType(m->return_type, m->return_pointer_depth, m->span);
+                if (m->return_type_ref.ref_kind != RefKind::None) msym.return_type.is_reference = true;
                 msym.span = m->span;
                 msym.is_method = true;
                 msym.is_destructor = m->is_destructor;
+                msym.is_const_method = m->is_const_method;
+                msym.is_extern_cpp = m->is_extern_cpp || cls->is_extern_cpp;
+                msym.is_export_cpp = m->is_export_cpp || cls->is_export_cpp;
                 msym.struct_name = qname;
                 msym.has_body = (m->body != nullptr);
                 for (const auto& p : m->params) {
-                    msym.params.emplace_back(p.name, resolveType(p.type_name, p.pointer_depth, p.span));
+                    SemaType pt = resolveType(p.type_name, p.pointer_depth, p.span);
+                    if (p.type_ref.ref_kind != RefKind::None) pt.is_reference = true;
+                    msym.params.emplace_back(p.name, pt);
                 }
                 if (m->is_destructor) {
                     sym.has_explicit_destructor = true;
@@ -543,13 +563,19 @@ void GrassSema::pass1_registerDeclarations(const ProgramAST& program) {
             FunctionSymbol sym;
             sym.name = qname;
             sym.return_type = resolveType(fn->return_type, fn->return_pointer_depth, fn->span);
+            if (fn->return_type_ref.ref_kind != RefKind::None) sym.return_type.is_reference = true;
             sym.span = fn->span;
             sym.has_body = (fn->body != nullptr);
             sym.is_extern_c = fn->is_extern_c;
             sym.is_export_c = fn->is_export_c;
+            sym.is_extern_cpp = fn->is_extern_cpp;
+            sym.is_export_cpp = fn->is_export_cpp;
+            sym.is_const_method = fn->is_const_method;
             sym.is_variadic = fn->is_variadic;
             for (const auto& p : fn->params) {
-                sym.params.emplace_back(p.name, resolveType(p.type_name, p.pointer_depth, p.span));
+                SemaType pt = resolveType(p.type_name, p.pointer_depth, p.span);
+                if (p.type_ref.ref_kind != RefKind::None) pt.is_reference = true;
+                sym.params.emplace_back(p.name, pt);
             }
             functions_[qname] = sym;
             if (qname != mname) functions_[mname] = sym;

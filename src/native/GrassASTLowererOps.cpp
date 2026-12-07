@@ -49,7 +49,10 @@ namespace grass::codegen {
         while (match(TOK_PIPE)) {
             ir::ValueId rhs = parse_bitwise_xor(error);
             if (!rhs) return 0;
+            bool is_u = is_val_unsigned(lhs) || is_val_unsigned(rhs);
+            match_types(lhs, rhs);
             lhs = builder_.create_or(lhs, rhs);
+            if (is_u) mark_val_unsigned(lhs);
         }
         return lhs;
     }
@@ -61,7 +64,10 @@ namespace grass::codegen {
         while (match(TOK_CARET)) {
             ir::ValueId rhs = parse_bitwise_and(error);
             if (!rhs) return 0;
+            bool is_u = is_val_unsigned(lhs) || is_val_unsigned(rhs);
+            match_types(lhs, rhs);
             lhs = builder_.create_xor(lhs, rhs);
+            if (is_u) mark_val_unsigned(lhs);
         }
         return lhs;
     }
@@ -73,7 +79,10 @@ namespace grass::codegen {
         while (match(TOK_AMP)) {
             ir::ValueId rhs = parse_equality(error);
             if (!rhs) return 0;
+            bool is_u = is_val_unsigned(lhs) || is_val_unsigned(rhs);
+            match_types(lhs, rhs);
             lhs = builder_.create_and(lhs, rhs);
+            if (is_u) mark_val_unsigned(lhs);
         }
         return lhs;
     }
@@ -117,10 +126,8 @@ namespace grass::codegen {
                 builder_.create_branch(any_null, merge_bb, do_cmp_bb);
 
                 builder_.set_insert_point(do_cmp_bb);
-                bool is_win = (module_.abi == backend::TargetABI::Win64 || module_.abi == backend::TargetABI::Cdecl32);
-                const char* fn_cmp = is_win ? "lstrcmpA" : "strcmp";
-                ir::ValueId cmp_val = coerce_type(builder_.create_call(fn_cmp, i32_t, { s1, s2 }), i32_t);
-                ir::ValueId eq_zero = builder_.create_icmp_eq(cmp_val, builder_.create_const_i32(0));
+                ir::ValueId eq_val = builder_.create_call("grass_str_eq", i64_t, { s1, s2 });
+                ir::ValueId eq_zero = builder_.create_icmp_ne(eq_val, builder_.create_const_i64(0));
                 ir::BasicBlock* cmp_end_bb = builder_.get_insert_block();
                 builder_.create_jump(merge_bb);
 
@@ -167,10 +174,12 @@ namespace grass::codegen {
             if (!rhs) return 0;
             ir::IRType* t1 = builder_.get_function()->has_value(lhs) ? builder_.get_function()->get_value(lhs).type : nullptr;
             ir::IRType* t2 = builder_.get_function()->has_value(rhs) ? builder_.get_function()->get_value(rhs).type : nullptr;
+            bool is_u = is_val_unsigned(lhs) || is_val_unsigned(rhs);
             if (t1 && t2 && ((t1->is_pointer() && t2->is_integer()) || (t1->is_integer() && t2->is_pointer()))) {
                 ir::IRType* i64_t = ctx_.get_i64_type();
                 lhs = coerce_type(lhs, i64_t);
                 rhs = coerce_type(rhs, i64_t);
+                is_u = true;
             } else {
                 match_types(lhs, rhs);
             }
@@ -180,6 +189,11 @@ namespace grass::codegen {
                 else if (op == TOK_LTE) lhs = builder_.create_fcmp(ir::FCmpCond::OLE, lhs, rhs);
                 else if (op == TOK_GT) lhs = builder_.create_fcmp(ir::FCmpCond::OGT, lhs, rhs);
                 else if (op == TOK_GTE) lhs = builder_.create_fcmp(ir::FCmpCond::OGE, lhs, rhs);
+            } else if (is_u) {
+                if (op == TOK_LT) lhs = builder_.create_icmp_ult(lhs, rhs);
+                else if (op == TOK_LTE) lhs = builder_.create_icmp(ir::ICmpCond::ULE, lhs, rhs);
+                else if (op == TOK_GT) lhs = builder_.create_icmp_ugt(lhs, rhs);
+                else if (op == TOK_GTE) lhs = builder_.create_icmp(ir::ICmpCond::UGE, lhs, rhs);
             } else {
                 if (op == TOK_LT) lhs = builder_.create_icmp_slt(lhs, rhs);
                 else if (op == TOK_LTE) lhs = builder_.create_icmp_sle(lhs, rhs);
@@ -199,9 +213,11 @@ namespace grass::codegen {
                 GrassTokenKind op = advance().kind;
                 ir::ValueId rhs = parse_additive(error);
                 if (!error.empty()) return 0;
+                bool is_u = is_val_unsigned(lhs);
                 match_types(lhs, rhs);
                 if (op == TOK_SHL) lhs = builder_.create_shl(lhs, rhs);
-                else lhs = builder_.create_ashr(lhs, rhs);
+                else lhs = is_u ? builder_.create_lshr(lhs, rhs) : builder_.create_ashr(lhs, rhs);
+                if (is_u) mark_val_unsigned(lhs);
             }
         }
         return lhs;
@@ -259,6 +275,7 @@ namespace grass::codegen {
                     : builder_.create_sub(ptr_i64, scaled_rhs);
                 ir::ValueId new_ptr = builder_.create_inttoptr(res_i64, lt);
                 propagate_volatile_ptr(new_ptr, lhs);
+                if (is_ptr_pointee_unsigned(lhs)) mark_ptr_pointee_unsigned(new_ptr);
                 lhs = new_ptr;
                 continue;
             }
@@ -279,6 +296,7 @@ namespace grass::codegen {
                 ir::ValueId res_i64 = builder_.create_add(scaled_lhs, ptr_i64);
                 ir::ValueId new_ptr = builder_.create_inttoptr(res_i64, rt);
                 propagate_volatile_ptr(new_ptr, rhs);
+                if (is_ptr_pointee_unsigned(rhs)) mark_ptr_pointee_unsigned(new_ptr);
                 lhs = new_ptr;
                 continue;
             }
@@ -302,6 +320,7 @@ namespace grass::codegen {
                 continue;
             }
 
+            bool is_u = is_val_unsigned(lhs) || is_val_unsigned(rhs);
             match_types(lhs, rhs);
             lt = builder_.get_function()->get_value(lhs).type;
             if (lt && lt->is_floating_point()) {
@@ -310,6 +329,7 @@ namespace grass::codegen {
             } else {
                 if (op == TOK_PLUS) lhs = builder_.create_add(lhs, rhs);
                 else lhs = builder_.create_sub(lhs, rhs);
+                if (is_u) mark_val_unsigned(lhs);
             }
         }
         return lhs;
@@ -323,6 +343,7 @@ namespace grass::codegen {
             GrassTokenKind op = advance().kind;
             ir::ValueId rhs = parse_unary(error);
             if (!rhs) return 0;
+            bool is_u = is_val_unsigned(lhs) || is_val_unsigned(rhs);
             match_types(lhs, rhs);
             ir::IRType* lt = builder_.get_function()->get_value(lhs).type;
             if (lt && lt->is_floating_point()) {
@@ -331,8 +352,9 @@ namespace grass::codegen {
                 else lhs = builder_.create_srem(lhs, rhs);
             } else {
                 if (op == TOK_STAR) lhs = builder_.create_mul(lhs, rhs);
-                else if (op == TOK_SLASH) lhs = builder_.create_sdiv(lhs, rhs);
-                else if (op == TOK_MOD) lhs = builder_.create_srem(lhs, rhs);
+                else if (op == TOK_SLASH) lhs = is_u ? builder_.create_udiv(lhs, rhs) : builder_.create_sdiv(lhs, rhs);
+                else if (op == TOK_MOD) lhs = is_u ? builder_.create_urem(lhs, rhs) : builder_.create_srem(lhs, rhs);
+                if (is_u) mark_val_unsigned(lhs);
             }
         }
         return lhs;
@@ -429,10 +451,12 @@ namespace grass::codegen {
                 last_struct_name_ = pt->element_type->element_type->struct_name;
             }
             bool pvol = is_volatile_ptr(ptr_val);
+            bool pt_u = is_ptr_pointee_unsigned(ptr_val) || (pt && pt->is_pointer() && pt->element_type && pt->element_type->is_i8());
             ir::ValueId loaded = emit_load_maybe_volatile(ptr_val, pvol, "deref");
             if (pvol && pt && pt->is_pointer() && pt->element_type && pt->element_type->is_pointer()) {
                 mark_value_volatile(loaded);
             }
+            if (pt_u) mark_val_unsigned(loaded);
             return loaded;
         }
 
@@ -460,6 +484,11 @@ namespace grass::codegen {
                     }
                     ir::ValueId res = coerce_type(val, tgt_t);
                     if (cvol || is_volatile_ptr(val)) mark_value_volatile(res);
+                    if (eptr || (tgt_t && tgt_t->is_pointer())) {
+                        mark_ptr_pointee_unsigned(res, is_unsigned_type_name(tn));
+                    } else {
+                        mark_val_unsigned(res, is_unsigned_type_name(tn));
+                    }
                     return res;
                 }
             }
@@ -660,6 +689,11 @@ namespace grass::codegen {
                 if (!parse_ir_type_spec(tgt_t, tn, sn, eptr, cvol, ivec, ve, ves, error)) return 0;
                 ir::ValueId cast_res = coerce_type(base, tgt_t);
                 if (cvol || is_volatile_ptr(base)) mark_value_volatile(cast_res);
+                if (eptr || (tgt_t && tgt_t->is_pointer())) {
+                    mark_ptr_pointee_unsigned(cast_res, is_unsigned_type_name(tn));
+                } else {
+                    mark_val_unsigned(cast_res, is_unsigned_type_name(tn));
+                }
                 base = cast_res;
                 continue;
             }
@@ -702,7 +736,9 @@ namespace grass::codegen {
                         base = emit_load_maybe_volatile(elem_ptr, pvol, "ptr_idx_val");
                     } else {
                         last_struct_name_.clear();
+                        bool base_u = is_ptr_pointee_unsigned(base) || (elem_t && elem_t->is_i8());
                         base = emit_load_maybe_volatile(elem_ptr, pvol, "ptr_idx_val");
+                        if (base_u) mark_val_unsigned(base);
                     }
                 } else {
                     ir::ValueId idx64 = coerce_type(idx, ctx_.get_i64_type());

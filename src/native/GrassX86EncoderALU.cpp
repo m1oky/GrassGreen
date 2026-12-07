@@ -95,7 +95,19 @@ namespace grass::backend {
         re.section = SectionKind::Text;
         re.offset = code_.size();
         re.symbol_name = symbol;
-        re.type = RelocType::Rel32;
+        re.type = (pic_mode_ && arch_ == TargetArch::X86_64) ? RelocType::Plt32 : RelocType::Rel32;
+        re.addend = -4;
+        relocations_.push_back(re);
+        emit_u32(0);
+    }
+
+    void GrassX86Encoder::jmp_extern(const std::string& symbol) {
+        emit_u8(0xE9);
+        RelocEntry re;
+        re.section = SectionKind::Text;
+        re.offset = code_.size();
+        re.symbol_name = symbol;
+        re.type = (pic_mode_ && arch_ == TargetArch::X86_64) ? RelocType::Plt32 : RelocType::Rel32;
         re.addend = -4;
         relocations_.push_back(re);
         emit_u32(0);

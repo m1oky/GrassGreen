@@ -1,8 +1,8 @@
-# Библиотека `!interface!` — Универсальный реактивный GUI (VD+ / VD++ Engine, v5.0)
+# Библиотека `!interface!` — Векторный GUI-движок (VD+ / !vd++!, v5.1.0)
 
-> **Статус:** Графический стек GrassGreen v5.0 (`!interface!`, `!vd!`, `!vd+!`, `!vd++!`)  
-> **Назначение:** Создание высокопроизводительных, красивых и реактивных графических приложений, системных мониторов (Диспетчер задач), синтезаторов звука, IDE и визуальных оболочек операционной системы без внешних зависимостей.  
-> **Стиль:** Графика уровня современного CSS (Tailwind/Figma): субпиксельное сглаживание углов, линейные градиенты, многослойные тени (Box Shadow), эффект матового стекла (`blur` / `backdrop_blur` / Aero/Mica), неоновое свечение (Glow), векторная отрисовка SVG, поддержка видео, плавающий Tooltip, кастомные курсоры, настраиваемая шапка окна и 2.5D/3D-объекты сцены.  
+> **Статус:** Графический стек GrassGreen v5.1.0 (`!interface!`, `!vd!`, `!vd+!`, `!vd++!`)  
+> **Бэкенды:** Direct3D 11 + DirectComposition (Windows), OpenGL 3.3+ (Linux), Software FB (Freestanding / Headless)  
+> **Возможности:** Скруглённые SDF-примитивы, линейные градиенты, тени, 11 стеклянных материалов, кастомные SFNT-шрифты, 2.5D-панели, 3D-сцены (`scene3d`), вкладки, таймеры `every(ms)`, привязка звука `!audio!` и визуальный редактор `--gui-located`.  
 > **Примечание:** Для прямого попиксельного вывода и захвата экрана (DXGI / X11 MIT-SHM / LFB) используйте библиотеку [`!display!`](display.md).
 
 ---
@@ -169,8 +169,41 @@ window {
 - `tooltip("Текст")` — всплывающая подсказка при наведении курсора мыши.
 - `cursor("pointer" | "text" | "default" | "none")` — смена системного курсора мыши при наведении.
 - `disabled(true | false)` — блокировка элемента.
-- `auto_size_display()`, `border-radius-app(r)`, `header("emerald" | "native" | "glass" | "modern" | "none")`, `fullscreen()`, `surface("freestanding")`.
-- Эффекты стекла и размытия (`!vd++!`): `blur(radius)`, `backdrop_blur(radius)`, `blur_passes(n)`, `blur_noise(val)`, `blur_vibrancy(val)`, `blur_tint(hex)`.
+- `auto_size_display()`, `border-radius-app(r)`, `header("emerald" | "native" | "glass" | "modern" | "dots" | "none")`, `fullscreen()`, `surface("freestanding")`.
+- Эффекты стекла и размытия (`!vd++!`): `blur(radius)`, `backdrop-blur(radius)`, `blur-passes(n)`, `blur-noise(val)`, `blur-vibrancy(val)`, `blur-tint(hex)`.
+- **Центрирование и адаптивный ресайз:** `align(center)` (`center-x`, `center-y`, `middle`, `left`, `right`). Корневые контейнеры с `align(center)` при изменении размера окна центрируются по клиентской области `(win_w - w) / 2, (win_h - h) / 2`, а дочерние элементы масштабируются пропорционально.
+
+### Кастомные шрифты (`load_font` и `font-file`)
+
+- `load_font(alias_name, file_path)` — загружает `.ttf`, `.otf` или `.ttc` под псевдонимом `alias_name` для использования через `font("alias_name")` или `font-style("alias_name")`.
+- `font-file("path/to/font.ttf")` — загружает и применяет SFNT-шрифт напрямую к окну или виджету. Поиск пути выполняется относительно рабочей директории, каталога `.grass`-скрипта или каталога исполняемого файла.
+
+### 11 стеклянных материалов (`!vd++!`)
+
+| Материал | Пресет | Директивы DSL и параметры |
+| :--- | :--- | :--- |
+| **Frosted** | `"frosted"` | `blur-radius`, `tint-color`, `tint-opacity`, `border-color`, `border-width`, `inner-highlight` |
+| **Acrylic** | `"acrylic"` | `blur-radius`, `glass-noise(intensity, scale)`, `luminosity-opacity(val)`, `tint-color`, `tint-opacity` |
+| **Mica** | `"mica"` (`mica;`) | Кэшированная подложка (`blur` 40 px, `luminosity` 0.55); обновление через `invalidate_mica_cache(id)` |
+| **Smoked** | `"smoked"` (`smoked;`) | Плотное размытие (6 px), тёмный тинт `#090D12` @ `0.62`, `glass-specular`, фаска 1 px |
+| **Liquid** | `"liquid"` (`liquid;`) | `glass-refraction(strength, edge_px)`, `glass-dispersion(val)`, `glass-specular(val)` |
+| **Fluted** | `"fluted"` (`fluted;`) | `flute-frequency(n)`, `flute-amplitude(val)`, `flute-angle(rad)`, `glass-specular` |
+| **Prism** | `"prism"` (`prism;`) | `glass-refraction`, `glass-dispersion` (по умолчанию 0.045), `glass-specular` |
+| **Frostbite** | `"frostbite"` | Кристаллический иней по краям с оттаиванием у курсора (`thaw-radius(px)`) |
+| **CRT / Scanline** | `"crt"` / `"scanline"` | Бочкообразная дисторсия (`crt-curvature(val)`), сканлайны, RGB-маска, виньетка |
+| **Hex-Mesh** | `"hex-mesh"` | Экранная гексагональная сетка (`hex-scale(px)`), подсветка у курсора |
+| **Depth-Layered** | `"depth-layered"` | Двухслойный параллакс-эффект (`parallax-depth(px)`), внутренняя фаска |
+
+**Рантайм-функции:** `set_glass`, `set_glass_style`, `set_glass_blur`, `set_glass_tint`, `set_glass_border`, `set_glass_highlight`, `set_glass_noise`, `set_glass_luminosity`, `set_glass_refraction`, `set_glass_dispersion`, `set_glass_specular`, `set_glass_flute`, `invalidate_mica_cache`.
+
+### Визуальный редактор разметки (`grg --gui-located`)
+
+Запуск любого GUI-скрипта командой `grg --gui-located -r app.grass` включает интерактивный инспектор разметки:
+- Перетаскивание виджетов и контейнеров (дочерние элементы перемещаются вместе с контейнером; удержание `Alt` пропускает клики в обычный UI).
+- 8 маркеров изменения размера (4 угла + 4 стороны).
+- Удержание `Shift` при перемещении/ресайзе включает привязку к сетке 8 px и направляющим соседних элементов; стрелки сдвигают на 1 px (`Shift + стрелки` — на 10 px).
+- `[` и `]` изменяют `z-index` (или `depth` у 2.5D-элементов).
+- `Ctrl+C` (`Ctrl+Shift+C` для всех элементов) копирует DSL-разметку в буфер обмена; `Ctrl+S` сохраняет обновлённые `window-ob`, `size`, `z-index` и `depth` в исходный `.grass`-файл (с резервной копией `.bak`).
 
 ---
 

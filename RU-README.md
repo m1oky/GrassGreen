@@ -6,9 +6,9 @@
 
 **Компилируемый системный язык программирования с C++-синтаксисом, собственным нативным x86-64 бэкендом, детерминированным RAII и полным циклом bare-metal разработки ОС — без зависимости от LLVM.**
 
-[English](README.md) | [Русский](RU-README.md) | [Официальный сайт](https://grassgreen.info) | [Архитектура](ARCHITECTURE.md) | [Документация](docs/library.md)
+[English](README.md) | [Русский (актуальная версия 5.1.0)](README_RU.md) · [Официальный сайт](https://grassgreen.info) | [Архитектура](ARCHITECTURE.md) | [Документация](docs/RU/library.md)
 
-![Version](https://img.shields.io/badge/version-4.4.0-00b359?style=flat-square)
+![Version](https://img.shields.io/badge/version-5.1.0-00b359?style=flat-square)
 ![Standard](https://img.shields.io/badge/core-C%2B%2B20-0d1117?style=flat-square&labelColor=161b22&color=00b359)
 ![Targets](https://img.shields.io/badge/targets-Windows%20%7C%20Linux%20%7C%20Bare--Metal-161b22?style=flat-square)
 ![Backend](https://img.shields.io/badge/backend-Native%20x86--64%20%2B%20VM%2FJIT-161b22?style=flat-square)

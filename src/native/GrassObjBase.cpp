@@ -819,6 +819,8 @@ namespace grass::backend {
             const char* sec_str = (rel.section == SectionKind::Text ? ".text" : ".data");
             const char* type_str = "Unknown";
             if (rel.type == RelocType::Rel32) type_str = "Rel32";
+            else if (rel.type == RelocType::Plt32) type_str = "Plt32";
+            else if (rel.type == RelocType::GotPcRel) type_str = "GotPcRel";
             else if (rel.type == RelocType::Abs64) type_str = "Abs64";
             else if (rel.type == RelocType::Abs32) type_str = "Abs32";
 

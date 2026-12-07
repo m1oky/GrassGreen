@@ -28,7 +28,9 @@ namespace grass::backend {
     enum class RelocType : uint8_t {
         Rel32,
         Abs64,
-        Abs32
+        Abs32,
+        Plt32,
+        GotPcRel
     };
 
     enum class Reg : uint16_t {
@@ -162,6 +164,8 @@ namespace grass::backend {
         bool is_external = false;
         bool is_weak = false;
         bool is_extern_c = false;
+        bool is_exported = false;
+        bool is_hidden = false;
     };
 
     struct CompiledUnit {

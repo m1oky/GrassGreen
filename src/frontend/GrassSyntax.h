@@ -477,6 +477,107 @@ public:
     std::vector<GrassToken> tokenize();
 };
 
+struct StringInterpPart {
+    bool is_expr = false;
+    std::string text;
+    std::vector<GrassToken> expr_tokens;
+};
+
+template <typename IsKnownFn>
+inline bool splitInterpolatedString(const std::string& src, IsKnownFn&& is_known_ident,
+                                    std::vector<StringInterpPart>& out_parts) {
+    out_parts.clear();
+    if (src.find('{') == std::string::npos) return false;
+    auto is_ident_builtin = [](const std::string& id) {
+        return id == "true" || id == "false" || id == "null" || id == "nullptr" ||
+               id == "to_str" || id == "to_string" || id == "to_num" ||
+               id == "len" || id == "str_len" || id == "abs" || id == "min" ||
+               id == "max" || id == "round" || id == "floor" || id == "ceil" ||
+               id == "sqrt" || id == "sin" || id == "cos" ||
+               id == "upper" || id == "lower" || id == "trim" || id == "substr";
+    };
+    bool has_interp = false;
+    std::string lit_accum;
+    size_t i = 0;
+    while (i < src.size()) {
+        if (src[i] == '{') {
+            size_t j = i + 1;
+            int depth = 1;
+            bool in_sq = false, in_dq = false, esc = false;
+            while (j < src.size() && depth > 0) {
+                char ch = src[j];
+                if (esc) { esc = false; ++j; continue; }
+                if ((in_sq || in_dq) && ch == '\\') { esc = true; ++j; continue; }
+                if (!in_sq && ch == '"') in_dq = !in_dq;
+                else if (!in_dq && ch == '\'') in_sq = !in_sq;
+                else if (!in_sq && !in_dq) {
+                    if (ch == '{') depth++;
+                    else if (ch == '}') {
+                        depth--;
+                        if (depth == 0) break;
+                    }
+                }
+                ++j;
+            }
+            if (depth == 0 && j > i + 1) {
+                std::string inner = src.substr(i + 1, j - (i + 1));
+                Lexer lx(inner);
+                auto raw_toks = lx.tokenize();
+                std::vector<GrassToken> etoks;
+                for (auto& tk : raw_toks) {
+                    if (tk.kind != TOK_EOF) etoks.push_back(std::move(tk));
+                }
+                bool valid_expr = !etoks.empty();
+                for (size_t k = 0; k < etoks.size() && valid_expr; ++k) {
+                    const auto& tk = etoks[k];
+                    if (tk.kind == TOK_UNKNOWN || tk.kind == TOK_LBRACE || tk.kind == TOK_RBRACE ||
+                        tk.kind == TOK_SEMI) {
+                        valid_expr = false;
+                        break;
+                    }
+                    if (tk.kind == TOK_IDENT) {
+                        if (k + 1 < etoks.size() && etoks[k + 1].kind == TOK_COLON) {
+                            valid_expr = false;
+                            break;
+                        }
+                        if (tk.text == "let" || tk.text == "take" || tk.text == "if" || tk.text == "else" ||
+                            tk.text == "for" || tk.text == "while" || tk.text == "return" ||
+                            tk.text == "struct" || tk.text == "class" || tk.text == "enum" ||
+                            tk.text == "func" || tk.text == "fn" || tk.text == "var") {
+                            valid_expr = false;
+                            break;
+                        }
+                        bool is_member = (k > 0 && (etoks[k - 1].kind == TOK_DOT ||
+                                                    etoks[k - 1].kind == TOK_COLON_COLON ||
+                                                    etoks[k - 1].kind == TOK_ARROW));
+                        if (!is_member && !is_ident_builtin(tk.text) && !is_known_ident(tk.text)) {
+                            valid_expr = false;
+                            break;
+                        }
+                    }
+                }
+                if (valid_expr) {
+                    if (!lit_accum.empty()) {
+                        out_parts.push_back({ false, lit_accum, {} });
+                        lit_accum.clear();
+                    }
+                    out_parts.push_back({ true, inner, std::move(etoks) });
+                    has_interp = true;
+                    i = j + 1;
+                    continue;
+                }
+            }
+            lit_accum += src[i++];
+        } else {
+            lit_accum += src[i++];
+        }
+    }
+    if (!lit_accum.empty()) {
+        out_parts.push_back({ false, lit_accum, {} });
+    }
+    return has_interp;
+}
+
 // 4. КОМПИЛЯТОР СИНТАКСИСА В БАЙТ-КОД (С ПРОВЕРКОЙ БИБЛИОТЕК И INT MAIN)
 class BytecodeCompiler {
     std::vector<GrassToken> tokens;
@@ -537,6 +638,8 @@ class BytecodeCompiler {
     std::unordered_map<std::string, std::unordered_set<size_t>> ctor_arities_;
     std::unordered_map<std::string, std::string> extern_c_funcs_;
     std::unordered_set<std::string> extern_c_globals_;
+    std::unordered_set<std::string> known_vm_vars_;
+    uint8_t last_emitted_op_ = 0;
     bool next_struct_is_packed_ = false;
 
     bool isVMTypeSpecStart(int offset = 0);
@@ -585,6 +688,10 @@ class BytecodeCompiler {
     void emitDouble(double d);
     void emitString(const std::string& s);
     void emitUICmd(const std::string& cmd_line);
+    bool isKnownVMIdent(const std::string& id) const;
+    void emitVMTokenSliceExpr(std::vector<GrassToken> expr_tokens);
+    void emitVMStringWithInterp(const std::string& s);
+    void emitUIWrappedCmd(const std::string& cmd_prefix, const std::vector<GrassToken>& expr_tokens, const std::string& cmd_suffix);
 
     void parseExpression();
     void parseLogicalOr();
@@ -668,15 +775,32 @@ enum class NodeKind : uint8_t {
     Program
 };
 
+enum class RefKind : uint8_t {
+    None = 0,
+    LValue = 1,
+    RValue = 2
+};
+
+enum class LinkageKind : uint8_t {
+    Default = 0,
+    C = 1,
+    Cpp = 2
+};
+
 struct TypeRef {
     std::string name;
     int pointer_depth = 0;
     bool is_volatile = false;
+    bool is_const = false;
+    bool is_pointee_const = false;
+    RefKind ref_kind = RefKind::None;
     SourceSpan span;
 
     TypeRef() = default;
-    TypeRef(std::string n, int ptr = 0, const SourceSpan& sp = SourceSpan(), bool vol = false)
-        : name(std::move(n)), pointer_depth(ptr), is_volatile(vol), span(sp) {}
+    TypeRef(std::string n, int ptr = 0, const SourceSpan& sp = SourceSpan(), bool vol = false,
+            bool c = false, bool pt_c = false, RefKind rk = RefKind::None)
+        : name(std::move(n)), pointer_depth(ptr), is_volatile(vol), is_const(c),
+          is_pointee_const(pt_c), ref_kind(rk), span(sp) {}
 };
 
 struct ASTNode {
@@ -860,6 +984,9 @@ struct VarDeclStmtAST : public StmtAST {
     bool is_const = false;
     bool is_volatile = false;
     bool is_extern_c = false;
+    bool is_export_c = false;
+    bool is_extern_cpp = false;
+    bool is_export_cpp = false;
     std::unique_ptr<ExprAST> init_expr;
     bool is_direct_ctor = false;
     std::vector<std::unique_ptr<ExprAST>> ctor_args;
@@ -1017,6 +1144,9 @@ struct FunctionDeclAST : public DeclAST {
     bool is_static = false;
     bool is_extern_c = false;
     bool is_export_c = false;
+    bool is_extern_cpp = false;
+    bool is_export_cpp = false;
+    bool is_const_method = false;
     bool is_variadic = false;
     AccessLevel access = AccessLevel::Default;
     std::vector<MemberInitAST> member_inits;
@@ -1050,6 +1180,10 @@ struct EnumDeclAST : public DeclAST {
 struct StructDeclAST : public DeclAST {
     std::string name;
     bool is_packed = false;
+    bool is_extern_c = false;
+    bool is_export_c = false;
+    bool is_extern_cpp = false;
+    bool is_export_cpp = false;
     std::vector<FieldDecl> fields;
     std::vector<std::unique_ptr<FunctionDeclAST>> methods;
 
@@ -1062,6 +1196,10 @@ struct StructDeclAST : public DeclAST {
 struct ClassDeclAST : public DeclAST {
     std::string name;
     std::string base_class;
+    bool is_extern_c = false;
+    bool is_export_c = false;
+    bool is_extern_cpp = false;
+    bool is_export_cpp = false;
     std::vector<FieldDecl> fields;
     std::vector<std::unique_ptr<FunctionDeclAST>> methods;
 
@@ -1189,6 +1327,9 @@ private:
     std::unique_ptr<ModuleDeclAST> parseModule();
     std::unique_ptr<NamespaceDeclAST> parseNamespace();
     std::unique_ptr<UsingDeclAST> parseUsing();
+    void parseLinkageBlock(bool mod_extern_c, bool mod_export_c, bool mod_extern_cpp, bool mod_export_cpp,
+                           std::vector<std::unique_ptr<DeclAST>>& out_decls,
+                           std::vector<std::unique_ptr<StmtAST>>& out_stmts);
 
     bool isTypeName(const std::string& s) const;
     bool isTypeStart(size_t offset = 0) const;

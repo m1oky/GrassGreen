@@ -16,6 +16,7 @@
 #include <algorithm>
 
 #include "native/GrassBackendTypes.h"
+#include "cppabi/abi.hpp"
 
 namespace grass::ir {
 
@@ -276,6 +277,9 @@ namespace grass::ir {
         bool is_volatile = false;
         std::string asm_text;
         std::vector<uint8_t> asm_bytes;
+        ValueId sret_buffer_val = kInvalidValueId;
+        std::shared_ptr<const cppabi::LoweredFunction> cpp_lowered_call;
+        std::shared_ptr<const cppabi::LoweredVirtualCall> cpp_virtual_call;
 
         std::vector<PhiIncoming> phi_incoming;
 
@@ -357,8 +361,19 @@ namespace grass::ir {
         bool is_declaration = false;
         bool is_extern_c = false;
         bool is_export_c = false;
+        bool is_extern_cpp = false;
+        bool is_export_cpp = false;
+        bool is_constructor = false;
+        bool is_destructor = false;
+        bool is_virtual = false;
         bool is_variadic = false;
         bool is_weak = false;
+        std::string owner_class;
+        std::string cpp_ctor_base_alias;          ///< Itanium/MinGW C2 base ctor alias
+        std::string cpp_dtor_base_alias;          ///< Itanium/MinGW D2 base dtor alias
+        std::string cpp_dtor_deleting_alias;      ///< Itanium/MinGW D0 deleting dtor
+        std::string cpp_dtor_scalar_deleting_alias; ///< MSVC ??_G scalar deleting dtor
+        std::shared_ptr<const cppabi::LoweredFunction> cpp_lowered;
 
         std::unordered_map<ValueId, IRValue> values;
         ValueId next_value_id = 1;
@@ -395,9 +410,30 @@ namespace grass::ir {
         TargetArch arch = TargetArch::X86_64;
         std::vector<std::unique_ptr<IRFunction>> functions;
         std::unordered_map<std::string, uint64_t> data_globals;
+        std::unordered_map<std::string, uint64_t> data_global_inits;
         uint64_t data_globals_size = 0;
         std::unordered_set<std::string> extern_globals;
+        struct IRStaticVTable {
+            std::string symbol_name;
+            std::string address_point_symbol;
+            std::string class_name;
+            std::string base_name;
+            uint64_t subobject_offset = 0;
+            uint64_t address_point_byte_offset = 0;
+            int64_t offset_to_top = 0;
+            std::string rtti_symbol;
+            std::size_t metadata_prefix_slots = 0;
+            std::vector<cppabi::VTableSlot> slots;
+            bool is_secondary = false;
+            bool is_export = false;
+            bool is_extern = false;
+        };
+
+        std::unordered_set<std::string> export_globals;
         std::unordered_set<std::string> weak_symbols;
+        cppabi::TargetAbi cpp_abi_target = cppabi::TargetAbi::MsvcX64;
+        std::vector<IRStaticVTable> static_vtables;
+        std::vector<cppabi::ThunkDescriptor> cpp_thunks;
 
         explicit IRModule(std::string name = "module");
 

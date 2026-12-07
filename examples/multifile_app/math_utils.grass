@@ -1,10 +1,6 @@
 !GrassGreen!
 
-// =============================================================================
-// GrassGreen Multifile Application: Math Utilities (math_utils.grass)
-// High-precision floating point math, 4x4 Matrix transformations,
-// Trigonometric Taylor series, and deep recursion testing XMM register spilling.
-// =============================================================================
+// Matrix, vector, and floating-point math helpers.
 
 struct Mat4 {
     float m00; float m01; float m02; float m03;

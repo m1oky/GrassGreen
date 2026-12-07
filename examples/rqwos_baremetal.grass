@@ -2,13 +2,7 @@
 !mmio!
 !asm!
 
-// =============================================================================
-// RQWos Bare-Metal Kernel Verification (rqwos_baremetal.grass)
-// Freestanding environment with ZERO Operating System dependencies.
-// - Physical MMIO write/read to VGA text buffer at 0xB8000
-// - Memory page tables & descriptor table initialization
-// - Low-level CPU hardware intrinsics (port_out8, port_in8, cpu_cli, cpu_hlt)
-// =============================================================================
+// RQWos bare-metal verification: VGA text buffer (0xB8000), page tables, and port I/O.
 
 // --- Low-level Hardware Intrinsics ---
 

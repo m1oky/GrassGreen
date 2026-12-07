@@ -27,6 +27,7 @@
 #include "cli/GrassInstaller.h"
 #include "cli/GrassPacker.h"
 #include "cli/GrassDiag.h"
+#include "media/gui_engine.h"
 
 using namespace std;
 namespace fs = std::filesystem;
@@ -53,18 +54,28 @@ struct CompilerOptions {
     bool show_help = false;          // -h, --help
     bool install = false;            // --install, install, -i
     bool native_mode = false;        // --native
+    bool emit_shared = false;        // --shared / --dll / --so
     bool emit_ir = false;            // --emit-ir
     bool emit_obj = false;           // --emit-obj
     string emit_obj_path = "";
     bool emit_bin = false;           // --emit-bin
     string emit_bin_path = "";
     string arch_str = "x64";         // --arch x64|x32
+#if defined(_WIN32)
     string abi_str = "win64";        // --abi win64|sysv64|cdecl32|baremetal64|baremetal32
+#else
+    string abi_str = "sysv64";       // --abi win64|sysv64|cdecl32|baremetal64|baremetal32
+#endif
     uint64_t base_addr = 0x100000;   // --base-addr
     bool no_sema = false;            // --no-sema
     bool check_only = false;         // --check
+    bool gui_located = false;        // --gui-located / --gui-locate
+    bool has_build_only_flag = false; // tracks flags that suppress auto-run for --gui-located
     bool use_gcc = false;            // --use-gcc
+    string linker_mode = "";         // --linker <builtin|gcc|msvc|lld>
     string target = "";              // --target <windows|linux>
+    string cpp_abi_str = "auto";     // --cpp-abi <msvc|mingw|itanium|auto>
+    vector<string> link_inputs;      // extra libraries / -l / -L / .a / .lib inputs
     DiagnosticEngine::ColorMode color_mode = DiagnosticEngine::ColorMode::Auto;
 };
 
@@ -117,6 +128,8 @@ bool ProcessCompilation(CompilerOptions& opt) {
         if (opt.run_after_build && !opt.emit_iso && !opt.emit_kernel && !opt.emit_sys && (!opt.emit_multiboot || opt.explicit_run)) {
             if (opt.lang_ru) cout << "[GrassVM]: Исполнение байт-кода...\n\n";
             else cout << "[GrassVM]: Executing bytecode...\n\n";
+            GrassGUI::set_located_mode(opt.gui_located);
+            GrassGUI::set_source_file_hint(opt.gui_located ? input_path : "");
             g_vm_arena.reset();
             GrassVM vm(bc_data);
             vm.execute();
@@ -216,7 +229,7 @@ bool ProcessCompilation(CompilerOptions& opt) {
     }
 
     // 2.2. Нативный бэкенд (Native Backend: GrassIR + GrassX86Encoder + GrassObjWriter)
-    if (opt.native_mode || opt.emit_ir || opt.emit_obj || opt.emit_bin) {
+    if (opt.native_mode || opt.emit_shared || opt.emit_ir || opt.emit_obj || opt.emit_bin) {
         auto t_native_start = chrono::high_resolution_clock::now();
         grass::codegen::NativeCodegenOptions nopt;
         nopt.arch = grass::codegen::NativeCompiler::parse_arch(opt.arch_str);
@@ -225,12 +238,17 @@ bool ProcessCompilation(CompilerOptions& opt) {
         nopt.base_address = opt.base_addr;
         nopt.emit_ir = opt.emit_ir;
         nopt.freestanding = opt.freestanding || opt.emit_bin;
+        nopt.emit_shared = opt.emit_shared;
         nopt.emit_obj_path = opt.emit_obj_path;
         nopt.emit_bin_path = opt.emit_bin_path;
         nopt.lang_ru = opt.lang_ru;
-        nopt.run_after_build = opt.run_after_build;
+        nopt.run_after_build = opt.run_after_build && !opt.emit_shared;
         nopt.use_gcc = opt.use_gcc;
+        nopt.linker_mode = opt.linker_mode;
         nopt.target = opt.target;
+        nopt.cpp_abi = grass::codegen::NativeCompiler::parse_cpp_abi(opt.cpp_abi_str);
+        nopt.link_inputs = opt.link_inputs;
+        nopt.gui_located = opt.gui_located;
 
         string base_name = input_path;
         size_t last_dot = base_name.rfind('.');
@@ -244,7 +262,12 @@ bool ProcessCompilation(CompilerOptions& opt) {
                                  ? (base_name + ".obj") : (base_name + ".o");
         }
 
-        if (opt.native_mode) {
+        bool is_linux_target = (nopt.target == "linux" || nopt.abi == grass::codegen::TargetABI::SysV64);
+        if (opt.emit_shared) {
+            nopt.output_exe_path = opt.output_file.empty()
+                ? (base_name + (is_linux_target ? ".so" : ".dll"))
+                : opt.output_file;
+        } else if (opt.native_mode) {
             nopt.output_exe_path = opt.output_file.empty() ? (base_name + ".exe") : opt.output_file;
         }
 
@@ -280,15 +303,20 @@ bool ProcessCompilation(CompilerOptions& opt) {
         }
 
         if (!nres.exe_file_created.empty()) {
-            if (opt.lang_ru) cout << "[GrassNativeCompiler]: Успешно слинкован исполняемый файл -> " << nres.exe_file_created << "\n";
-            else cout << "[GrassNativeCompiler]: Executable linked successfully -> " << nres.exe_file_created << "\n";
-            if (!opt.run_after_build) {
-                if (opt.lang_ru) {
-                    cout << "[GrassNativeCompiler]: Сборка завершена без запуска. Укажите -r для немедленного запуска или выполните: "
-                         << nres.exe_file_created << "\n";
-                } else {
-                    cout << "[GrassNativeCompiler]: Build complete (not executed). Use -r to run immediately, or execute: "
-                         << nres.exe_file_created << "\n";
+            if (opt.emit_shared) {
+                if (opt.lang_ru) cout << "[GrassNativeCompiler]: Успешно собрана разделяемая библиотека -> " << nres.exe_file_created << "\n";
+                else cout << "[GrassNativeCompiler]: Shared library built successfully -> " << nres.exe_file_created << "\n";
+            } else {
+                if (opt.lang_ru) cout << "[GrassNativeCompiler]: Успешно слинкован исполняемый файл -> " << nres.exe_file_created << "\n";
+                else cout << "[GrassNativeCompiler]: Executable linked successfully -> " << nres.exe_file_created << "\n";
+                if (!opt.run_after_build) {
+                    if (opt.lang_ru) {
+                        cout << "[GrassNativeCompiler]: Сборка завершена без запуска. Укажите -r для немедленного запуска или выполните: "
+                             << nres.exe_file_created << "\n";
+                    } else {
+                        cout << "[GrassNativeCompiler]: Build complete (not executed). Use -r to run immediately, or execute: "
+                             << nres.exe_file_created << "\n";
+                    }
                 }
             }
         }
@@ -299,7 +327,7 @@ bool ProcessCompilation(CompilerOptions& opt) {
             cout << "[NativeCodegen]: Total native pipeline time: " << native_ms << " ms\n";
         }
 
-        if (opt.run_after_build && !nres.exe_file_created.empty()) {
+        if (opt.run_after_build && !opt.emit_shared && !nres.exe_file_created.empty()) {
             if (opt.lang_ru) cout << "[GrassNative]: Запуск нативного исполняемого файла...\n\n";
             else cout << "[GrassNative]: Executing native binary...\n\n";
             cout.flush();
@@ -308,6 +336,16 @@ bool ProcessCompilation(CompilerOptions& opt) {
                 if (c == '/') c = '\\';
             }
             run_cmd = "\"" + run_cmd + "\"";
+            if (opt.gui_located) {
+#if defined(_WIN32)
+                SetEnvironmentVariableA("GRASS_GUI_LOCATED", "1");
+                SetEnvironmentVariableA("GRASS_GUI_SOURCE_FILE", input_path.c_str());
+#else
+                setenv("GRASS_GUI_LOCATED", "1", 1);
+                setenv("GRASS_GUI_SOURCE_FILE", input_path.c_str(), 1);
+#endif
+                run_cmd += " --gui-located";
+            }
             int run_code = std::system(run_cmd.c_str());
             return (run_code == 0);
         }
@@ -464,6 +502,8 @@ bool ProcessCompilation(CompilerOptions& opt) {
     if (opt.run_after_build) {
         if (opt.lang_ru) cout << "[GrassVM]: Исполнение двоичного кода...\n\n";
         else cout << "[GrassVM]: Executing bytecode...\n\n";
+        GrassGUI::set_located_mode(opt.gui_located);
+        GrassGUI::set_source_file_hint(opt.gui_located ? input_path : "");
         g_vm_arena.reset();
         GrassJIT::initialize();
         if (opt.enable_jit || opt.opt_level >= 3) {
@@ -535,36 +575,44 @@ int main(int argc, char* argv[]) {
             } else if (arg == "-c" || arg == ".//") {
                 opt.emit_bytecode_only = true;
                 opt.run_after_build = false;
+                opt.has_build_only_flag = true;
             } else if (arg == "-emit-exe") {
                 opt.emit_exe = true;
                 opt.run_after_build = false;
+                opt.has_build_only_flag = true;
             } else if (arg == "-r" || arg == "--run" || arg == "./!") {
                 opt.run_after_build = true;
                 opt.explicit_run = true;
             } else if (arg == "-S") {
                 opt.dump_disasm = true;
                 if (!opt.explicit_run) opt.run_after_build = false;
+                opt.has_build_only_flag = true;
             } else if (arg == "--dump-ast") {
                 opt.dump_ast = true;
                 opt.run_after_build = false;
+                opt.has_build_only_flag = true;
             } else if (arg == "--time") {
                 opt.print_timing = true;
             } else if (arg == "--multiboot") {
                 opt.emit_multiboot = true;
                 opt.freestanding = true;
                 opt.run_after_build = false;
+                opt.has_build_only_flag = true;
             } else if (arg == "--kernel") {
                 opt.emit_kernel = true;
                 opt.freestanding = true;
                 opt.run_after_build = false;
+                opt.has_build_only_flag = true;
             } else if (arg == "--sys") {
                 opt.emit_sys = true;
                 opt.freestanding = true;
                 opt.run_after_build = false;
+                opt.has_build_only_flag = true;
             } else if (arg == "--iso") {
                 opt.emit_iso = true;
                 opt.freestanding = true;
                 opt.run_after_build = false;
+                opt.has_build_only_flag = true;
             } else if (arg == "--freestanding") {
                 opt.freestanding = true;
             } else if (arg == "--jit") {
@@ -581,6 +629,7 @@ int main(int argc, char* argv[]) {
                 if (i + 1 < argc) {
                     opt.output_file = argv[++i];
                     if (!opt.explicit_run) opt.run_after_build = false;
+                    opt.has_build_only_flag = true;
                 } else {
                     cerr << (opt.lang_ru ? "[GrassError]: Пропущен аргумент для -o\n" : "[GrassError]: Missing argument for -o\n");
                     return 1;
@@ -588,8 +637,48 @@ int main(int argc, char* argv[]) {
             } else if (arg == "--native") {
                 opt.native_mode = true;
                 opt.emit_bytecode_only = false;
+                opt.has_build_only_flag = true;
+            } else if (arg == "--shared") {
+                opt.emit_shared = true;
+                opt.native_mode = true;
+                opt.emit_bytecode_only = false;
+                opt.run_after_build = false;
+                opt.has_build_only_flag = true;
+            } else if (arg == "--dll") {
+                opt.emit_shared = true;
+                opt.native_mode = true;
+                opt.emit_bytecode_only = false;
+                opt.run_after_build = false;
+                opt.has_build_only_flag = true;
+                if (opt.target.empty()) {
+                    opt.target = "windows";
+                    opt.abi_str = "win64";
+                    opt.arch_str = "x64";
+                }
+            } else if (arg == "--so") {
+                opt.emit_shared = true;
+                opt.native_mode = true;
+                opt.emit_bytecode_only = false;
+                opt.run_after_build = false;
+                opt.has_build_only_flag = true;
+                if (opt.target.empty()) {
+                    opt.target = "linux";
+                    opt.abi_str = "sysv64";
+                    opt.arch_str = "x64";
+                }
             } else if (arg == "--use-gcc") {
                 opt.use_gcc = true;
+                opt.linker_mode = "gcc";
+            } else if (arg == "--use-msvc") {
+                opt.linker_mode = "msvc";
+            } else if (arg == "--use-lld") {
+                opt.linker_mode = "lld";
+            } else if (arg == "--linker" || arg.rfind("--linker=", 0) == 0) {
+                string lval;
+                if (arg.rfind("--linker=", 0) == 0) lval = arg.substr(9);
+                else if (i + 1 < argc) lval = argv[++i];
+                opt.linker_mode = lval;
+                if (lval == "gcc") opt.use_gcc = true;
             } else if (arg == "--target" || arg.rfind("--target=", 0) == 0) {
                 string target_val;
                 if (arg.rfind("--target=", 0) == 0) {
@@ -615,15 +704,21 @@ int main(int argc, char* argv[]) {
                 opt.check_only = true;
                 opt.run_after_build = false;
                 opt.emit_bytecode_only = false;
+                opt.has_build_only_flag = true;
+            } else if (arg == "--gui-located" || arg == "--gui-locate") {
+                opt.gui_located = true;
             } else if (arg == "--emit-ir") {
                 opt.emit_ir = true;
+                opt.has_build_only_flag = true;
             } else if (arg == "--emit-obj") {
                 opt.emit_obj = true;
+                opt.has_build_only_flag = true;
                 if (i + 1 < argc) {
                     opt.emit_obj_path = argv[++i];
                 }
             } else if (arg == "--emit-bin") {
                 opt.emit_bin = true;
+                opt.has_build_only_flag = true;
                 if (i + 1 < argc) {
                     opt.emit_bin_path = argv[++i];
                 }
@@ -635,18 +730,43 @@ int main(int argc, char* argv[]) {
                 if (i + 1 < argc) {
                     opt.abi_str = argv[++i];
                 }
+            } else if (arg == "--cpp-abi" || arg.rfind("--cpp-abi=", 0) == 0) {
+                if (arg.rfind("--cpp-abi=", 0) == 0) {
+                    opt.cpp_abi_str = arg.substr(10);
+                } else if (i + 1 < argc) {
+                    opt.cpp_abi_str = argv[++i];
+                }
             } else if (arg == "--base-addr") {
                 if (i + 1 < argc) {
                     try {
                         opt.base_addr = std::stoull(argv[++i], nullptr, 0);
                     } catch (...) {}
                 }
+            } else if (arg.rfind("-l", 0) == 0 || arg.rfind("-L", 0) == 0 || arg.rfind("-Wl,", 0) == 0) {
+                opt.link_inputs.push_back(arg);
             } else if (!arg.empty() && arg[0] == '-') {
                 cerr << (opt.lang_ru ? "[GrassError]: Неизвестный флаг: " : "[GrassError]: Unknown flag: ") << arg << "\n";
                 return 1;
             } else {
-                opt.input_file = arg;
+                auto ends_with_ci = [](const string& s, const string& suf) {
+                    if (s.size() < suf.size()) return false;
+                    for (size_t k = 0; k < suf.size(); ++k) {
+                        if (tolower((unsigned char)s[s.size() - suf.size() + k]) != tolower((unsigned char)suf[k])) return false;
+                    }
+                    return true;
+                };
+                if (!opt.input_file.empty() &&
+                    (ends_with_ci(arg, ".a") || ends_with_ci(arg, ".lib") || ends_with_ci(arg, ".dll") ||
+                     ends_with_ci(arg, ".so") || ends_with_ci(arg, ".o") || ends_with_ci(arg, ".obj"))) {
+                    opt.link_inputs.push_back(arg);
+                } else {
+                    opt.input_file = arg;
+                }
             }
+        }
+
+        if (opt.gui_located && !opt.has_build_only_flag && !opt.explicit_run) {
+            opt.run_after_build = true;
         }
 
         if (opt.show_version) {
@@ -682,7 +802,7 @@ int main(int argc, char* argv[]) {
                 fs::current_path(inp.parent_path(), ec);
                 opt.input_file = inp.filename().string();
             }
-            if (!opt.explicit_run && !opt.emit_bytecode_only && !opt.emit_exe && opt.output_file.empty()) {
+            if (!opt.explicit_run && !opt.emit_bytecode_only && !opt.emit_exe && !opt.emit_shared && opt.output_file.empty()) {
                 opt.run_after_build = true;
             }
         }

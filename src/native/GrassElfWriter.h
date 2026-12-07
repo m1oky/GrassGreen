@@ -52,6 +52,12 @@ namespace grass::backend {
 
 #pragma pack(push, 1)
 
+    struct Elf64_Dyn {
+        int64_t  d_tag;
+        uint64_t d_val;
+    };
+    static_assert(sizeof(Elf64_Dyn) == 16, "Elf64_Dyn must be 16 bytes");
+
     // 64-bit ELF Program Header
     struct Elf64_Phdr {
         uint32_t p_type;
@@ -147,6 +153,20 @@ namespace grass::backend {
             out.emit_bytes(bytes.data(), bytes.size());
             return true;
         }
+
+        // Write ELF64 shared library (.so / ET_DYN) into a byte vector
+        static bool write_elf_shared(const CompiledUnit& unit,
+                                     std::vector<uint8_t>& out_bytes,
+                                     const ElfWriterConfig& config = {},
+                                     ElfLayoutInfo* out_layout = nullptr,
+                                     std::string* out_error = nullptr);
+
+        // Write ELF64 shared library (.so / ET_DYN) to file
+        static bool write_elf_shared_file(const CompiledUnit& unit,
+                                          const std::string& filename,
+                                          const ElfWriterConfig& config = {},
+                                          ElfLayoutInfo* out_layout = nullptr,
+                                          std::string* out_error = nullptr);
 
         // Layout computation and relocation resolution
         static bool compute_layout(const CompiledUnit& unit,

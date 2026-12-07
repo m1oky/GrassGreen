@@ -240,15 +240,20 @@ namespace grass::backend {
             "cpuid", "lgdt", "lidt", "ltr", "nop", "pause", "rdtsc", "invlpg",
             "memory_barrier", "read_barrier", "write_barrier",
             "surface", "auto_size_display", "set_text", "get_text", "set_val", "set_val_num", "get_val",
-            "set_color", "set_bg", "set_visible", "is_checked", "add_item", "clear_list",
+            "set_color", "set_bg", "set_pos", "set_size",
+            "set_glass", "set_glass_style", "set_glass_blur", "set_glass_tint", "set_glass_border", "set_glass_highlight",
+            "set_glass_noise", "set_glass_luminosity",
+            "set_glass_refraction", "set_glass_dispersion", "set_glass_specular",
+            "set_glass_flute", "invalidate_mica_cache",
+            "set_visible", "is_checked", "add_item", "clear_list",
             "get_selected", "switch_tab", "fullscreen", "web_start", "web_compile",
-            "vdpp_info", "blur", "blur_passes", "blur_noise", "blur_vibrancy", "blur_tint",
+            "vdpp_info", "load_font", "blur", "blur_passes", "blur_noise", "blur_vibrancy", "blur_tint",
             "backdrop_blur", "border_radius_app",
             "obj_pos", "obj_rot", "obj_scale", "obj_color", "obj_visible",
             "cam_pos", "cam_look", "cam_fov", "light_pos", "light_color", "raycast_hit",
             "grass_native_thread_spawn", "grass_native_thread_id",
             "grass_float_to_str", "grass_to_upper", "grass_to_lower", "grass_trim",
-            "grass_strlen", "grass_substr", "grass_str_contains", "grass_str_replace",
+            "grass_strlen", "grass_str_eq", "grass_substr", "grass_str_contains", "grass_str_replace",
             "grass_str_to_double"
         };
         if (s.rfind("g2d_", 0) == 0 || s.rfind("gfx_", 0) == 0 ||
@@ -274,74 +279,79 @@ namespace grass::backend {
         0x6D, 0x6F, 0x64, 0x65, 0x2E, 0x0D, 0x0D, 0x0A, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
     };
 
-    bool GrassObjWriter::write_pe_executable(const CompiledUnit& unit,
-                                            BinaryBuffer& out,
-                                            std::string* out_error,
-                                            const std::string& entry_point_name) {
-        std::vector<WinLibraryImport> empty_imports;
-        return write_pe_executable(unit, empty_imports, out, out_error, entry_point_name);
-    }
-
-    bool GrassObjWriter::write_pe_executable(const CompiledUnit& unit,
-                                            const std::vector<WinLibraryImport>& custom_imports,
-                                            BinaryBuffer& out,
-                                            std::string* out_error,
-                                            const std::string& entry_point_name) {
+    static bool write_pe_image_impl(const CompiledUnit& unit,
+                                    const std::vector<WinLibraryImport>& custom_imports,
+                                    BinaryBuffer& out,
+                                    std::string* out_error,
+                                    const std::string& entry_point_name,
+                                    bool is_dll,
+                                    const std::string& dll_name) {
         CompiledUnit local_unit = unit;
-        inject_missing_win64_runtime(local_unit);
+        GrassObjWriter::inject_missing_win64_runtime(local_unit, is_dll);
 
-        if (!validate_compiled_unit(local_unit, out_error)) {
+        if (!GrassObjWriter::validate_compiled_unit(local_unit, out_error)) {
             return false;
         }
         if (local_unit.arch != TargetArch::X86_64) {
-            if (out_error) *out_error = "PE32+ executable writer only supports X86_64 architecture";
+            if (out_error) *out_error = "PE32+ writer only supports X86_64 architecture";
             return false;
         }
         if (local_unit.text.empty()) {
-            if (out_error) *out_error = "Cannot generate PE executable with empty .text section";
+            if (out_error) *out_error = "Cannot generate PE image with empty .text section";
             return false;
         }
 
         // 1. Locate entry point offset in .text
         uint32_t entry_offset = 0;
         bool entry_found = false;
-        std::string target_entry = entry_point_name;
-        if (target_entry.empty() || target_entry == "main") {
+        if (is_dll) {
+            std::string dll_entry = entry_point_name.empty() ? "DllMain" : entry_point_name;
             for (const auto& s : local_unit.symbols) {
-                if (!s.is_external && s.section == SectionKind::Text && s.name == "_start") {
-                    target_entry = "_start";
-                    break;
-                }
-            }
-        }
-        if (!target_entry.empty()) {
-            for (const auto& s : local_unit.symbols) {
-                if (!s.is_external && s.section == SectionKind::Text && s.name == target_entry) {
+                if (!s.is_external && s.section == SectionKind::Text && s.name == dll_entry) {
                     entry_offset = static_cast<uint32_t>(s.offset);
                     entry_found = true;
                     break;
                 }
             }
-        }
-        if (!entry_found) {
-            const char* candidates[] = {"_start", "main", "start", "WinMain"};
-            for (const char* cand : candidates) {
+        } else {
+            std::string target_entry = entry_point_name;
+            if (target_entry.empty() || target_entry == "main") {
                 for (const auto& s : local_unit.symbols) {
-                    if (!s.is_external && s.section == SectionKind::Text && s.name == cand) {
+                    if (!s.is_external && s.section == SectionKind::Text && s.name == "_start") {
+                        target_entry = "_start";
+                        break;
+                    }
+                }
+            }
+            if (!target_entry.empty()) {
+                for (const auto& s : local_unit.symbols) {
+                    if (!s.is_external && s.section == SectionKind::Text && s.name == target_entry) {
                         entry_offset = static_cast<uint32_t>(s.offset);
                         entry_found = true;
                         break;
                     }
                 }
-                if (entry_found) break;
             }
-        }
-        if (!entry_found) {
-            for (const auto& s : local_unit.symbols) {
-                if (!s.is_external && s.section == SectionKind::Text) {
-                    entry_offset = static_cast<uint32_t>(s.offset);
-                    entry_found = true;
-                    break;
+            if (!entry_found) {
+                const char* candidates[] = {"_start", "main", "start", "WinMain"};
+                for (const char* cand : candidates) {
+                    for (const auto& s : local_unit.symbols) {
+                        if (!s.is_external && s.section == SectionKind::Text && s.name == cand) {
+                            entry_offset = static_cast<uint32_t>(s.offset);
+                            entry_found = true;
+                            break;
+                        }
+                    }
+                    if (entry_found) break;
+                }
+            }
+            if (!entry_found) {
+                for (const auto& s : local_unit.symbols) {
+                    if (!s.is_external && s.section == SectionKind::Text) {
+                        entry_offset = static_cast<uint32_t>(s.offset);
+                        entry_found = true;
+                        break;
+                    }
                 }
             }
         }
@@ -366,14 +376,14 @@ namespace grass::backend {
                     }
                 }
             }
-            if (needed_externals.empty()) {
+            if (needed_externals.empty() && !is_dll) {
                 needed_externals.insert("ExitProcess");
             }
 
             std::unordered_map<std::string, std::vector<std::string>> groups;
             std::vector<std::string> dlls;
             for (const auto& sym : needed_externals) {
-                std::string dll = detect_dll_for_symbol(sym);
+                std::string dll = GrassObjWriter::detect_dll_for_symbol(sym);
                 if (groups.find(dll) == groups.end()) {
                     dlls.push_back(dll);
                 }
@@ -419,7 +429,7 @@ namespace grass::backend {
             }
         }
 
-        const uint64_t image_base = PE_DEFAULT_IMAGE_BASE;
+        const uint64_t image_base = is_dll ? 0x180000000ULL : PE_DEFAULT_IMAGE_BASE;
         const uint32_t sec_align = PE_DEFAULT_SECTION_ALIGNMENT;
         const uint32_t file_align = PE_DEFAULT_FILE_ALIGNMENT;
 
@@ -427,34 +437,105 @@ namespace grass::backend {
             return (val + align - 1) / align * align;
         };
 
+        bool has_base_relocs = false;
+        if (is_dll) {
+            for (const auto& r : local_unit.relocations) {
+                if (r.type == RelocType::Abs64 || r.type == RelocType::Abs32) {
+                    has_base_relocs = true;
+                    break;
+                }
+            }
+        }
+
+        uint16_t num_sections = has_base_relocs ? 4 : 3;
+        uint32_t raw_hdr_size = sizeof(PE_DosHeader) + sizeof(s_pe_dos_stub) + 4 +
+                                sizeof(COFF_FileHeader) + sizeof(PE32Plus_OptionalHeader) +
+                                num_sections * sizeof(COFF_SectionHeader);
+        uint32_t size_of_headers = static_cast<uint32_t>(align_up(raw_hdr_size, file_align));
+
         // Layout RVAs and file offsets
         uint32_t text_rva = 0x1000;
-        uint32_t text_file_offset = 0x200;
+        uint32_t text_file_offset = size_of_headers;
         uint32_t text_vsize = static_cast<uint32_t>(text_data.size());
         uint32_t text_raw_size = static_cast<uint32_t>(align_up(text_vsize, file_align));
 
         uint32_t rdata_rva = static_cast<uint32_t>(align_up(text_rva + text_vsize, sec_align));
         uint32_t rdata_file_offset = text_file_offset + text_raw_size;
 
-        size_t rodata_raw_len = local_unit.rodata.size();
-        size_t idata_offset_in_rdata = align_up(rodata_raw_len, 16);
-        uint32_t idata_rva = static_cast<uint32_t>(rdata_rva + idata_offset_in_rdata);
-
-        BinaryBuffer idata_buf;
-        std::unordered_map<std::string, uint32_t> iat_offsets;
+        std::vector<uint8_t> rdata_data = local_unit.rodata;
+        uint32_t idata_rva = 0;
         uint32_t iat_rva = 0;
         uint32_t iat_size = 0;
-        if (!generate_import_table(final_imports, idata_rva, idata_buf, iat_offsets, out_error, &iat_rva, &iat_size)) {
-            return false;
+        if (!final_imports.empty()) {
+            size_t idata_offset_in_rdata = align_up(rdata_data.size(), 16);
+            idata_rva = static_cast<uint32_t>(rdata_rva + idata_offset_in_rdata);
+
+            BinaryBuffer idata_buf;
+            std::unordered_map<std::string, uint32_t> iat_offsets_tmp;
+            if (!GrassObjWriter::generate_import_table(final_imports, idata_rva, idata_buf, iat_offsets_tmp, out_error, &iat_rva, &iat_size)) {
+                return false;
+            }
+            if (idata_offset_in_rdata > rdata_data.size()) {
+                rdata_data.resize(idata_offset_in_rdata, 0);
+            }
+            rdata_data.insert(rdata_data.end(), idata_buf.data(), idata_buf.data() + idata_buf.size());
         }
 
-        std::vector<uint8_t> rdata_data = local_unit.rodata;
-        if (idata_offset_in_rdata > rdata_data.size()) {
-            rdata_data.resize(idata_offset_in_rdata, 0);
+        // Collect exported symbols for DLL
+        std::vector<SymbolDef> exported_syms;
+        if (is_dll) {
+            for (const auto& s : local_unit.symbols) {
+                if (s.is_exported && !s.is_external) {
+                    exported_syms.push_back(s);
+                }
+            }
+            std::sort(exported_syms.begin(), exported_syms.end(), [](const SymbolDef& a, const SymbolDef& b) {
+                return a.name < b.name;
+            });
         }
-        rdata_data.insert(rdata_data.end(), idata_buf.data(), idata_buf.data() + idata_buf.size());
-        uint32_t rdata_vsize = static_cast<uint32_t>(rdata_data.size());
-        uint32_t rdata_raw_size = static_cast<uint32_t>(align_up(rdata_vsize, file_align));
+
+        std::string mod_dll_name = dll_name;
+        {
+            size_t slash = mod_dll_name.find_last_of("/\\");
+            if (slash != std::string::npos) mod_dll_name = mod_dll_name.substr(slash + 1);
+            if (mod_dll_name.empty()) mod_dll_name = "library.dll";
+        }
+
+        uint32_t edata_rva = 0;
+        uint32_t edata_size = 0;
+        size_t edata_offset_in_rdata = 0;
+        std::vector<uint32_t> sym_name_offs;
+        uint32_t dll_name_off_in_edata = 0;
+        uint32_t n_exports = static_cast<uint32_t>(exported_syms.size());
+        if (is_dll && n_exports > 0) {
+            edata_offset_in_rdata = align_up(rdata_data.size(), 16);
+            edata_rva = static_cast<uint32_t>(rdata_rva + edata_offset_in_rdata);
+            uint32_t cur_off = 40 + n_exports * 4 + n_exports * 4 + n_exports * 2;
+            dll_name_off_in_edata = cur_off;
+            cur_off += static_cast<uint32_t>(mod_dll_name.size() + 1);
+            sym_name_offs.resize(n_exports);
+            for (uint32_t i = 0; i < n_exports; ++i) {
+                sym_name_offs[i] = cur_off;
+                cur_off += static_cast<uint32_t>(exported_syms[i].name.size() + 1);
+            }
+            edata_size = cur_off;
+            if (edata_offset_in_rdata > rdata_data.size()) {
+                rdata_data.resize(edata_offset_in_rdata, 0);
+            }
+            rdata_data.resize(edata_offset_in_rdata + edata_size, 0);
+        }
+
+        // Recompute IAT offsets map cleanly if imports exist
+        std::unordered_map<std::string, uint32_t> iat_offsets;
+        if (!final_imports.empty()) {
+            BinaryBuffer dummy_idata;
+            if (!GrassObjWriter::generate_import_table(final_imports, idata_rva, dummy_idata, iat_offsets, out_error, &iat_rva, &iat_size)) {
+                return false;
+            }
+        }
+
+        uint32_t rdata_vsize = std::max<uint32_t>(16, static_cast<uint32_t>(rdata_data.size()));
+        uint32_t rdata_raw_size = (!rdata_data.empty()) ? static_cast<uint32_t>(align_up(rdata_data.size(), file_align)) : file_align;
 
         uint32_t data_rva = static_cast<uint32_t>(align_up(rdata_rva + rdata_vsize, sec_align));
         uint32_t data_file_offset = rdata_file_offset + rdata_raw_size;
@@ -463,7 +544,96 @@ namespace grass::backend {
         uint32_t data_vsize = std::max<uint32_t>(16, static_cast<uint32_t>(data_content_size + local_unit.bss_size));
         uint32_t data_raw_size = (data_content_size > 0) ? static_cast<uint32_t>(align_up(data_content_size, file_align)) : file_align;
 
-        uint32_t size_of_image = static_cast<uint32_t>(align_up(data_rva + data_vsize, sec_align));
+        // Fill .edata now that all section RVAs (including data_rva) are known
+        if (is_dll && n_exports > 0) {
+            BinaryBuffer edata_buf;
+            uint32_t eat_off = 40;
+            uint32_t enpt_off = eat_off + n_exports * 4;
+            uint32_t eot_off = enpt_off + n_exports * 4;
+
+            edata_buf.emit_u32(0); // Characteristics
+            edata_buf.emit_u32(0); // TimeDateStamp
+            edata_buf.emit_u16(0); // MajorVersion
+            edata_buf.emit_u16(0); // MinorVersion
+            edata_buf.emit_u32(edata_rva + dll_name_off_in_edata); // Name RVA
+            edata_buf.emit_u32(1); // Base ordinal
+            edata_buf.emit_u32(n_exports); // NumberOfFunctions
+            edata_buf.emit_u32(n_exports); // NumberOfNames
+            edata_buf.emit_u32(edata_rva + eat_off);  // AddressOfFunctions
+            edata_buf.emit_u32(edata_rva + enpt_off); // AddressOfNames
+            edata_buf.emit_u32(edata_rva + eot_off);  // AddressOfNameOrdinals
+
+            for (uint32_t i = 0; i < n_exports; ++i) {
+                const auto& s = exported_syms[i];
+                uint32_t sym_rva = 0;
+                if (s.section == SectionKind::Text) sym_rva = text_rva + static_cast<uint32_t>(s.offset);
+                else if (s.section == SectionKind::RoData) sym_rva = rdata_rva + static_cast<uint32_t>(s.offset);
+                else if (s.section == SectionKind::Data) sym_rva = data_rva + static_cast<uint32_t>(s.offset);
+                else if (s.section == SectionKind::Bss) sym_rva = data_rva + data_content_size + static_cast<uint32_t>(s.offset);
+                edata_buf.emit_u32(sym_rva);
+            }
+            for (uint32_t i = 0; i < n_exports; ++i) {
+                edata_buf.emit_u32(edata_rva + sym_name_offs[i]);
+            }
+            for (uint32_t i = 0; i < n_exports; ++i) {
+                edata_buf.emit_u16(static_cast<uint16_t>(i));
+            }
+            edata_buf.emit_cstring(mod_dll_name);
+            for (uint32_t i = 0; i < n_exports; ++i) {
+                edata_buf.emit_cstring(exported_syms[i].name);
+            }
+            std::memcpy(rdata_data.data() + edata_offset_in_rdata, edata_buf.data(), edata_buf.size());
+        }
+
+        // Build .reloc section if needed
+        std::vector<uint8_t> reloc_data;
+        uint32_t reloc_rva = static_cast<uint32_t>(align_up(data_rva + data_vsize, sec_align));
+        uint32_t reloc_file_offset = data_file_offset + data_raw_size;
+        uint32_t reloc_vsize = 0;
+        uint32_t reloc_raw_size = 0;
+        if (has_base_relocs) {
+            struct BaseRelocItem { uint32_t rva; uint16_t type; };
+            std::vector<BaseRelocItem> items;
+            for (const auto& r : local_unit.relocations) {
+                if (r.type != RelocType::Abs64 && r.type != RelocType::Abs32) continue;
+                uint32_t base_rva = 0;
+                if (r.section == SectionKind::Text) base_rva = text_rva;
+                else if (r.section == SectionKind::RoData) base_rva = rdata_rva;
+                else if (r.section == SectionKind::Data) base_rva = data_rva;
+                else continue;
+                items.push_back({ base_rva + static_cast<uint32_t>(r.offset), static_cast<uint16_t>(r.type == RelocType::Abs64 ? 10 : 3) });
+            }
+            std::sort(items.begin(), items.end(), [](const BaseRelocItem& a, const BaseRelocItem& b) {
+                return a.rva < b.rva;
+            });
+            BinaryBuffer rbuf;
+            size_t idx = 0;
+            while (idx < items.size()) {
+                uint32_t page_rva = items[idx].rva & ~0xFFFU;
+                size_t end_idx = idx;
+                while (end_idx < items.size() && (items[end_idx].rva & ~0xFFFU) == page_rva) {
+                    end_idx++;
+                }
+                size_t cnt = end_idx - idx;
+                bool need_pad = (cnt % 2) != 0;
+                uint32_t blk_sz = static_cast<uint32_t>(8 + (cnt + (need_pad ? 1 : 0)) * 2);
+                rbuf.emit_u32(page_rva);
+                rbuf.emit_u32(blk_sz);
+                for (size_t k = idx; k < end_idx; ++k) {
+                    uint16_t entry = static_cast<uint16_t>((items[k].type << 12) | (items[k].rva & 0xFFFU));
+                    rbuf.emit_u16(entry);
+                }
+                if (need_pad) rbuf.emit_u16(0);
+                idx = end_idx;
+            }
+            reloc_data = rbuf.get_bytes();
+            reloc_vsize = static_cast<uint32_t>(reloc_data.size());
+            reloc_raw_size = static_cast<uint32_t>(align_up(reloc_vsize, file_align));
+        }
+
+        uint32_t size_of_image = has_base_relocs
+            ? static_cast<uint32_t>(align_up(reloc_rva + reloc_vsize, sec_align))
+            : static_cast<uint32_t>(align_up(data_rva + data_vsize, sec_align));
 
         // 4. Patch thunk displacements to point to IAT slots
         for (const auto& imp : final_imports) {
@@ -563,13 +733,13 @@ namespace grass::backend {
                 if (clean.rfind("__imp_", 0) == 0) clean = clean.substr(6);
                 it_sym = sym_vas.find(clean);
                 if (it_sym == sym_vas.end()) {
-                    if (out_error) *out_error = "Unresolved symbol in PE executable: " + rel.symbol_name;
+                    if (out_error) *out_error = "Unresolved symbol in PE image: " + rel.symbol_name;
                     return false;
                 }
             }
             uint64_t sym_va = it_sym->second;
 
-            if (rel.type == RelocType::Rel32) {
+            if (rel.type == RelocType::Rel32 || rel.type == RelocType::Plt32 || rel.type == RelocType::GotPcRel) {
                 int64_t addend = (rel.addend == 0) ? -4 : rel.addend;
                 int64_t disp = static_cast<int64_t>(sym_va + addend) - static_cast<int64_t>(site_va);
                 int32_t disp32 = static_cast<int32_t>(disp);
@@ -578,7 +748,10 @@ namespace grass::backend {
                 patch_ptr[2] = static_cast<uint8_t>((disp32 >> 16) & 0xFF);
                 patch_ptr[3] = static_cast<uint8_t>((disp32 >> 24) & 0xFF);
             } else if (rel.type == RelocType::Abs64) {
-                if (rel.offset + 8 > ((rel.section == SectionKind::Data) ? data_data.size() : text_data.size())) {
+                const size_t sec_size = (rel.section == SectionKind::Data) ? data_data.size()
+                                      : (rel.section == SectionKind::RoData) ? rdata_data.size()
+                                      : text_data.size();
+                if (rel.offset + 8 > sec_size) {
                     if (out_error) *out_error = "Abs64 relocation out of range";
                     return false;
                 }
@@ -595,7 +768,7 @@ namespace grass::backend {
             }
         }
 
-        // 7. Assemble PE executable file
+        // 7. Assemble PE image file
         PE_DosHeader dos_hdr{};
         dos_hdr.e_magic = PE_DOS_MAGIC;
         dos_hdr.e_cblp = 0x0090;
@@ -608,21 +781,21 @@ namespace grass::backend {
 
         COFF_FileHeader file_hdr{};
         file_hdr.machine = COFF_MACHINE_AMD64;
-        file_hdr.number_of_sections = 3;
+        file_hdr.number_of_sections = num_sections;
         file_hdr.time_date_stamp = 0;
         file_hdr.pointer_to_symbol_table = 0;
         file_hdr.number_of_symbols = 0;
         file_hdr.size_of_optional_header = sizeof(PE32Plus_OptionalHeader);
-        file_hdr.characteristics = 0x0022; // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+        file_hdr.characteristics = is_dll ? 0x2022 : 0x0022; // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE | (DLL)
 
         PE32Plus_OptionalHeader opt_hdr{};
         opt_hdr.magic = PE_OPTIONAL_HDR64_MAGIC;
         opt_hdr.major_linker_version = 14;
         opt_hdr.minor_linker_version = 0;
         opt_hdr.size_of_code = text_raw_size;
-        opt_hdr.size_of_initialized_data = rdata_raw_size + data_raw_size;
+        opt_hdr.size_of_initialized_data = rdata_raw_size + data_raw_size + reloc_raw_size;
         opt_hdr.size_of_uninitialized_data = static_cast<uint32_t>(local_unit.bss_size);
-        opt_hdr.address_of_entry_point = text_rva + entry_offset;
+        opt_hdr.address_of_entry_point = (is_dll && !entry_found) ? 0 : (text_rva + entry_offset);
         opt_hdr.base_of_code = text_rva;
         opt_hdr.image_base = image_base;
         opt_hdr.section_alignment = sec_align;
@@ -635,10 +808,10 @@ namespace grass::backend {
         opt_hdr.minor_subsystem_version = 0;
         opt_hdr.win32_version_value = 0;
         opt_hdr.size_of_image = size_of_image;
-        opt_hdr.size_of_headers = 0x200;
+        opt_hdr.size_of_headers = size_of_headers;
         opt_hdr.check_sum = 0;
         opt_hdr.subsystem = PE_SUBSYSTEM_WINDOWS_CUI;
-        opt_hdr.dll_characteristics = 0x8100;
+        opt_hdr.dll_characteristics = has_base_relocs ? 0x8140 : 0x8100;
         opt_hdr.size_of_stack_reserve = 0x100000;
         opt_hdr.size_of_stack_commit = 0x1000;
         opt_hdr.size_of_heap_reserve = 0x100000;
@@ -646,10 +819,20 @@ namespace grass::backend {
         opt_hdr.loader_flags = 0;
         opt_hdr.number_of_rva_and_sizes = 16;
 
-        opt_hdr.data_directories[1].virtual_address = idata_rva;
-        opt_hdr.data_directories[1].size = static_cast<uint32_t>((final_imports.size() + 1) * 20);
-        opt_hdr.data_directories[12].virtual_address = iat_rva;
-        opt_hdr.data_directories[12].size = iat_size;
+        if (is_dll && n_exports > 0) {
+            opt_hdr.data_directories[0].virtual_address = edata_rva;
+            opt_hdr.data_directories[0].size = edata_size;
+        }
+        if (!final_imports.empty()) {
+            opt_hdr.data_directories[1].virtual_address = idata_rva;
+            opt_hdr.data_directories[1].size = static_cast<uint32_t>((final_imports.size() + 1) * 20);
+            opt_hdr.data_directories[12].virtual_address = iat_rva;
+            opt_hdr.data_directories[12].size = iat_size;
+        }
+        if (has_base_relocs) {
+            opt_hdr.data_directories[5].virtual_address = reloc_rva;
+            opt_hdr.data_directories[5].size = reloc_vsize;
+        }
 
         COFF_SectionHeader sec_text{};
         std::memcpy(sec_text.name, ".text\0\0\0", 8);
@@ -684,13 +867,27 @@ namespace grass::backend {
         out.emit_bytes(&sec_text, sizeof(sec_text));
         out.emit_bytes(&sec_rdata, sizeof(sec_rdata));
         out.emit_bytes(&sec_data, sizeof(sec_data));
+        if (has_base_relocs) {
+            COFF_SectionHeader sec_reloc{};
+            std::memcpy(sec_reloc.name, ".reloc\0\0", 8);
+            sec_reloc.virtual_size = reloc_vsize;
+            sec_reloc.virtual_address = reloc_rva;
+            sec_reloc.size_of_raw_data = reloc_raw_size;
+            sec_reloc.pointer_to_raw_data = reloc_file_offset;
+            sec_reloc.characteristics = COFF_SCN_CNT_INITIALIZED_DATA | COFF_SCN_MEM_DISCARDABLE | COFF_SCN_MEM_READ;
+            out.emit_bytes(&sec_reloc, sizeof(sec_reloc));
+        }
         out.align_to(file_align, 0);
 
         out.emit_bytes(text_data.data(), text_data.size());
         out.align_to(file_align, 0);
 
-        out.emit_bytes(rdata_data.data(), rdata_data.size());
-        out.align_to(file_align, 0);
+        if (!rdata_data.empty()) {
+            out.emit_bytes(rdata_data.data(), rdata_data.size());
+        }
+        if (out.size() < rdata_file_offset + rdata_raw_size) {
+            out.emit_zeros((rdata_file_offset + rdata_raw_size) - out.size());
+        }
 
         if (!data_data.empty()) {
             out.emit_bytes(data_data.data(), data_data.size());
@@ -699,6 +896,51 @@ namespace grass::backend {
             out.emit_zeros((data_file_offset + data_raw_size) - out.size());
         }
 
+        if (has_base_relocs) {
+            out.emit_bytes(reloc_data.data(), reloc_data.size());
+            if (out.size() < reloc_file_offset + reloc_raw_size) {
+                out.emit_zeros((reloc_file_offset + reloc_raw_size) - out.size());
+            }
+        }
+
+        return true;
+    }
+
+    bool GrassObjWriter::write_pe_executable(const CompiledUnit& unit,
+                                            BinaryBuffer& out,
+                                            std::string* out_error,
+                                            const std::string& entry_point_name) {
+        std::vector<WinLibraryImport> empty_imports;
+        return write_pe_image_impl(unit, empty_imports, out, out_error, entry_point_name, false, "");
+    }
+
+    bool GrassObjWriter::write_pe_executable(const CompiledUnit& unit,
+                                            const std::vector<WinLibraryImport>& custom_imports,
+                                            BinaryBuffer& out,
+                                            std::string* out_error,
+                                            const std::string& entry_point_name) {
+        return write_pe_image_impl(unit, custom_imports, out, out_error, entry_point_name, false, "");
+    }
+
+    bool GrassObjWriter::write_pe_dll(const CompiledUnit& unit,
+                                     const std::string& dll_name,
+                                     BinaryBuffer& out,
+                                     std::string* out_error) {
+        std::vector<WinLibraryImport> empty_imports;
+        return write_pe_image_impl(unit, empty_imports, out, out_error, "DllMain", true, dll_name);
+    }
+
+    bool GrassObjWriter::write_pe_dll_file(const CompiledUnit& unit,
+                                          const std::string& filename,
+                                          std::string* out_error) {
+        BinaryBuffer buf;
+        if (!write_pe_dll(unit, filename, buf, out_error)) {
+            return false;
+        }
+        if (!buf.write_to_file(filename)) {
+            if (out_error) *out_error = "Failed to write PE DLL to " + filename;
+            return false;
+        }
         return true;
     }
 

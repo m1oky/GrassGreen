@@ -28,6 +28,7 @@ struct SemaType {
     SemaTypeKind kind = SemaTypeKind::Unknown;
     std::string name;
     int pointer_depth = 0;
+    bool is_reference = false;
     std::shared_ptr<SemaType> element_type = nullptr;
 
     SemaType() = default;
@@ -106,7 +107,10 @@ struct SemaType {
                 if (target.kind == SemaTypeKind::Int || target.kind == SemaTypeKind::Any) return true;
                 return false;
             }
-            if (target.is_pointer() && is_pointer()) {
+            if (target.is_reference && is_pointer() && element_type) {
+            if (element_type->is_assignable_to(target, strict)) return true;
+        }
+        if (target.is_pointer() && is_pointer()) {
                 if (target.is_void_or_null_ptr() || is_void_or_null_ptr() || equals(target)) return true;
                 return false;
             }
@@ -119,6 +123,9 @@ struct SemaType {
         }
         if (target.is_any() || is_any()) return true;
         if (target.is_unknown() || is_unknown()) return true;
+        if (target.is_reference && is_pointer() && element_type) {
+            if (element_type->is_assignable_to(target, strict)) return true;
+        }
         if (target.is_pointer() && is_pointer()) {
             if (target.is_void_or_null_ptr() || is_void_or_null_ptr() || equals(target)) return true;
             return false;
@@ -166,6 +173,9 @@ struct VariableSymbol {
     bool is_initialized = false;
     bool is_volatile = false;
     bool is_extern_c = false;
+    bool is_export_c = false;
+    bool is_extern_cpp = false;
+    bool is_export_cpp = false;
 };
 
 struct FunctionSymbol {
@@ -178,8 +188,11 @@ struct FunctionSymbol {
     bool is_method = false;
     bool is_variadic = false;
     bool is_destructor = false;
+    bool is_const_method = false;
     bool is_extern_c = false;
     bool is_export_c = false;
+    bool is_extern_cpp = false;
+    bool is_export_cpp = false;
     std::string struct_name;
 };
 
@@ -196,6 +209,8 @@ struct StructSymbol {
     bool has_destructor = false;
     bool has_explicit_destructor = false;
     bool is_packed = false;
+    bool is_extern_cpp = false;
+    bool is_export_cpp = false;
 };
 
 struct EnumSymbol {

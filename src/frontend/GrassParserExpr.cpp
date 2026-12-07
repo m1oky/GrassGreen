@@ -155,6 +155,17 @@ bool GrassParser::isTypeStart(size_t offset) const {
     if (isTypeName(peek(offset).text)) return true;
     if (peek(offset).kind == TOK_IDENT) {
         size_t off = offset + 1;
+        std::string qn = peek(offset).text;
+        while (peek(off).kind == TOK_COLON_COLON && peek(off + 1).kind == TOK_IDENT) {
+            qn += "::" + peek(off + 1).text;
+            off += 2;
+        }
+        if (isTypeName(qn)) return true;
+        if (off > offset + 1) {
+            if (peek(off).kind == TOK_IDENT && peek(off).text == "const") off++;
+            if (peek(off).kind == TOK_STAR || peek(off).kind == TOK_AMP || peek(off).kind == TOK_AND) return true;
+            if (peek(off).kind == TOK_IDENT) return true;
+        }
         while (peek(off).kind == TOK_STAR) off++;
         if (peek(off).kind == TOK_IDENT) return true;
     }
@@ -218,11 +229,15 @@ bool GrassParser::isCastTypeAhead(size_t start_off, size_t& out_rparen_off) cons
 bool GrassParser::parseTypeSpec(std::string& out_type, int& out_ptr_depth, TypeRef* out_ref) {
     out_ptr_depth = 0;
     bool is_vol = false;
+    bool is_const_qual = false;
+    bool is_pointee_const = false;
+    RefKind ref_kind = RefKind::None;
     SourceSpan mod_sp;
     bool has_mod_sp = false;
     while (peek().kind == TOK_IDENT && (peek().text == "volatile" || peek().text == "const")) {
         if (!has_mod_sp) { mod_sp = peek().span; has_mod_sp = true; }
         if (peek().text == "volatile") is_vol = true;
+        if (peek().text == "const") is_const_qual = true;
         advance();
     }
 
@@ -252,8 +267,21 @@ bool GrassParser::parseTypeSpec(std::string& out_type, int& out_ptr_depth, TypeR
             out_ptr_depth++;
             end_sp = peek(-1).span;
         }
+        if (checkIdent("const")) {
+            is_const_qual = true;
+            end_sp = advance().span;
+        }
+        if (match(TOK_AMP)) {
+            ref_kind = RefKind::LValue;
+            end_sp = peek(-1).span;
+        } else if (match(TOK_AND)) {
+            ref_kind = RefKind::RValue;
+            end_sp = peek(-1).span;
+        }
         if (out_ref) {
-            *out_ref = TypeRef(out_type, out_ptr_depth, SourceSpan::merge(start_sp, end_sp), is_vol || inner_ref.is_volatile);
+            *out_ref = TypeRef(out_type, out_ptr_depth, SourceSpan::merge(start_sp, end_sp),
+                               is_vol || inner_ref.is_volatile,
+                               is_const_qual, inner_ref.is_const || is_pointee_const, ref_kind);
         }
         return true;
     }
@@ -303,12 +331,40 @@ bool GrassParser::parseTypeSpec(std::string& out_type, int& out_ptr_depth, TypeR
             break;
         }
     }
+    if (checkIdent("const")) {
+        is_const_qual = true;
+        end_sp = advance().span;
+    }
     while (match(TOK_STAR)) {
+        if (is_const_qual) {
+            is_pointee_const = true;
+            is_const_qual = false;
+        }
         out_ptr_depth++;
+        end_sp = peek(-1).span;
+        if (checkIdent("const")) {
+            is_const_qual = true;
+            end_sp = advance().span;
+        }
+    }
+    if (match(TOK_AMP)) {
+        ref_kind = RefKind::LValue;
+        if (is_const_qual) {
+            is_pointee_const = true;
+            is_const_qual = false;
+        }
+        end_sp = peek(-1).span;
+    } else if (match(TOK_AND)) {
+        ref_kind = RefKind::RValue;
+        if (is_const_qual) {
+            is_pointee_const = true;
+            is_const_qual = false;
+        }
         end_sp = peek(-1).span;
     }
     if (out_ref) {
-        *out_ref = TypeRef(out_type, out_ptr_depth, SourceSpan::merge(start_sp, end_sp), is_vol);
+        *out_ref = TypeRef(out_type, out_ptr_depth, SourceSpan::merge(start_sp, end_sp), is_vol,
+                           is_const_qual, is_pointee_const, ref_kind);
     }
     return true;
 }

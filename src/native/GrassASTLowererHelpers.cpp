@@ -25,31 +25,90 @@ namespace grass::codegen {
         return ns + "::" + name;
     }
 
+    std::vector<cppabi::ScopeEntry> ASTLowerer::build_namespace_scopes() const {
+        std::vector<cppabi::ScopeEntry> scopes;
+        for (const auto& entry : namespace_stack_) {
+            size_t start = 0;
+            while (start < entry.size()) {
+                size_t sep = entry.find("::", start);
+                std::string part = (sep == std::string::npos)
+                    ? entry.substr(start)
+                    : entry.substr(start, sep - start);
+                if (!part.empty()) {
+                    scopes.push_back({ part, cppabi::ScopeKind::Namespace });
+                }
+                if (sep == std::string::npos) break;
+                start = sep + 2;
+            }
+        }
+        return scopes;
+    }
+
+    std::string ASTLowerer::resolve_class_name(const std::string& name) const {
+        if (!oop_mgr_ || name.empty()) return "";
+        if (oop_mgr_->has_class(name)) return name;
+        auto cit = cpp_class_aliases_.find(name);
+        if (cit != cpp_class_aliases_.end() && oop_mgr_->has_class(cit->second)) {
+            return cit->second;
+        }
+        auto sit = using_symbols_.find(name);
+        if (sit != using_symbols_.end()) {
+            if (oop_mgr_->has_class(sit->second)) return sit->second;
+            auto scit = cpp_class_aliases_.find(sit->second);
+            if (scit != cpp_class_aliases_.end() && oop_mgr_->has_class(scit->second)) return scit->second;
+        }
+        if (!namespace_stack_.empty() && name.find("::") == std::string::npos) {
+            std::string q = current_namespace() + "::" + name;
+            if (oop_mgr_->has_class(q)) return q;
+            auto qcit = cpp_class_aliases_.find(q);
+            if (qcit != cpp_class_aliases_.end() && oop_mgr_->has_class(qcit->second)) return qcit->second;
+        }
+        for (const auto& uns : using_namespaces_) {
+            std::string q = uns + "::" + name;
+            if (oop_mgr_->has_class(q)) return q;
+            auto ucit = cpp_class_aliases_.find(q);
+            if (ucit != cpp_class_aliases_.end() && oop_mgr_->has_class(ucit->second)) return ucit->second;
+        }
+        return "";
+    }
+
     std::string ASTLowerer::resolve_callee(const std::string& callee) const {
+        auto lookup_candidate = [&](const std::string& cand) -> std::string {
+            auto ait = cpp_func_aliases_.find(cand);
+            if (ait != cpp_func_aliases_.end()) {
+                if (module_.get_function(ait->second)) return ait->second;
+                return ait->second;
+            }
+            if (cand.find("::") != std::string::npos) {
+                std::string mangled = grass::sema::GrassSema::mangleName(cand);
+                if (module_.get_function(mangled)) return mangled;
+                if (module_.get_function(cand)) return cand;
+            }
+            return "";
+        };
+
         if (callee.find("::") != std::string::npos) {
-            std::string mangled = grass::sema::GrassSema::mangleName(callee);
-            if (module_.get_function(mangled)) return mangled;
-            if (module_.get_function(callee)) return callee;
-            return mangled;
+            std::string found = lookup_candidate(callee);
+            if (!found.empty()) return found;
+            return grass::sema::GrassSema::mangleName(callee);
         }
         auto sit = using_symbols_.find(callee);
         if (sit != using_symbols_.end()) {
-            std::string mangled = grass::sema::GrassSema::mangleName(sit->second);
-            if (module_.get_function(mangled)) return mangled;
-            if (module_.get_function(sit->second)) return sit->second;
+            std::string found = lookup_candidate(sit->second);
+            if (!found.empty()) return found;
         }
         if (!namespace_stack_.empty()) {
             std::string q = current_namespace() + "::" + callee;
-            std::string mangled = grass::sema::GrassSema::mangleName(q);
-            if (module_.get_function(mangled)) return mangled;
-            if (module_.get_function(q)) return q;
+            std::string found = lookup_candidate(q);
+            if (!found.empty()) return found;
         }
         for (const auto& uns : using_namespaces_) {
             std::string q = uns + "::" + callee;
-            std::string mangled = grass::sema::GrassSema::mangleName(q);
-            if (module_.get_function(mangled)) return mangled;
-            if (module_.get_function(q)) return q;
+            std::string found = lookup_candidate(q);
+            if (!found.empty()) return found;
         }
+        auto direct_alias = cpp_func_aliases_.find(callee);
+        if (direct_alias != cpp_func_aliases_.end()) return direct_alias->second;
         return callee;
     }
 
@@ -107,8 +166,25 @@ namespace grass::codegen {
         if (b.struct_type_name.empty() || !oop_mgr_) return;
         const auto* cd = oop_mgr_->get_class(b.struct_type_name);
         if (!cd || !cd->has_destructor) return;
-        std::string dtor_name = oop_mgr_->get_destructor_name(cd->name);
+        const auto* dmd = cd->find_method("dtor");
+        std::string dtor_name = (cd->is_extern_cpp && dmd && !dmd->mangled_name.empty())
+            ? dmd->mangled_name
+            : oop_mgr_->get_destructor_name(cd->name);
         ir::IRType* struct_ptr_t = ctx_.get_ptr_type(cd->ir_struct_type);
+        auto emit_dtor_call = [&](ir::ValueId ptr_val) {
+            builder_.create_call(dtor_name, ctx_.get_void_type(), { ptr_val });
+            if (cd->is_extern_cpp) {
+                if (const auto* bca = oop_mgr_->abi_bridge().get_class_abi(cd->name)) {
+                    auto lit = bca->lowered_methods.find("dtor");
+                    if (lit != bca->lowered_methods.end()) {
+                        if (auto* bb = builder_.get_insert_block(); bb && !bb->instructions.empty()) {
+                            bb->instructions.back()->cpp_lowered_call =
+                                std::make_shared<cppabi::LoweredFunction>(lit->second);
+                        }
+                    }
+                }
+            }
+        };
         if (b.type && b.type->is_pointer()) {
             ir::ValueId obj_ptr = builder_.create_load(b.alloca_id, cd->name + "_dtor_ptr");
             ir::ValueId null_ptr = builder_.create_const_int(b.type, 0);
@@ -118,12 +194,12 @@ namespace grass::codegen {
             builder_.create_branch(is_nn, bb_call, bb_skip);
             builder_.set_insert_point(bb_call);
             ir::ValueId cast_ptr = coerce_type(obj_ptr, struct_ptr_t);
-            builder_.create_call(dtor_name, ctx_.get_void_type(), { cast_ptr });
+            emit_dtor_call(cast_ptr);
             builder_.create_jump(bb_skip);
             builder_.set_insert_point(bb_skip);
         } else {
             ir::ValueId cast_ptr = coerce_type(b.alloca_id, struct_ptr_t);
-            builder_.create_call(dtor_name, ctx_.get_void_type(), { cast_ptr });
+            emit_dtor_call(cast_ptr);
         }
     }
 
@@ -147,7 +223,22 @@ namespace grass::codegen {
                 if (fcd && fcd->has_destructor) {
                     ir::ValueId fptr = oop_mgr_->emit_field_gep(builder_, this_ptr, struct_name, it->name, it->name + "_dtor_gep");
                     if (fptr != ir::kInvalidValueId) {
-                        builder_.create_call(oop_mgr_->get_destructor_name(fcd->name), ctx_.get_void_type(), { fptr });
+                        const auto* fdmd = fcd->find_method("dtor");
+                        std::string dname = (fcd->is_extern_cpp && fdmd && !fdmd->mangled_name.empty())
+                            ? fdmd->mangled_name
+                            : oop_mgr_->get_destructor_name(fcd->name);
+                        builder_.create_call(dname, ctx_.get_void_type(), { fptr });
+                        if (fcd->is_extern_cpp) {
+                            if (const auto* bca = oop_mgr_->abi_bridge().get_class_abi(fcd->name)) {
+                                auto lit = bca->lowered_methods.find("dtor");
+                                if (lit != bca->lowered_methods.end()) {
+                                    if (auto* bb = builder_.get_insert_block(); bb && !bb->instructions.empty()) {
+                                        bb->instructions.back()->cpp_lowered_call =
+                                            std::make_shared<cppabi::LoweredFunction>(lit->second);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -627,6 +718,33 @@ namespace grass::codegen {
         if (offset + 1 <= total_sz) copy_chunk(1, ctx_.get_i8_type());
     }
 
+    bool ASTLowerer::is_unsigned_type_name(const std::string& tn) {
+        return tn == "u8" || tn == "u16" || tn == "u32" || tn == "u64" ||
+               tn == "uint8" || tn == "uint16" || tn == "uint32" || tn == "uint64" ||
+               tn == "uint8_t" || tn == "uint16_t" || tn == "uint32_t" || tn == "uint64_t" ||
+               tn == "usize" || tn == "size_t" || tn == "byte";
+    }
+
+    void ASTLowerer::mark_val_unsigned(ir::ValueId vid, bool is_u) {
+        if (!vid) return;
+        if (is_u) unsigned_values_.insert(vid);
+        else unsigned_values_.erase(vid);
+    }
+
+    bool ASTLowerer::is_val_unsigned(ir::ValueId vid) const {
+        return vid && unsigned_values_.count(vid) > 0;
+    }
+
+    void ASTLowerer::mark_ptr_pointee_unsigned(ir::ValueId vid, bool is_u) {
+        if (!vid) return;
+        if (is_u) unsigned_pointee_ptrs_.insert(vid);
+        else unsigned_pointee_ptrs_.erase(vid);
+    }
+
+    bool ASTLowerer::is_ptr_pointee_unsigned(ir::ValueId vid) const {
+        return vid && unsigned_pointee_ptrs_.count(vid) > 0;
+    }
+
     std::string ASTLowerer::add_rodata_string(const std::string& str) {
         std::string sym_name = ".Lstr_" + std::to_string(string_counter_++);
         uint64_t offset = rodata_.size();
@@ -660,10 +778,15 @@ namespace grass::codegen {
         if (src_type->is_integer() && target_type->is_integer()) {
             uint32_t src_bits = src_type->bit_width();
             uint32_t tgt_bits = target_type->bit_width();
+            bool src_u = is_val_unsigned(val);
             if (src_bits > tgt_bits) {
-                return builder_.create_trunc(val, target_type);
+                ir::ValueId res = builder_.create_trunc(val, target_type);
+                if (src_u) mark_val_unsigned(res);
+                return res;
             } else if (src_bits < tgt_bits) {
-                return builder_.create_sext(val, target_type);
+                ir::ValueId res = src_u ? builder_.create_zext(val, target_type) : builder_.create_sext(val, target_type);
+                if (src_u) mark_val_unsigned(res);
+                return res;
             }
             return val;
         }
@@ -760,6 +883,259 @@ namespace grass::codegen {
             st->is_volatile = true;
         }
         return st;
+    }
+
+    bool ASTLowerer::is_known_interp_ident(const std::string& id) const {
+        if (lookup_var(id) != nullptr) return true;
+        if (enum_defs_.count(id) || unscoped_enum_vals_.count(id)) return true;
+        if (extern_c_funcs_.count(id)) return true;
+        std::string resolved = resolve_callee(id);
+        if (module_.get_function(resolved) != nullptr || module_.get_function(id) != nullptr) return true;
+        return false;
+    }
+
+    ir::ValueId ASTLowerer::emit_cstr_concat(ir::ValueId a, ir::ValueId b) {
+        ir::IRType* ptr_i8 = ctx_.get_ptr_type(ctx_.get_i8_type());
+        return builder_.create_call("grass_str_concat", ptr_i8, { coerce_type(a, ptr_i8), coerce_type(b, ptr_i8) });
+    }
+
+    ir::ValueId ASTLowerer::emit_f64_to_cstr(ir::ValueId fval) {
+        ir::IRType* ptr_i8 = ctx_.get_ptr_type(ctx_.get_i8_type());
+        ir::IRType* f64_t = ctx_.get_f64_type();
+        ir::IRType* i64_t = ctx_.get_i64_type();
+        constexpr const char* kHelperName = "__grass_f64_to_str";
+        if (!module_.get_function(kHelperName)) {
+            ir::IRFunction* saved_fn = builder_.get_function();
+            ir::BasicBlock* saved_bb = builder_.get_insert_block();
+
+            ir::IRFunction* fn = module_.create_function(kHelperName, ptr_i8);
+            fn->add_argument("v", f64_t);
+            ir::ValueId v = fn->arguments[0].id;
+
+            ir::BasicBlock* entry_bb = fn->create_block("entry");
+            ir::BasicBlock* neg_bb = fn->create_block("neg");
+            ir::BasicBlock* abs_bb = fn->create_block("abs");
+            ir::BasicBlock* sign_bb = fn->create_block("sign");
+            ir::BasicBlock* frac_bb = fn->create_block("frac");
+            ir::BasicBlock* ret_whole_bb = fn->create_block("ret_whole");
+            ir::BasicBlock* nonz_bb = fn->create_block("nonz");
+            ir::BasicBlock* tenth_bb = fn->create_block("tenth");
+            ir::BasicBlock* hundredth_bb = fn->create_block("hundredth");
+            ir::BasicBlock* lt10_bb = fn->create_block("lt10");
+            ir::BasicBlock* ge10_bb = fn->create_block("ge10");
+
+            std::string sym_minus = add_rodata_string("-");
+            std::string sym_dot = add_rodata_string(".");
+            std::string sym_dot0 = add_rodata_string(".0");
+
+            builder_.set_function(fn);
+            builder_.set_insert_point(entry_bb);
+            ir::ValueId zero_f = builder_.create_const_f64(0.0);
+            ir::ValueId is_neg = builder_.create_fcmp(ir::FCmpCond::OLT, v, zero_f);
+            builder_.create_branch(is_neg, neg_bb, abs_bb);
+
+            builder_.set_insert_point(neg_bb);
+            ir::ValueId neg_v = builder_.create_fneg(v);
+            builder_.create_jump(abs_bb);
+
+            builder_.set_insert_point(abs_bb);
+            ir::ValueId abs_v = builder_.create_phi(f64_t, "abs_v");
+            builder_.add_phi_incoming(abs_v, entry_bb, v);
+            builder_.add_phi_incoming(abs_v, neg_bb, neg_v);
+            ir::ValueId c100_f = builder_.create_const_f64(100.0);
+            ir::ValueId c_half = builder_.create_const_f64(0.5);
+            ir::ValueId scaled_f = builder_.create_fadd(builder_.create_fmul(abs_v, c100_f), c_half);
+            ir::ValueId scaled = builder_.create_fptosi(scaled_f, i64_t);
+            ir::ValueId c100_i = builder_.create_const_i64(100);
+            ir::ValueId c10_i = builder_.create_const_i64(10);
+            ir::ValueId c0_i = builder_.create_const_i64(0);
+            ir::ValueId whole = builder_.create_sdiv(scaled, c100_i);
+            ir::ValueId frac = builder_.create_srem(scaled, c100_i);
+            ir::ValueId whole_s = builder_.create_call("int_to_str", ptr_i8, { whole });
+            ir::ValueId gt0 = builder_.create_icmp_sgt(scaled, c0_i);
+            ir::ValueId has_neg = builder_.create_and(is_neg, gt0);
+            builder_.create_branch(has_neg, sign_bb, frac_bb);
+
+            builder_.set_insert_point(sign_bb);
+            ir::ValueId minus_s = builder_.create_call(sym_minus, ptr_i8, {});
+            ir::ValueId prefixed = builder_.create_call("grass_str_concat", ptr_i8, { minus_s, whole_s });
+            builder_.create_jump(frac_bb);
+
+            builder_.set_insert_point(frac_bb);
+            ir::ValueId base_s = builder_.create_phi(ptr_i8, "base_s");
+            builder_.add_phi_incoming(base_s, abs_bb, whole_s);
+            builder_.add_phi_incoming(base_s, sign_bb, prefixed);
+            ir::ValueId is_zf = builder_.create_icmp_eq(frac, c0_i);
+            builder_.create_branch(is_zf, ret_whole_bb, nonz_bb);
+
+            builder_.set_insert_point(ret_whole_bb);
+            builder_.create_ret(base_s);
+
+            builder_.set_insert_point(nonz_bb);
+            ir::ValueId mod10 = builder_.create_srem(frac, c10_i);
+            ir::ValueId is_tenth = builder_.create_icmp_eq(mod10, c0_i);
+            builder_.create_branch(is_tenth, tenth_bb, hundredth_bb);
+
+            builder_.set_insert_point(tenth_bb);
+            ir::ValueId t_val = builder_.create_sdiv(frac, c10_i);
+            ir::ValueId t_str = builder_.create_call("int_to_str", ptr_i8, { t_val });
+            ir::ValueId t_dot = builder_.create_call(sym_dot, ptr_i8, {});
+            ir::ValueId t_sfx = builder_.create_call("grass_str_concat", ptr_i8, { t_dot, t_str });
+            builder_.create_ret(builder_.create_call("grass_str_concat", ptr_i8, { base_s, t_sfx }));
+
+            builder_.set_insert_point(hundredth_bb);
+            ir::ValueId is_lt10 = builder_.create_icmp_slt(frac, c10_i);
+            builder_.create_branch(is_lt10, lt10_bb, ge10_bb);
+
+            builder_.set_insert_point(lt10_bb);
+            ir::ValueId l_str = builder_.create_call("int_to_str", ptr_i8, { frac });
+            ir::ValueId l_dot0 = builder_.create_call(sym_dot0, ptr_i8, {});
+            ir::ValueId l_sfx = builder_.create_call("grass_str_concat", ptr_i8, { l_dot0, l_str });
+            builder_.create_ret(builder_.create_call("grass_str_concat", ptr_i8, { base_s, l_sfx }));
+
+            builder_.set_insert_point(ge10_bb);
+            ir::ValueId g_str = builder_.create_call("int_to_str", ptr_i8, { frac });
+            ir::ValueId g_dot = builder_.create_call(sym_dot, ptr_i8, {});
+            ir::ValueId g_sfx = builder_.create_call("grass_str_concat", ptr_i8, { g_dot, g_str });
+            builder_.create_ret(builder_.create_call("grass_str_concat", ptr_i8, { base_s, g_sfx }));
+
+            fn->rebuild_cfg();
+            builder_.set_function(saved_fn);
+            builder_.set_insert_point(saved_bb);
+        }
+        return builder_.create_call(kHelperName, ptr_i8, { coerce_type(fval, f64_t) });
+    }
+
+    ir::ValueId ASTLowerer::value_to_cstr(ir::ValueId val) {
+        ir::IRType* ptr_i8 = ctx_.get_ptr_type(ctx_.get_i8_type());
+        ir::IRType* vt = (val && builder_.get_function()->has_value(val)) ? builder_.get_function()->get_value(val).type : nullptr;
+        if (!vt) return builder_.create_call(add_rodata_string(""), ptr_i8, {});
+        if (vt->is_pointer()) return coerce_type(val, ptr_i8);
+        if (vt->is_floating_point()) return emit_f64_to_cstr(val);
+        if (vt->is_bool()) {
+            ir::BasicBlock* cur_bb = builder_.get_insert_block();
+            ir::BasicBlock* t_bb = builder_.create_block("bstr_t");
+            ir::BasicBlock* f_bb = builder_.create_block("bstr_f");
+            ir::BasicBlock* m_bb = builder_.create_block("bstr_m");
+            std::string sym_t = add_rodata_string("true");
+            std::string sym_f = add_rodata_string("false");
+            builder_.create_branch(val, t_bb, f_bb);
+            builder_.set_insert_point(t_bb);
+            ir::ValueId st = builder_.create_call(sym_t, ptr_i8, {});
+            builder_.create_jump(m_bb);
+            builder_.set_insert_point(f_bb);
+            ir::ValueId sf = builder_.create_call(sym_f, ptr_i8, {});
+            builder_.create_jump(m_bb);
+            builder_.set_insert_point(m_bb);
+            ir::ValueId res = builder_.create_phi(ptr_i8, "bstr");
+            builder_.add_phi_incoming(res, t_bb, st);
+            builder_.add_phi_incoming(res, f_bb, sf);
+            (void)cur_bb;
+            return res;
+        }
+        return builder_.create_call("int_to_str", ptr_i8, { coerce_type(val, ctx_.get_i64_type()) });
+    }
+
+    ir::ValueId ASTLowerer::emit_token_slice_expr(std::vector<GrassToken> expr_tokens, std::string& error) {
+        ir::IRType* ptr_i8 = ctx_.get_ptr_type(ctx_.get_i8_type());
+        if (expr_tokens.empty()) {
+            return builder_.create_call(add_rodata_string(""), ptr_i8, {});
+        }
+        // Check for top-level '+' chain containing string terms so UI expr like "val: " + x + " px" works cleanly
+        std::vector<std::vector<GrassToken>> plus_parts;
+        int pdepth = 0;
+        size_t start = 0;
+        bool has_top_plus = false;
+        bool any_string_term = false;
+        for (size_t i = 0; i < expr_tokens.size(); ++i) {
+            if (expr_tokens[i].kind == TOK_LPAREN || expr_tokens[i].kind == TOK_LBRACKET) pdepth++;
+            else if (expr_tokens[i].kind == TOK_RPAREN || expr_tokens[i].kind == TOK_RBRACKET) pdepth--;
+            else if (pdepth == 0 && expr_tokens[i].kind == TOK_PLUS) {
+                has_top_plus = true;
+                plus_parts.emplace_back(expr_tokens.begin() + start, expr_tokens.begin() + i);
+                start = i + 1;
+            }
+            if (expr_tokens[i].kind == TOK_STRING) any_string_term = true;
+        }
+        if (has_top_plus && any_string_term) {
+            plus_parts.emplace_back(expr_tokens.begin() + start, expr_tokens.end());
+            ir::ValueId acc = 0;
+            for (auto& term : plus_parts) {
+                ir::ValueId tv = emit_token_slice_expr(std::move(term), error);
+                if (!tv) return 0;
+                ir::ValueId ts = value_to_cstr(tv);
+                acc = acc ? emit_cstr_concat(acc, ts) : ts;
+            }
+            return acc ? acc : builder_.create_call(add_rodata_string(""), ptr_i8, {});
+        }
+
+        expr_tokens.emplace_back(TOK_EOF, "", 0.0);
+        std::vector<GrassToken> saved_toks = std::move(tokens_);
+        size_t saved_pos = pos_;
+        std::string saved_struct = last_struct_name_;
+        tokens_ = std::move(expr_tokens);
+        pos_ = 0;
+        ir::ValueId v = parse_expression(error);
+        tokens_ = std::move(saved_toks);
+        pos_ = saved_pos;
+        last_struct_name_ = saved_struct;
+        return v;
+    }
+
+    ir::ValueId ASTLowerer::emit_string_with_interp(const std::string& s, std::string& error) {
+        ir::IRType* ptr_i8 = ctx_.get_ptr_type(ctx_.get_i8_type());
+        std::vector<StringInterpPart> parts;
+        if (!splitInterpolatedString(s, [&](const std::string& id) { return is_known_interp_ident(id); }, parts) || parts.empty()) {
+            return builder_.create_call(add_rodata_string(s), ptr_i8, {});
+        }
+        ir::ValueId acc = 0;
+        for (const auto& p : parts) {
+            ir::ValueId seg = 0;
+            if (p.is_expr) {
+                ir::ValueId ev = emit_token_slice_expr(p.expr_tokens, error);
+                if (!ev) return 0;
+                seg = value_to_cstr(ev);
+            } else {
+                seg = builder_.create_call(add_rodata_string(p.text), ptr_i8, {});
+            }
+            acc = acc ? emit_cstr_concat(acc, seg) : seg;
+        }
+        return acc ? acc : builder_.create_call(add_rodata_string(""), ptr_i8, {});
+    }
+
+    bool ASTLowerer::emit_ui_wrapped_cmd(const std::string& cmd_prefix, const std::vector<GrassToken>& expr_tokens,
+                                         const std::string& cmd_suffix, std::string& error) {
+        ir::IRType* ptr_i8 = ctx_.get_ptr_type(ctx_.get_i8_type());
+        if (expr_tokens.empty()) {
+            ir::ValueId s = builder_.create_call(add_rodata_string(cmd_prefix + cmd_suffix), ptr_i8, {});
+            builder_.create_call("gui_cmd", ctx_.get_void_type(), { s });
+            return true;
+        }
+        if (expr_tokens.size() == 1 && expr_tokens[0].kind == TOK_STRING) {
+            std::string raw = expr_tokens[0].text;
+            std::vector<StringInterpPart> parts;
+            if (!splitInterpolatedString(raw, [&](const std::string& id) { return is_known_interp_ident(id); }, parts)) {
+                ir::ValueId s = builder_.create_call(add_rodata_string(cmd_prefix + raw + cmd_suffix), ptr_i8, {});
+                builder_.create_call("gui_cmd", ctx_.get_void_type(), { s });
+                return true;
+            }
+        }
+        ir::ValueId acc = builder_.create_call(add_rodata_string(cmd_prefix), ptr_i8, {});
+        ir::ValueId mid = 0;
+        if (expr_tokens.size() == 1 && expr_tokens[0].kind == TOK_STRING) {
+            mid = emit_string_with_interp(expr_tokens[0].text, error);
+        } else {
+            mid = emit_token_slice_expr(expr_tokens, error);
+            if (mid) mid = value_to_cstr(mid);
+        }
+        if (!mid) return false;
+        acc = emit_cstr_concat(acc, mid);
+        if (!cmd_suffix.empty()) {
+            ir::ValueId sfx = builder_.create_call(add_rodata_string(cmd_suffix), ptr_i8, {});
+            acc = emit_cstr_concat(acc, sfx);
+        }
+        builder_.create_call("gui_cmd", ctx_.get_void_type(), { acc });
+        return true;
     }
 
     ASTLowerer::ASTLowerer(const std::vector<GrassToken>& tokens,

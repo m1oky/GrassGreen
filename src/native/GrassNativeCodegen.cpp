@@ -1,4 +1,5 @@
 #include "native/GrassNativeCodegen.h"
+#include "native/cpp_abi_bridge.hpp"
 #include "native/GrassNativeDebug.h"
 #include "frontend/GrassImport.h"
 #include "frontend/GrassSema.h"
@@ -232,6 +233,34 @@ namespace grass::codegen {
         return "Unknown";
     }
 
+    CppAbiMode NativeCompiler::parse_cpp_abi(const std::string& str) {
+        if (str == "msvc" || str == "MsvcX64" || str == "ms") return CppAbiMode::Msvc;
+        if (str == "mingw" || str == "MinGWX64") return CppAbiMode::MinGW;
+        if (str == "itanium" || str == "ItaniumX64" || str == "sysv") return CppAbiMode::Itanium;
+        return CppAbiMode::Auto;
+    }
+
+    CppAbiMode NativeCompiler::resolve_cpp_abi(const NativeCodegenOptions& opts) {
+        if (opts.cpp_abi != CppAbiMode::Auto) return opts.cpp_abi;
+        if (opts.target == "linux" || opts.abi == TargetABI::SysV64) {
+            return CppAbiMode::Itanium;
+        }
+        if (opts.use_gcc || opts.linker_mode == "gcc") {
+            return CppAbiMode::MinGW;
+        }
+        return CppAbiMode::Msvc;
+    }
+
+    std::string NativeCompiler::cpp_abi_to_string(CppAbiMode mode) {
+        switch (mode) {
+            case CppAbiMode::Auto: return "Auto";
+            case CppAbiMode::Itanium: return "ItaniumX64";
+            case CppAbiMode::Msvc: return "MsvcX64";
+            case CppAbiMode::MinGW: return "MinGWX64";
+        }
+        return "Auto";
+    }
+
     static bool run_lower_ast_with_loc(const std::vector<GrassToken>& tokens,
                                          ir::IRModule& module,
                                          std::vector<uint8_t>& rodata,
@@ -243,7 +272,8 @@ namespace grass::codegen {
                                          INativeMemoryDelegate* mem_del,
                                          INativeStdlibDelegate* stdlib_del,
                                          std::string& out_err_file,
-                                         int& out_err_line) {
+                                         int& out_err_line,
+                                         bool gui_located = false) {
         auto profile = freestanding ? grass::native::RuntimeProfile::Freestanding : grass::native::RuntimeProfile::FullOS;
         auto& stdlib = grass::native::GrassNativeStdlib::instance();
         stdlib.initialize(module.context);
@@ -264,6 +294,7 @@ namespace grass::codegen {
 
         ASTLowerer lowerer(tokens, module, rodata, rodata_symbols, source_path, freestanding,
                            oop_del, mem_del, stdlib_del, &oop_mgr, &mem_mgr);
+        lowerer.set_gui_located(gui_located);
         if (!lowerer.lower(error)) {
             out_err_file = lowerer.last_error_file();
             out_err_line = lowerer.last_error_line();
@@ -280,9 +311,10 @@ namespace grass::codegen {
                                          const std::string& source_path) {
         std::string err_file;
         int err_line = 0;
+        module.cpp_abi_target = resolve_cppabi_target(options_);
         if (!run_lower_ast_with_loc(tokens, module, rodata, rodata_symbols, error, source_path,
                                     options_.freestanding, oop_delegate_.get(), memory_delegate_.get(), stdlib_delegate_.get(),
-                                    err_file, err_line)) {
+                                    err_file, err_line, options_.gui_located)) {
             if (!err_file.empty() && err_line > 0) {
                 error = err_file + ":" + std::to_string(err_line) + ": " + error;
             } else if (err_line > 0) {
@@ -329,9 +361,11 @@ namespace grass::codegen {
             return false;
         }
         out << kEmbeddedRuntimeC << "\n";
+        out << "void gout_flush(void) { fflush(stdout); }\n";
         out << grass::debug::generate_runtime_crash_handler_c() << "\n";
         out << R"(
-#if defined(_WIN32)
+#ifndef GRASS_SHARED_LIB
+#if defined(_WIN32) && defined(_MSC_VER)
 static void __cdecl grass_auto_init_veh(void) {
     grass_install_runtime_crash_handler();
 }
@@ -342,6 +376,7 @@ __attribute__((constructor)) static void grass_auto_init_sig(void) {
     grass_install_runtime_crash_handler();
 }
 #endif
+#endif
 )";
         out.close();
         return true;
@@ -351,8 +386,8 @@ __attribute__((constructor)) static void grass_auto_init_sig(void) {
                                          const std::string& base_name,
                                          NativeCodegenResult& res,
                                          std::string& error) {
-        // Flat Binary emission (skip if user only requested --emit-obj without --emit-bin)
-        if (!options_.emit_bin_path.empty() || (options_.freestanding && options_.emit_obj_path.empty())) {
+        // Flat Binary emission (skip if user only requested --emit-obj without --emit-bin or --shared)
+        if (!options_.emit_bin_path.empty() || (options_.freestanding && !options_.emit_shared && options_.emit_obj_path.empty())) {
             std::string bin_target = options_.emit_bin_path.empty() ? (base_name + ".bin") : options_.emit_bin_path;
             res.bin_file_created = bin_target;
             std::string map_file = base_name + ".map";
@@ -381,12 +416,178 @@ __attribute__((constructor)) static void grass_auto_init_sig(void) {
         return true;
     }
 
+    bool NativeCompiler::link_shared(const std::string& obj_path,
+                                     const std::string& lib_path,
+                                     const CompiledUnit& unit,
+                                     std::string& error) {
+        bool is_linux = (options_.target == "linux" || options_.abi == TargetABI::SysV64);
+
+        bool has_dllmain = false;
+        std::vector<const backend::SymbolDef*> exported_syms;
+        for (const auto& s : unit.symbols) {
+            if (!s.is_external) {
+                if (s.section == backend::SectionKind::Text && s.name == "DllMain") {
+                    has_dllmain = true;
+                }
+                if (s.is_exported) {
+                    exported_syms.push_back(&s);
+                }
+            }
+        }
+
+        // MSVC link.exe / lld-link path
+        if (options_.linker_mode == "msvc" || options_.linker_mode == "lld") {
+            if (is_linux) {
+                error = "MSVC/lld-link linker mode is only supported for Windows PE/COFF targets";
+                return false;
+            }
+            std::ostringstream cmd;
+            cmd << (options_.linker_mode == "lld" ? "lld-link" : "link.exe")
+                << " /NOLOGO /DLL /OUT:\"" << lib_path << "\" \"" << obj_path << "\"";
+            if (has_dllmain) {
+                cmd << " /ENTRY:DllMain";
+            } else if (options_.freestanding) {
+                cmd << " /NOENTRY";
+            } else {
+                cmd << " /NOENTRY";
+            }
+            for (const auto* es : exported_syms) {
+                cmd << " /EXPORT:" << es->name;
+                if (es->section != backend::SectionKind::Text) cmd << ",DATA";
+            }
+            for (const auto& li : options_.link_inputs) {
+                if (!li.empty() && li[0] == '-') cmd << " " << li;
+                else cmd << " \"" << li << "\"";
+            }
+            cmd << " kernel32.lib ws2_32.lib user32.lib";
+            int code = std::system(cmd.str().c_str());
+            if (code != 0) {
+                error = "Shared library linker failed with code " + std::to_string(code) + ": " + cmd.str();
+                return false;
+            }
+            return true;
+        }
+
+        // GCC / MinGW-w64 path
+        if (options_.use_gcc || options_.linker_mode == "gcc") {
+            bool uses_display = false;
+            for (const auto& s : unit.symbols) {
+                if (s.is_external && s.name.rfind("grass_display_", 0) == 0) {
+                    uses_display = true;
+                    break;
+                }
+            }
+
+            std::ostringstream cmd;
+            if (options_.freestanding) {
+                cmd << "gcc -shared";
+                if (is_linux) cmd << " -fPIC";
+                cmd << " -nostdlib -O2 \"" << obj_path << "\" -o \"" << lib_path << "\"";
+                for (const auto& li : options_.link_inputs) {
+                    if (!li.empty() && li[0] == '-') cmd << " " << li;
+                    else cmd << " \"" << li << "\"";
+                }
+                if (!is_linux) {
+                    if (has_dllmain) cmd << " -Wl,-e,DllMain";
+                    else cmd << " -Wl,-e,0";
+                    cmd << " -lkernel32 -lws2_32 -luser32";
+                }
+            } else {
+                std::string runtime_c;
+                if (!ensure_runtime_c_file(runtime_c, error)) return false;
+                if (uses_display && fs::exists("src/media/GrassDisplay.cpp")) {
+                    cmd << "g++ -shared";
+                    if (is_linux) cmd << " -fPIC";
+                    cmd << " -O2 -DGRASS_SHARED_LIB \"" << obj_path << "\" -x c \"" << runtime_c
+                        << "\" -x c++ -DGRASS_DISPLAY_C_EXPORTS -Isrc \"src/media/GrassDisplay.cpp\" -x none -o \"" << lib_path << "\"";
+                    for (const auto& li : options_.link_inputs) {
+                        if (!li.empty() && li[0] == '-') cmd << " " << li;
+                        else cmd << " \"" << li << "\"";
+                    }
+                    if (!is_linux) {
+                        cmd << " -lkernel32 -lws2_32 -luser32 -lgdi32 -ld3d11 -ldxgi -lm";
+                    } else {
+                        cmd << " -ldl -pthread -lm";
+                    }
+                } else {
+                    cmd << "gcc -shared";
+                    if (is_linux) cmd << " -fPIC";
+                    cmd << " -O2 -DGRASS_SHARED_LIB \"" << obj_path << "\" \"" << runtime_c << "\" -o \"" << lib_path << "\"";
+                    for (const auto& li : options_.link_inputs) {
+                        if (!li.empty() && li[0] == '-') cmd << " " << li;
+                        else cmd << " \"" << li << "\"";
+                    }
+                    if (!is_linux) {
+                        cmd << " -lkernel32 -lws2_32 -luser32 -lm";
+                    } else {
+                        cmd << " -lm";
+                    }
+                }
+            }
+
+            int code = std::system(cmd.str().c_str());
+            if (code != 0) {
+                error = "System shared library linker failed with code " + std::to_string(code) + ": " + cmd.str();
+                return false;
+            }
+            return true;
+        }
+
+        // Built-in standalone shared library emitters
+        if (is_linux) {
+            backend::ElfWriterConfig elf_cfg;
+            elf_cfg.auto_inject_syscalls = true;
+            elf_cfg.entry_symbol = "";
+            if (!backend::GrassElfWriter::write_elf_shared_file(unit, lib_path, elf_cfg, nullptr, &error)) {
+                return false;
+            }
+            return true;
+        }
+
+        if (!backend::GrassObjWriter::write_pe_dll_file(unit, lib_path, &error)) {
+            return false;
+        }
+
+        bool needs_vm_dll = false;
+        for (const auto& s : unit.symbols) {
+            if (s.is_external && backend::GrassObjWriter::detect_dll_for_symbol(s.name) == "grassvm.dll") {
+                needs_vm_dll = true;
+                break;
+            }
+        }
+        if (needs_vm_dll) {
+            std::error_code ec;
+            fs::path out_dir = fs::path(lib_path).parent_path();
+            if (out_dir.empty()) out_dir = fs::current_path();
+            fs::path dst_dll = out_dir / "grassvm.dll";
+            std::vector<fs::path> candidates = { fs::path("bin/grassvm.dll"), fs::path("grassvm.dll") };
+#if defined(_WIN32)
+            char exe_buf[MAX_PATH] = {};
+            if (GetModuleFileNameA(NULL, exe_buf, MAX_PATH) > 0) {
+                candidates.insert(candidates.begin(), fs::path(exe_buf).parent_path() / "grassvm.dll");
+            }
+#endif
+            for (const auto& src_dll : candidates) {
+                if (fs::exists(src_dll, ec)) {
+                    if (!fs::equivalent(src_dll, dst_dll, ec)) {
+                        fs::copy_file(src_dll, dst_dll, fs::copy_options::overwrite_existing, ec);
+                    }
+                    break;
+                }
+            }
+        }
+        return true;
+    }
+
     bool NativeCompiler::link_executable(const std::string& obj_path,
                                          const std::string& exe_path,
                                          const CompiledUnit& unit,
                                          std::string& error) {
-        if (options_.freestanding) {
+        if (options_.freestanding && !options_.emit_shared) {
             return true;
+        }
+        if (options_.emit_shared) {
+            return link_shared(obj_path, exe_path, unit, error);
         }
 
         // If user explicitly requested gcc linker via --use-gcc
@@ -405,6 +606,10 @@ __attribute__((constructor)) static void grass_auto_init_sig(void) {
             std::ostringstream cmd;
             if (uses_display && fs::exists("src/media/GrassDisplay.cpp")) {
                 cmd << "g++ -O2 \"" << obj_path << "\" -x c \"" << runtime_c << "\" -x c++ -DGRASS_DISPLAY_C_EXPORTS -Isrc \"src/media/GrassDisplay.cpp\" -x none -o \"" << exe_path << "\"";
+                for (const auto& li : options_.link_inputs) {
+                    if (!li.empty() && li[0] == '-') cmd << " " << li;
+                    else cmd << " \"" << li << "\"";
+                }
                 if (options_.abi == TargetABI::Win64 || options_.abi == TargetABI::Cdecl32) {
                     cmd << " -lkernel32 -lws2_32 -luser32 -lgdi32 -ld3d11 -ldxgi -lm";
                 } else {
@@ -412,6 +617,10 @@ __attribute__((constructor)) static void grass_auto_init_sig(void) {
                 }
             } else {
                 cmd << "gcc -O2 \"" << obj_path << "\" \"" << runtime_c << "\" -o \"" << exe_path << "\"";
+                for (const auto& li : options_.link_inputs) {
+                    if (!li.empty() && li[0] == '-') cmd << " " << li;
+                    else cmd << " \"" << li << "\"";
+                }
                 if (options_.abi == TargetABI::Win64 || options_.abi == TargetABI::Cdecl32) {
                     cmd << " -lkernel32 -lws2_32 -luser32 -lm";
                 } else {
@@ -503,15 +712,17 @@ __attribute__((constructor)) static void grass_auto_init_sig(void) {
         ir::IRModule module(base_name);
         module.abi = options_.abi;
         module.arch = options_.arch;
+        module.cpp_abi_target = resolve_cppabi_target(options_);
 
         std::vector<uint8_t> rodata;
         std::unordered_map<std::string, uint64_t> rodata_symbols;
 
         std::string err_file;
         int err_line = 0;
+        module.cpp_abi_target = resolve_cppabi_target(options_);
         if (!run_lower_ast_with_loc(tokens, module, rodata, rodata_symbols, error, source_path,
                                     options_.freestanding, oop_delegate_.get(), memory_delegate_.get(), stdlib_delegate_.get(),
-                                    err_file, err_line)) {
+                                    err_file, err_line, options_.gui_located)) {
             res.success = false;
             if (!err_file.empty() && err_line > 0) {
                 res.error_message = err_file + ":" + std::to_string(err_line) + ": Lowering Error: " + error;
@@ -548,12 +759,20 @@ __attribute__((constructor)) static void grass_auto_init_sig(void) {
             return res;
         }
 
-        // Stage 5: Linking Executable (if output_exe_path is set or default native target)
-        if (!options_.output_exe_path.empty() && !options_.freestanding) {
-            if (!link_executable(res.obj_file_created, options_.output_exe_path, res.compiled_unit, error)) {
-                res.success = false;
-                res.error_message = "Link Error: " + error;
-                return res;
+        // Stage 5: Linking Executable or Shared Library (if output_exe_path is set)
+        if (!options_.output_exe_path.empty() && (!options_.freestanding || options_.emit_shared)) {
+            if (options_.emit_shared) {
+                if (!link_shared(res.obj_file_created, options_.output_exe_path, res.compiled_unit, error)) {
+                    res.success = false;
+                    res.error_message = "Link Error: " + error;
+                    return res;
+                }
+            } else {
+                if (!link_executable(res.obj_file_created, options_.output_exe_path, res.compiled_unit, error)) {
+                    res.success = false;
+                    res.error_message = "Link Error: " + error;
+                    return res;
+                }
             }
             res.exe_file_created = options_.output_exe_path;
 

@@ -4,6 +4,29 @@
 
 namespace grass::codegen {
 
+    backend::Reg cppabi_reg_to_backend_reg(cppabi::Register r) {
+        switch (r) {
+            case cppabi::Register::RAX: return backend::Reg::RAX;
+            case cppabi::Register::RCX: return backend::Reg::RCX;
+            case cppabi::Register::RDX: return backend::Reg::RDX;
+            case cppabi::Register::RDI: return backend::Reg::RDI;
+            case cppabi::Register::RSI: return backend::Reg::RSI;
+            case cppabi::Register::R8:  return backend::Reg::R8;
+            case cppabi::Register::R9:  return backend::Reg::R9;
+            case cppabi::Register::R10: return backend::Reg::R10;
+            case cppabi::Register::R11: return backend::Reg::R11;
+            case cppabi::Register::XMM0: return backend::Reg::XMM0;
+            case cppabi::Register::XMM1: return backend::Reg::XMM1;
+            case cppabi::Register::XMM2: return backend::Reg::XMM2;
+            case cppabi::Register::XMM3: return backend::Reg::XMM3;
+            case cppabi::Register::XMM4: return backend::Reg::XMM4;
+            case cppabi::Register::XMM5: return backend::Reg::XMM5;
+            case cppabi::Register::XMM6: return backend::Reg::XMM6;
+            case cppabi::Register::XMM7: return backend::Reg::XMM7;
+        }
+        return backend::Reg::None;
+    }
+
     backend::Reg phys_reg_to_backend(ir::PhysReg pr, TargetArch arch) {
         if (pr == ir::PhysReg::None) return backend::Reg::None;
         int idx = static_cast<int>(pr);
@@ -288,8 +311,9 @@ namespace grass::codegen {
         unit.symbols.clear();
         unit.relocations.clear();
 
-        // Register rodata symbols
-        for (const auto& [name, off] : rodata_symbols) {
+        // Register rodata symbols (mutable copy so static vtable address points are included)
+        std::unordered_map<std::string, uint64_t> all_rodata_symbols = rodata_symbols;
+        for (const auto& [name, off] : all_rodata_symbols) {
             backend::SymbolDef sym;
             sym.name = name;
             sym.section = backend::SectionKind::RoData;
@@ -300,14 +324,114 @@ namespace grass::codegen {
             unit.symbols.push_back(sym);
         }
 
+        // Emit C++ ABI static vtables into .rodata
+        struct PendingVTableDtorSlot {
+            std::string symbol_name;
+            std::string defining_class;
+            cppabi::VTableSlotKind kind;
+            bool is_export = false;
+            std::string target_sym;
+        };
+        std::vector<backend::RelocEntry> rodata_relocs;
+        std::vector<PendingVTableDtorSlot> pending_vtable_dtors;
+        std::unordered_map<std::string, size_t> emitted_vt_sym_idx;
+        for (const auto& vt : module.static_vtables) {
+            while ((unit.rodata.size() & 7ULL) != 0) {
+                unit.rodata.push_back(0);
+            }
+            const uint64_t vt_start = unit.rodata.size();
+            const uint64_t prefix_bytes = static_cast<uint64_t>(vt.metadata_prefix_slots) * 8ULL;
+            const uint64_t total_vt_bytes = prefix_bytes + static_cast<uint64_t>(vt.slots.size()) * 8ULL;
+
+            auto push_u64_le = [&](uint64_t v) {
+                for (int b = 0; b < 8; ++b) {
+                    unit.rodata.push_back(static_cast<uint8_t>((v >> (b * 8)) & 0xFF));
+                }
+            };
+
+            if (vt.metadata_prefix_slots >= 1) {
+                push_u64_le(static_cast<uint64_t>(vt.offset_to_top));
+            }
+            if (vt.metadata_prefix_slots >= 2) {
+                push_u64_le(0); // RTTI slot placeholder (0 when RTTI disabled)
+            }
+            for (std::size_t extra = 2; extra < vt.metadata_prefix_slots; ++extra) {
+                push_u64_le(0);
+            }
+
+            for (const auto& slot : vt.slots) {
+                const uint64_t slot_off = unit.rodata.size();
+                push_u64_le(0);
+                std::string target_sym = !slot.thunk_symbol.empty() ? slot.thunk_symbol : slot.mangled_symbol;
+                if (!target_sym.empty()) {
+                    backend::RelocEntry re;
+                    re.section = backend::SectionKind::RoData;
+                    re.offset = slot_off;
+                    re.type = backend::RelocType::Abs64;
+                    re.symbol_name = target_sym;
+                    re.addend = 0;
+                    rodata_relocs.push_back(std::move(re));
+
+                    if (slot.thunk_symbol.empty() &&
+                        (slot.kind == cppabi::VTableSlotKind::CompleteDtor ||
+                         slot.kind == cppabi::VTableSlotKind::DeletingDtor ||
+                         slot.kind == cppabi::VTableSlotKind::ScalarDeletingDtor)) {
+                        pending_vtable_dtors.push_back({target_sym, slot.defining_class_name, slot.kind, vt.is_export, ""});
+                    } else if (!vt.is_export) {
+                        // noop
+                    }
+                } else if (slot.kind == cppabi::VTableSlotKind::CompleteDtor ||
+                           slot.kind == cppabi::VTableSlotKind::DeletingDtor ||
+                           slot.kind == cppabi::VTableSlotKind::ScalarDeletingDtor) {
+                    // Track export attribute for already-added pending dtor slots matching vt.symbol_name
+                }
+            }
+
+            auto prev_it = emitted_vt_sym_idx.find(vt.symbol_name);
+            if (prev_it == emitted_vt_sym_idx.end()) {
+                emitted_vt_sym_idx[vt.symbol_name] = unit.symbols.size();
+                backend::SymbolDef vt_sym;
+                vt_sym.name = vt.symbol_name;
+                vt_sym.section = backend::SectionKind::RoData;
+                vt_sym.offset = vt_start;
+                vt_sym.size = total_vt_bytes;
+                vt_sym.is_global = true;
+                vt_sym.is_exported = vt.is_export;
+                vt_sym.is_external = false;
+                unit.symbols.push_back(std::move(vt_sym));
+            } else {
+                unit.symbols[prev_it->second].size = unit.rodata.size() - unit.symbols[prev_it->second].offset;
+            }
+
+            if (!vt.address_point_symbol.empty()) {
+                uint64_t ap_off = vt_start + vt.address_point_byte_offset;
+                all_rodata_symbols[vt.address_point_symbol] = ap_off;
+                backend::SymbolDef ap_sym;
+                ap_sym.name = vt.address_point_symbol;
+                ap_sym.section = backend::SectionKind::RoData;
+                ap_sym.offset = ap_off;
+                ap_sym.size = 0;
+                ap_sym.is_global = false;
+                ap_sym.is_external = false;
+                unit.symbols.push_back(std::move(ap_sym));
+            }
+        }
+
         // Register writable global data symbols
         for (const auto& [name, off] : module.data_globals) {
+            auto init_it = module.data_global_inits.find(name);
+            if (init_it != module.data_global_inits.end() && off + 8 <= unit.data.size()) {
+                uint64_t val = init_it->second;
+                std::memcpy(unit.data.data() + off, &val, 8);
+            }
             backend::SymbolDef sym;
             sym.name = name;
             sym.section = backend::SectionKind::Data;
             sym.offset = off;
             sym.size = 8;
-            sym.is_global = false;
+            bool is_exp = (module.export_globals.count(name) > 0);
+            sym.is_global = is_exp;
+            sym.is_exported = is_exp;
             sym.is_external = false;
             unit.symbols.push_back(sym);
         }
@@ -328,6 +452,7 @@ namespace grass::codegen {
         ir::LinearScanAllocator allocator(options_.abi);
 
         backend::GrassX86Encoder encoder(options_.arch);
+        encoder.set_pic_mode(options_.emit_shared && options_.abi == TargetABI::SysV64 && options_.arch == TargetArch::X86_64);
         grass::debug::GrassDebugTableBuilder debug_builder;
 
         for (auto& fn : module.functions) {
@@ -351,7 +476,19 @@ namespace grass::codegen {
             fn_sym.name = fn->name;
             fn_sym.section = backend::SectionKind::Text;
             fn_sym.offset = encoder.code_size();
-            fn_sym.is_global = true;
+            const bool direct_mangled_export = fn->is_export_c ||
+                (fn->is_export_cpp && (!fn->cpp_lowered || fn->cpp_lowered->mangled_name.empty() || fn->cpp_lowered->mangled_name == fn->name));
+            fn_sym.is_exported = direct_mangled_export;
+            if (options_.emit_shared && !direct_mangled_export) {
+                if (options_.abi == TargetABI::SysV64) {
+                    fn_sym.is_global = false;
+                    fn_sym.is_hidden = true;
+                } else {
+                    fn_sym.is_global = (fn->name == "DllMain");
+                }
+            } else {
+                fn_sym.is_global = true;
+            }
             fn_sym.is_external = false;
             fn_sym.is_weak = fn->is_weak;
 
@@ -399,11 +536,39 @@ namespace grass::codegen {
                 xmm_save_base += 16;
             }
 
+            int32_t sret_save_offset = 0;
+            if (fn->cpp_lowered && fn->cpp_lowered->uses_sret()) {
+                xmm_save_base = (xmm_save_base + 7) & ~7;
+                xmm_save_base += 8;
+                sret_save_offset = xmm_save_base;
+            }
+
+            std::unordered_map<const ir::IRInst*, int32_t> call_sret_offsets;
             size_t max_call_args = 0;
             for (const auto& bb : fn->blocks) {
                 for (const auto& inst : bb->instructions) {
                     if (inst->op == ir::IROp::Call) {
                         max_call_args = std::max(max_call_args, inst->operands.size());
+                        const cppabi::LoweredFunction* lf = inst->cpp_lowered_call
+                            ? inst->cpp_lowered_call.get()
+                            : nullptr;
+                        if (!lf && !inst->is_indirect_call) {
+                            if (const auto* cfn = module.get_function(inst->callee_name)) {
+                                lf = cfn->cpp_lowered.get();
+                            }
+                        }
+                        if (lf) {
+                            max_call_args = std::max(max_call_args, lf->call_abi.args.size() + (inst->is_indirect_call ? 1 : 0));
+                        }
+                        if ((lf && lf->uses_sret()) || (inst->type && inst->type->is_struct())) {
+                            uint64_t rsz = (lf && lf->call_abi.return_loc.size > 0)
+                                ? lf->call_abi.return_loc.size
+                                : (inst->type ? inst->type->size() : 16);
+                            uint32_t alloc_sz = static_cast<uint32_t>(std::max<uint64_t>(16, (rsz + 15) & ~uint64_t(15)));
+                            xmm_save_base = (xmm_save_base + 15) & ~15;
+                            xmm_save_base += static_cast<int32_t>(alloc_sz);
+                            call_sret_offsets[inst.get()] = xmm_save_base;
+                        }
                     }
                 }
             }
@@ -412,7 +577,7 @@ namespace grass::codegen {
 
             // Compute stack frame
             backend::StackFrameRequest req;
-            req.local_vars_size = phi_scratch_base + 512;
+            req.local_vars_size = phi_scratch_base + std::max<int32_t>(512, static_cast<int32_t>(max_call_args + 8) * 16);
             req.has_calls = true;
             if (options_.abi == TargetABI::Win64) {
                 uint32_t out_args = (max_call_args > 4) ? static_cast<uint32_t>(32 + (max_call_args - 4) * 8) : 32;
@@ -448,7 +613,7 @@ namespace grass::codegen {
                     int32_t off = xmm_save_offsets[xr];
                     encoder.movdqu_mx(backend::mem(backend::Reg::RBP, -off, 16), xr);
                 }
-                if (fn->name == "main" && !options_.freestanding) {
+                if (fn->name == "main" && !options_.freestanding && !options_.emit_shared) {
                     encoder.call_extern("grass_install_runtime_crash_handler");
                 }
             } else {
@@ -461,28 +626,107 @@ namespace grass::codegen {
 
             const auto& arg_regs = abi_spec.get_integer_arg_regs();
             X86FuncCodegen fcg{
-                options_, module, rodata_symbols, abi_spec, arg_regs, encoder,
+                options_, module, all_rodata_symbols, abi_spec, arg_regs, encoder,
                 fn.get(), alloc_res, alloca_offsets, spill_base_offset, phi_scratch_base,
-                bb_labels, epilogue_label
+                bb_labels, epilogue_label, sret_save_offset, call_sret_offsets
             };
-            for (size_t i = 0; i < fn->arguments.size(); ++i) {
-                ir::IRType* arg_t = fn->arguments[i].type;
-                bool is_fp = arg_t && arg_t->is_floating_point();
-                if (i < arg_regs.size()) {
-                    if (is_fp) {
-                        fcg.store_val(fn->arguments[i].id, static_cast<backend::Reg>(0x0050 + i));
-                    } else {
-                        fcg.store_val(fn->arguments[i].id, arg_regs[i]);
+            // Two-pass argument materialization prevents storing arg[i] from clobbering arg_regs[j] (j > i)
+            if (fn->cpp_lowered) {
+                const auto& cabi = fn->cpp_lowered->call_abi;
+                const bool has_this = (fn->cpp_lowered->this_arg() != nullptr);
+                if (const auto* sret_a = fn->cpp_lowered->sret_arg();
+                    sret_a && !sret_a->registers.empty() && sret_save_offset > 0) {
+                    backend::Reg sret_reg = cppabi_reg_to_backend_reg(sret_a->registers[0]);
+                    if (sret_reg != backend::Reg::None) {
+                        encoder.mov_mr(backend::mem(backend::Reg::RBP, -sret_save_offset, 8), sret_reg);
                     }
-                } else {
-                    int32_t shadow_disp = (options_.abi == TargetABI::Win64) ? 32 : 0;
-                    int32_t stack_off = 16 + shadow_disp + static_cast<int32_t>(i - arg_regs.size()) * 8;
-                    if (is_fp) {
-                        encoder.movsd_xm(backend::Reg::XMM0, backend::mem(backend::Reg::RBP, stack_off, 8));
-                        fcg.store_val(fn->arguments[i].id, backend::Reg::XMM0);
+                }
+                struct PendingCppArg {
+                    size_t ir_idx;
+                    bool is_fp;
+                    bool is_on_stack;
+                    int32_t stack_off;
+                    int32_t scratch_off;
+                };
+                std::vector<PendingCppArg> cpp_args;
+                for (const auto& a : cabi.args) {
+                    if (a.role == cppabi::ArgRole::SRet) continue;
+                    size_t ir_idx = 0;
+                    if (a.role == cppabi::ArgRole::This) {
+                        ir_idx = 0;
+                    } else if (a.role == cppabi::ArgRole::Explicit && a.source_param_index.has_value()) {
+                        ir_idx = (has_this ? 1 : 0) + *a.source_param_index;
                     } else {
-                        encoder.mov_rm(backend::Reg::R10, backend::mem(backend::Reg::RBP, stack_off, 8));
-                        fcg.store_val(fn->arguments[i].id, backend::Reg::R10);
+                        continue;
+                    }
+                    if (ir_idx >= fn->arguments.size()) continue;
+                    ir::IRType* arg_t = fn->arguments[ir_idx].type;
+                    bool is_fp = arg_t && arg_t->is_floating_point();
+                    if (!a.is_on_stack && !a.registers.empty()) {
+                        backend::Reg areg = cppabi_reg_to_backend_reg(a.registers[0]);
+                        int32_t sc_off = phi_scratch_base + static_cast<int32_t>(cpp_args.size() * 8);
+                        if (backend::reg_is_xmm(areg)) {
+                            encoder.movsd_mx(backend::mem(backend::Reg::RBP, -sc_off, 8), areg);
+                        } else if (areg != backend::Reg::None) {
+                            encoder.mov_mr(backend::mem(backend::Reg::RBP, -sc_off, 8), areg);
+                        }
+                        cpp_args.push_back({ir_idx, is_fp, false, 0, sc_off});
+                    } else if (a.is_on_stack) {
+                        cpp_args.push_back({ir_idx, is_fp, true, 16 + static_cast<int32_t>(a.stack_offset), 0});
+                    }
+                }
+                for (const auto& pa : cpp_args) {
+                    if (!pa.is_on_stack) {
+                        if (pa.is_fp) {
+                            encoder.movsd_xm(backend::Reg::XMM0, backend::mem(backend::Reg::RBP, -pa.scratch_off, 8));
+                            fcg.store_val(fn->arguments[pa.ir_idx].id, backend::Reg::XMM0);
+                        } else {
+                            encoder.mov_rm(backend::Reg::R10, backend::mem(backend::Reg::RBP, -pa.scratch_off, 8));
+                            fcg.store_val(fn->arguments[pa.ir_idx].id, backend::Reg::R10);
+                        }
+                    } else {
+                        if (pa.is_fp) {
+                            encoder.movsd_xm(backend::Reg::XMM0, backend::mem(backend::Reg::RBP, pa.stack_off, 8));
+                            fcg.store_val(fn->arguments[pa.ir_idx].id, backend::Reg::XMM0);
+                        } else {
+                            encoder.mov_rm(backend::Reg::R10, backend::mem(backend::Reg::RBP, pa.stack_off, 8));
+                            fcg.store_val(fn->arguments[pa.ir_idx].id, backend::Reg::R10);
+                        }
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < fn->arguments.size() && i < arg_regs.size(); ++i) {
+                    ir::IRType* arg_t = fn->arguments[i].type;
+                    bool is_fp = arg_t && arg_t->is_floating_point();
+                    int32_t scratch_off = phi_scratch_base + static_cast<int32_t>(i * 8);
+                    if (is_fp) {
+                        encoder.movsd_mx(backend::mem(backend::Reg::RBP, -scratch_off, 8), static_cast<backend::Reg>(0x0050 + i));
+                    } else {
+                        encoder.mov_mr(backend::mem(backend::Reg::RBP, -scratch_off, 8), arg_regs[i]);
+                    }
+                }
+                for (size_t i = 0; i < fn->arguments.size(); ++i) {
+                    ir::IRType* arg_t = fn->arguments[i].type;
+                    bool is_fp = arg_t && arg_t->is_floating_point();
+                    if (i < arg_regs.size()) {
+                        int32_t scratch_off = phi_scratch_base + static_cast<int32_t>(i * 8);
+                        if (is_fp) {
+                            encoder.movsd_xm(backend::Reg::XMM0, backend::mem(backend::Reg::RBP, -scratch_off, 8));
+                            fcg.store_val(fn->arguments[i].id, backend::Reg::XMM0);
+                        } else {
+                            encoder.mov_rm(backend::Reg::R10, backend::mem(backend::Reg::RBP, -scratch_off, 8));
+                            fcg.store_val(fn->arguments[i].id, backend::Reg::R10);
+                        }
+                    } else {
+                        int32_t shadow_disp = (options_.abi == TargetABI::Win64) ? 32 : 0;
+                        int32_t stack_off = 16 + shadow_disp + static_cast<int32_t>(i - arg_regs.size()) * 8;
+                        if (is_fp) {
+                            encoder.movsd_xm(backend::Reg::XMM0, backend::mem(backend::Reg::RBP, stack_off, 8));
+                            fcg.store_val(fn->arguments[i].id, backend::Reg::XMM0);
+                        } else {
+                            encoder.mov_rm(backend::Reg::R10, backend::mem(backend::Reg::RBP, stack_off, 8));
+                            fcg.store_val(fn->arguments[i].id, backend::Reg::R10);
+                        }
                     }
                 }
             }
@@ -511,7 +755,7 @@ namespace grass::codegen {
 
             // Function epilogue
             encoder.bind_label(epilogue_label);
-            if (fn->name == "main" && !options_.freestanding &&
+            if (fn->name == "main" && !options_.freestanding && !options_.emit_shared &&
                 options_.arch == TargetArch::X86_64 && options_.abi == TargetABI::Win64) {
                 encoder.push_r(backend::Reg::RAX);
                 encoder.sub_ri(backend::Reg::RSP, 40);
@@ -535,6 +779,40 @@ namespace grass::codegen {
 
             fn_sym.size = encoder.code_size() - fn_sym.offset;
             unit.symbols.push_back(fn_sym);
+
+            auto push_cpp_alias = [&](const std::string& alias_name) {
+                if (alias_name.empty() || alias_name == fn->name) return;
+                for (const auto& existing : unit.symbols) {
+                    if (!existing.is_external && existing.name == alias_name) return;
+                }
+                backend::SymbolDef alias_sym = fn_sym;
+                alias_sym.name = alias_name;
+                alias_sym.is_global = true;
+                alias_sym.is_hidden = false;
+                alias_sym.is_exported = fn->is_export_cpp;
+                unit.symbols.push_back(std::move(alias_sym));
+            };
+
+            if (fn->cpp_lowered && !fn->cpp_lowered->mangled_name.empty() &&
+                !fn->is_export_c && !fn->is_extern_c && fn->name != "main") {
+                push_cpp_alias(fn->cpp_lowered->mangled_name);
+            }
+            if (!fn->cpp_ctor_base_alias.empty() &&
+                fn->cpp_ctor_base_alias != (fn->cpp_lowered ? fn->cpp_lowered->mangled_name : "")) {
+                push_cpp_alias(fn->cpp_ctor_base_alias);
+            }
+            if (!fn->cpp_dtor_base_alias.empty() &&
+                fn->cpp_dtor_base_alias != (fn->cpp_lowered ? fn->cpp_lowered->mangled_name : "")) {
+                push_cpp_alias(fn->cpp_dtor_base_alias);
+            }
+            if (fn->is_export_cpp && fn->is_destructor) {
+                if (!fn->cpp_dtor_deleting_alias.empty()) {
+                    pending_vtable_dtors.push_back({fn->cpp_dtor_deleting_alias, fn->owner_class, cppabi::VTableSlotKind::DeletingDtor, true, fn->name});
+                }
+                if (!fn->cpp_dtor_scalar_deleting_alias.empty()) {
+                    pending_vtable_dtors.push_back({fn->cpp_dtor_scalar_deleting_alias, fn->owner_class, cppabi::VTableSlotKind::ScalarDeletingDtor, true, fn->name});
+                }
+            }
         }
 
         // In --freestanding, provide weak default bump allocator for grass_alloc / grass_free
@@ -796,8 +1074,95 @@ namespace grass::codegen {
             emit_mb_getter("mb_mem_kb",    24, 8);
         }
 
+        // Emit C++ ABI this-adjusting thunks and virtual dtor slot wrappers
+        if (options_.arch == TargetArch::X86_64) {
+            auto has_defined_sym = [&](const std::string& sname) {
+                for (const auto& s : unit.symbols) {
+                    if (s.name == sname && !s.is_external) return true;
+                }
+                return false;
+            };
+            cppabi::AbiContext abi_ctx(module.cpp_abi_target);
+            for (const auto& td : module.cpp_thunks) {
+                if (td.thunk_symbol.empty() || has_defined_sym(td.thunk_symbol)) continue;
+                uint64_t t_start = encoder.code_size();
+                backend::Reg this_reg = (options_.abi == TargetABI::Win64) ? backend::Reg::RCX : backend::Reg::RDI;
+                auto owner_rec = cppabi::RecordDecl::create(td.subobject_name.empty() ? "ThunkTarget" : td.subobject_name);
+                auto tfd = cppabi::FunctionDecl::from_method(owner_rec, td.target_method);
+                cppabi::CallAbiInfo ca = abi_ctx.calling_convention(tfd);
+                for (const auto& arg : ca.args) {
+                    if (arg.role == cppabi::ArgRole::This && !arg.registers.empty()) {
+                        this_reg = cppabi_reg_to_backend_reg(arg.registers[0]);
+                        break;
+                    }
+                }
+                if (td.this_adjustment != 0) {
+                    encoder.add_ri(this_reg, static_cast<int32_t>(td.this_adjustment));
+                }
+                encoder.jmp_extern(td.target_symbol);
+
+                backend::SymbolDef ts;
+                ts.name = td.thunk_symbol;
+                ts.section = backend::SectionKind::Text;
+                ts.offset = t_start;
+                ts.size = encoder.code_size() - t_start;
+                ts.is_global = true;
+                ts.is_hidden = false;
+                bool target_exported = false;
+                for (const auto& s : unit.symbols) {
+                    if (!s.is_external && s.name == td.target_symbol && s.is_exported) {
+                        target_exported = true;
+                        break;
+                    }
+                }
+                ts.is_exported = target_exported;
+                ts.is_external = false;
+                unit.symbols.push_back(std::move(ts));
+            }
+
+            for (const auto& dslot : pending_vtable_dtors) {
+                if (has_defined_sym(dslot.symbol_name)) continue;
+                std::string raw_dtor = !dslot.target_sym.empty() ? dslot.target_sym : (dslot.defining_class + "__dtor");
+                bool has_raw = has_defined_sym(raw_dtor);
+                backend::Reg arg0 = (options_.abi == TargetABI::Win64) ? backend::Reg::RCX : backend::Reg::RDI;
+                uint64_t w_start = encoder.code_size();
+                if (dslot.kind == cppabi::VTableSlotKind::ScalarDeletingDtor) {
+                    if (has_raw) {
+                        encoder.push_r(backend::Reg::RBX);
+                        encoder.mov_rr(backend::Reg::RBX, arg0);
+                        encoder.sub_ri(backend::Reg::RSP, 32);
+                        encoder.call_extern(raw_dtor);
+                        encoder.mov_rr(backend::Reg::RAX, backend::Reg::RBX);
+                        encoder.add_ri(backend::Reg::RSP, 32);
+                        encoder.pop_r(backend::Reg::RBX);
+                        encoder.ret();
+                    } else {
+                        encoder.mov_rr(backend::Reg::RAX, arg0);
+                        encoder.ret();
+                    }
+                } else {
+                    if (has_raw) {
+                        encoder.jmp_extern(raw_dtor);
+                    } else {
+                        encoder.ret();
+                    }
+                }
+                backend::SymbolDef ws;
+                ws.name = dslot.symbol_name;
+                ws.section = backend::SectionKind::Text;
+                ws.offset = w_start;
+                ws.size = encoder.code_size() - w_start;
+                ws.is_global = true;
+                ws.is_hidden = false;
+                ws.is_exported = dslot.is_export;
+                ws.is_external = false;
+                unit.symbols.push_back(std::move(ws));
+            }
+        }
+
         unit.text = encoder.code();
         unit.relocations = encoder.relocations();
+        unit.relocations.insert(unit.relocations.end(), rodata_relocs.begin(), rodata_relocs.end());
 
         // Attach Grass debug table into .rodata
         debug_builder.set_text_bounds(0x1000, encoder.code_size());
@@ -815,7 +1180,8 @@ namespace grass::codegen {
             debug_sym.section = backend::SectionKind::RoData;
             debug_sym.offset = debug_table_offset;
             debug_sym.size = debug_bytes.size();
-            debug_sym.is_global = true;
+            debug_sym.is_global = !options_.emit_shared;
+            debug_sym.is_hidden = options_.emit_shared;
             debug_sym.is_external = false;
             unit.symbols.push_back(debug_sym);
         }

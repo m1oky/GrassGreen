@@ -1,0 +1,243 @@
+!GrassGreen!
+!vd++!
+
+int main() {
+    take orb1_x = 90;
+    take orb1_y = 84;
+    take orb1_vx = 3;
+    take orb1_vy = 2;
+
+    take orb2_x = 640;
+    take orb2_y = 160;
+    take orb2_vx = -3;
+    take orb2_vy = 2;
+
+    take orb3_x = 370;
+    take orb3_y = 290;
+    take orb3_vx = 2;
+    take orb3_vy = -2;
+
+    window {
+        size-top(1080, 680);
+        title("GrassGreen !vd++! — Frostbite, CRT, Hex-Mesh & Depth-Layered");
+        bg(#060A14);
+        border-radius-app(18);
+        header("glass");
+        header-color(#090F1D);
+        header-text-color(#F8FAFC);
+
+        panel(stage) {
+            size(1020, 580);
+            align(center);
+            corner-radius(22);
+            gradient(#081022, #150E2A, 135);
+            border(1, #1E293B);
+
+            panel(stripe_cyan) {
+                window-ob(20, 114);
+                size(980, 16);
+                corner-radius(8);
+                gradient(#06B6D4, #38BDF8, 0);
+            }
+
+            panel(stripe_pink) {
+                window-ob(20, 282);
+                size(980, 16);
+                corner-radius(8);
+                gradient(#EC4899, #F43F5E, 0);
+            }
+
+            panel(stripe_amber) {
+                window-ob(20, 450);
+                size(980, 16);
+                corner-radius(8);
+                gradient(#F59E0B, #FACC15, 0);
+            }
+
+            panel(orb_magenta) {
+                window-ob(90, 84);
+                size(240, 240);
+                corner-radius(120);
+                gradient(#EC4899, #8B5CF6, 45);
+                glow(24, #EC4899);
+            }
+
+            panel(orb_cyan) {
+                window-ob(640, 160);
+                size(250, 210);
+                corner-radius(105);
+                gradient(#06B6D4, #3B82F6, 120);
+                glow(20, #22D3EE);
+            }
+
+            panel(orb_emerald) {
+                window-ob(370, 290);
+                size(210, 190);
+                corner-radius(95);
+                gradient(#10B981, #FACC15, 60);
+            }
+
+            // Card 1: Frostbite
+            panel(card_frostbite) {
+                window-ob(28, 24);
+                size(468, 254);
+                corner-radius(20);
+                glass-preset("frostbite");
+                thaw-radius(110);
+
+                label(frost_badge) {
+                    window-ob(24, 20);
+                    size(200, 22);
+                    name("08 · Frostbite");
+                    font-size(12);
+                    font-weight("bold");
+                    text-color(#BAE6FD);
+                }
+
+                label(frost_title) {
+                    window-ob(24, 48);
+                    size(420, 32);
+                    name("Frostbite");
+                    font-size(21);
+                    font-weight("bold");
+                    text-color(#F0F9FF);
+                }
+
+                label(frost_desc) {
+                    window-ob(24, 90);
+                    size(420, 80);
+                    name("Blur: 16 px  Thaw Radius: 110 px  Tint: #D8F1FF\nVoronoi edge frost that thaws around the cursor.");
+                    font-size(14);
+                    text-color(#E0F2FE);
+                }
+            }
+
+            // Card 2: CRT / Scanline
+            panel(card_crt) {
+                window-ob(524, 24);
+                size(468, 254);
+                corner-radius(12);
+                glass-preset("crt");
+                crt-curvature(0.20);
+
+                label(crt_badge) {
+                    window-ob(24, 20);
+                    size(200, 22);
+                    name("09 · CRT");
+                    font-size(12);
+                    font-weight("bold");
+                    text-color(#6EE7B7);
+                }
+
+                label(crt_title) {
+                    window-ob(24, 48);
+                    size(420, 32);
+                    name("CRT / Scanline");
+                    font-size(21);
+                    font-weight("bold");
+                    text-color(#ECFDF5);
+                }
+
+                label(crt_desc) {
+                    window-ob(24, 90);
+                    size(420, 80);
+                    name("Blur: 4 px  Curvature: 0.20  Tint: #0C1612 (16%)\nBarrel distortion, horizontal scanlines, RGB grille.");
+                    font-size(14);
+                    text-color(#D1FAE5);
+                }
+            }
+
+            // Card 3: Hex-Mesh
+            panel(card_hexmesh) {
+                window-ob(28, 302);
+                size(468, 254);
+                corner-radius(20);
+                glass-preset("hex-mesh");
+                hex-scale(16);
+
+                label(hex_badge) {
+                    window-ob(24, 20);
+                    size(200, 22);
+                    name("10 · Hex-Mesh");
+                    font-size(12);
+                    font-weight("bold");
+                    text-color(#7DD3FC);
+                }
+
+                label(hex_title) {
+                    window-ob(24, 48);
+                    size(420, 32);
+                    name("Hex-Mesh");
+                    font-size(21);
+                    font-weight("bold");
+                    text-color(#F8FAFC);
+                }
+
+                label(hex_desc) {
+                    window-ob(24, 90);
+                    size(420, 80);
+                    name("Blur: 12 px  Hex Scale: 16 px  Specular: 0.85\nScreen-space hex grid illuminated near the cursor.");
+                    font-size(14);
+                    text-color(#CBD5E1);
+                }
+            }
+
+            // Card 4: Depth-Layered
+            panel(card_depth) {
+                window-ob(524, 302);
+                size(468, 254);
+                corner-radius(20);
+                glass-preset("depth-layered");
+                parallax-depth(16);
+
+                label(depth_badge) {
+                    window-ob(24, 20);
+                    size(220, 22);
+                    name("11 · Depth-Layered");
+                    font-size(12);
+                    font-weight("bold");
+                    text-color(#DDD6FE);
+                }
+
+                label(depth_title) {
+                    window-ob(24, 48);
+                    size(420, 32);
+                    name("Depth-Layered");
+                    font-size(21);
+                    font-weight("bold");
+                    text-color(#FFFFFF);
+                }
+
+                label(depth_desc) {
+                    window-ob(24, 90);
+                    size(420, 80);
+                    name("Blur: 14 px  Parallax: 16 px  Border: 1.2 px\nDual-layer backdrop shift with inner bevel.");
+                    font-size(14);
+                    text-color(#E2E8F0);
+                }
+            }
+        }
+
+        every(16) {
+            orb1_x = orb1_x + orb1_vx;
+            orb1_y = orb1_y + orb1_vy;
+            if (orb1_x < 20 || orb1_x > 740) { orb1_vx = -orb1_vx; }
+            if (orb1_y < 20 || orb1_y > 320) { orb1_vy = -orb1_vy; }
+            set_pos("orb_magenta", orb1_x, orb1_y);
+
+            orb2_x = orb2_x + orb2_vx;
+            orb2_y = orb2_y + orb2_vy;
+            if (orb2_x < 20 || orb2_x > 730) { orb2_vx = -orb2_vx; }
+            if (orb2_y < 20 || orb2_y > 350) { orb2_vy = -orb2_vy; }
+            set_pos("orb_cyan", orb2_x, orb2_y);
+
+            orb3_x = orb3_x + orb3_vx;
+            orb3_y = orb3_y + orb3_vy;
+            if (orb3_x < 20 || orb3_x > 770) { orb3_vx = -orb3_vx; }
+            if (orb3_y < 20 || orb3_y > 360) { orb3_vy = -orb3_vy; }
+            set_pos("orb_emerald", orb3_x, orb3_y);
+        }
+    }
+
+    return 0;
+}

@@ -1,10 +1,6 @@
 !GrassGreen!
 
-// =============================================================================
-// GrassGreen Multifile Application: Simulation Engine (engine.grass)
-// OOP Class Hierarchy with inheritance, virtual method overrides (vtable),
-// Dynamic allocations (alloc / free), and manual RAII resource lifecycle.
-// =============================================================================
+// Simulation engine components with virtual dispatch and manual heap buffers.
 
 // Base Component Class
 class Component {

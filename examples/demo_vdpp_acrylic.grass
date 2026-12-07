@@ -1,0 +1,126 @@
+!GrassGreen!
+!vd++!
+
+int main() {
+    window {
+        border-radius-app(18);
+        header("glass");
+        title("GrassGreen !vd++! — Frosted vs Acrylic");
+        size(960, 600);
+        color("#0b1120");
+        gradient("#0f172a", "#1e1b4b", 135);
+        particles(40, "#38bdf8", 0.9);
+
+        panel(stage) {
+            size(880, 500);
+            align(center);
+            corner-radius(22);
+            gradient("#0f172a", "#171c3a", 135);
+            border(1, #1e293b);
+
+            // Background shapes for blur, luminosity, and micro-noise
+            card {
+                id(orb_pink);
+                window-ob(40, 90);
+                size(240, 240);
+                border-radius(120);
+                gradient("#ec4899", "#f43f5e", 45);
+            }
+
+            card {
+                id(orb_cyan);
+                window-ob(320, 180);
+                size(220, 220);
+                border-radius(110);
+                gradient("#06b6d4", "#3b82f6", 60);
+            }
+
+            card {
+                id(orb_amber);
+                window-ob(580, 80);
+                size(240, 240);
+                border-radius(120);
+                gradient("#f59e0b", "#ef4444", 120);
+            }
+
+            label "Frosted vs Acrylic (!vd++!)" {
+                id(lbl_title);
+                window-ob(20, 24);
+                size(840, 34);
+                middle();
+                text-color("#f8fafc");
+                font-size(21);
+                font-style("Segoe UI");
+            }
+
+            card {
+                id(card_frosted);
+                window-ob(24, 78);
+                size(404, 396);
+                border-radius(18);
+                glass-preset("frosted");
+                blur-radius(20);
+                tint-color("#182238");
+                tint-opacity(0.32);
+                border-color("#ffffff");
+                border-width(1);
+                inner-highlight(0.30);
+                shadow(18, "#000000");
+
+                label "Frosted" {
+                    window-ob(28, 28);
+                    size(348, 32);
+                    middle();
+                    text-color("#ffffff");
+                    font-size(20);
+                    font-style("Segoe UI");
+                }
+
+                label "Blur: 20 px\nTint: #182238 (32%)\nNoise: 0.02  Highlight: 0.30" {
+                    window-ob(28, 76);
+                    size(348, 84);
+                    middle();
+                    text-color("#cbd5e1");
+                    font-size(14);
+                }
+            }
+
+            card {
+                id(card_acrylic);
+                window-ob(452, 78);
+                size(404, 396);
+                border-radius(18);
+                glass-preset("acrylic");
+                blur-radius(28);
+                tint-color("#182238");
+                tint-opacity(0.42);
+                luminosity-opacity(0.28);
+                glass-noise(0.045, 1.0);
+                border-color("#ffffff");
+                border-width(1);
+                inner-highlight(0.45);
+                shadow(18, "#000000");
+
+                label "Acrylic" {
+                    window-ob(28, 28);
+                    size(348, 32);
+                    middle();
+                    text-color("#ffffff");
+                    font-size(20);
+                    font-style("Segoe UI");
+                }
+
+                label "Blur: 28 px\nTint: #182238 (42%)  Luminosity: 28%\nNoise: 0.045 (1x1 px)  Highlight: 0.45" {
+                    window-ob(28, 76);
+                    size(348, 96);
+                    middle();
+                    text-color("#e2e8f0");
+                    font-size(14);
+                }
+            }
+        }
+    }
+
+    gout << "vd++ Acrylic vs Frosted demo finished." << endl;
+    return 0;
+}

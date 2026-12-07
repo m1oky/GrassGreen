@@ -1,0 +1,254 @@
+!GrassGreen!
+!vd++!
+
+int main() {
+    take orb1_x = 90;
+    take orb1_y = 84;
+    take orb1_vx = 3;
+    take orb1_vy = 2;
+
+    take orb2_x = 640;
+    take orb2_y = 160;
+    take orb2_vx = -3;
+    take orb2_vy = 2;
+
+    take orb3_x = 370;
+    take orb3_y = 290;
+    take orb3_vx = 2;
+    take orb3_vy = -2;
+
+    window {
+        size-top(1080, 680);
+        title("GrassGreen !vd++! — Mica, Smoked, Fluted & Prism");
+        bg(#060A14);
+        border-radius-app(18);
+        header("glass");
+        header-color(#090F1D);
+        header-text-color(#F8FAFC);
+
+        panel(stage) {
+            size(1020, 580);
+            align(center);
+            corner-radius(22);
+            gradient(#081022, #150E2A, 135);
+            border(1, #1E293B);
+
+            panel(stripe_cyan) {
+                window-ob(20, 114);
+                size(980, 16);
+                corner-radius(8);
+                gradient(#06B6D4, #38BDF8, 0);
+            }
+
+            panel(stripe_pink) {
+                window-ob(20, 282);
+                size(980, 16);
+                corner-radius(8);
+                gradient(#EC4899, #F43F5E, 0);
+            }
+
+            panel(stripe_amber) {
+                window-ob(20, 450);
+                size(980, 16);
+                corner-radius(8);
+                gradient(#F59E0B, #FACC15, 0);
+            }
+
+            panel(orb_magenta) {
+                window-ob(90, 84);
+                size(240, 240);
+                corner-radius(120);
+                gradient(#EC4899, #8B5CF6, 45);
+                glow(24, #EC4899);
+            }
+
+            panel(orb_cyan) {
+                window-ob(640, 160);
+                size(250, 210);
+                corner-radius(105);
+                gradient(#06B6D4, #3B82F6, 120);
+                glow(20, #22D3EE);
+            }
+
+            panel(orb_emerald) {
+                window-ob(370, 290);
+                size(210, 190);
+                corner-radius(95);
+                gradient(#10B981, #FACC15, 60);
+            }
+
+            // Card 1: Mica
+            panel(card_mica) {
+                window-ob(28, 24);
+                size(468, 254);
+                corner-radius(20);
+                mica;
+
+                label(mica_badge) {
+                    window-ob(24, 20);
+                    size(180, 22);
+                    name("01 · Mica");
+                    font-size(12);
+                    font-weight("bold");
+                    text-color(#93C5FD);
+                }
+
+                label(mica_title) {
+                    window-ob(24, 48);
+                    size(420, 32);
+                    name("Mica");
+                    font-size(21);
+                    font-weight("bold");
+                    text-color(#F8FAFC);
+                }
+
+                label(mica_desc) {
+                    window-ob(24, 90);
+                    size(420, 72);
+                    name("Blur: 40 px  Tint: 58%  Luminosity: 55%\nCached static backdrop with luminosity equalization.");
+                    font-size(14);
+                    text-color(#CBD5E1);
+                }
+
+                button(btn_recheck_mica) {
+                    window-ob(24, 190);
+                    size(190, 38);
+                    corner-radius(10);
+                    name("Refresh Mica Cache");
+                    font-size(13);
+                    glass-preset("smoked");
+                    on_click {
+                        invalidate_mica_cache("card_mica");
+                    }
+                }
+            }
+
+            // Card 2: Smoked
+            panel(card_smoked) {
+                window-ob(524, 24);
+                size(468, 254);
+                corner-radius(20);
+                smoked;
+
+                label(smoked_badge) {
+                    window-ob(24, 20);
+                    size(180, 22);
+                    name("02 · Smoked");
+                    font-size(12);
+                    font-weight("bold");
+                    text-color(#94A3B8);
+                }
+
+                label(smoked_title) {
+                    window-ob(24, 48);
+                    size(420, 32);
+                    name("Smoked Glass");
+                    font-size(21);
+                    font-weight("bold");
+                    text-color(#F8FAFC);
+                }
+
+                label(smoked_desc) {
+                    window-ob(24, 90);
+                    size(420, 72);
+                    name("Blur: 6 px  Tint: #090D12 (62%)  Vibrancy: 1.15\nDark high-contrast panel with 1 px bevel border.");
+                    font-size(14);
+                    text-color(#CBD5E1);
+                }
+            }
+
+            // Card 3: Fluted
+            panel(card_fluted) {
+                window-ob(28, 302);
+                size(468, 254);
+                corner-radius(20);
+                fluted;
+                flute-frequency(22);
+                flute-amplitude(0.45);
+                flute-angle(0.08);
+
+                label(fluted_badge) {
+                    window-ob(24, 20);
+                    size(180, 22);
+                    name("03 · Fluted");
+                    font-size(12);
+                    font-weight("bold");
+                    text-color(#BAE6FD);
+                }
+
+                label(fluted_title) {
+                    window-ob(24, 48);
+                    size(420, 32);
+                    name("Fluted Glass");
+                    font-size(21);
+                    font-weight("bold");
+                    text-color(#FFFFFF);
+                }
+
+                label(fluted_desc) {
+                    window-ob(24, 90);
+                    size(420, 72);
+                    name("Freq: 22  Amp: 0.45  Angle: 0.08 rad\nCylindrical ribbed refraction with ridge highlights.");
+                    font-size(14);
+                    text-color(#E2E8F0);
+                }
+            }
+
+            // Card 4: Prism
+            panel(card_prism) {
+                window-ob(524, 302);
+                size(468, 254);
+                corner-radius(20);
+                prism;
+
+                label(prism_badge) {
+                    window-ob(24, 20);
+                    size(180, 22);
+                    name("04 · Prism");
+                    font-size(12);
+                    font-weight("bold");
+                    text-color(#F9A8D4);
+                }
+
+                label(prism_title) {
+                    window-ob(24, 48);
+                    size(420, 32);
+                    name("Prism Glass");
+                    font-size(21);
+                    font-weight("bold");
+                    text-color(#FFFFFF);
+                }
+
+                label(prism_desc) {
+                    window-ob(24, 90);
+                    size(420, 72);
+                    name("Blur: 4 px  Bevel: 22 px  Dispersion: 0.045\nSpectral RGB channel split along curved edges.");
+                    font-size(14);
+                    text-color(#E2E8F0);
+                }
+            }
+        }
+
+        every(16) {
+            orb1_x = orb1_x + orb1_vx;
+            orb1_y = orb1_y + orb1_vy;
+            if (orb1_x < 20 || orb1_x > 740) { orb1_vx = -orb1_vx; }
+            if (orb1_y < 20 || orb1_y > 320) { orb1_vy = -orb1_vy; }
+            set_pos("orb_magenta", orb1_x, orb1_y);
+
+            orb2_x = orb2_x + orb2_vx;
+            orb2_y = orb2_y + orb2_vy;
+            if (orb2_x < 20 || orb2_x > 730) { orb2_vx = -orb2_vx; }
+            if (orb2_y < 20 || orb2_y > 350) { orb2_vy = -orb2_vy; }
+            set_pos("orb_cyan", orb2_x, orb2_y);
+
+            orb3_x = orb3_x + orb3_vx;
+            orb3_y = orb3_y + orb3_vy;
+            if (orb3_x < 20 || orb3_x > 770) { orb3_vx = -orb3_vx; }
+            if (orb3_y < 20 || orb3_y > 360) { orb3_vy = -orb3_vy; }
+            set_pos("orb_emerald", orb3_x, orb3_y);
+        }
+    }
+
+    return 0;
+}

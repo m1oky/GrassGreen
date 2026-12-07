@@ -28,6 +28,7 @@ tools/*.exe
 *.iso
 *.grassc
 *.html
+*.bak
 
 # Временные тестовые скрипты и дампы
 test_dir/
@@ -43,3 +44,7 @@ GrassGreen-VS/packages/
 GrassGreen-VS/obj/
 GrassGreen-VS/.vs/
 .vs/
+
+*.dll
+*.so
+*.dylib

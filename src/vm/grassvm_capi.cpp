@@ -806,6 +806,7 @@ GRG_API void gui_bind_on_click(void* fn) { GrassGUI::set_native_on_click(reinter
 GRG_API void gui_bind_on_change(void* fn) { GrassGUI::set_native_on_change(reinterpret_cast<void(*)(void)>(fn)); }
 GRG_API void gui_bind_timer(int64_t interval_ms, void* fn) { GrassGUI::add_native_timer((int)interval_ms, reinterpret_cast<void(*)(void)>(fn)); }
 GRG_API const char* vdpp_info(void) { return capi_intern_str(GrassGUI::get_active_renderer_name()); }
+GRG_API int64_t load_font(const char* alias_name, const char* file_path) { return GrassGUI::load_font(alias_name ? alias_name : "", file_path ? file_path : "") ? 1 : 0; }
 GRG_API void blur(double r) { GrassGUI::set_window_blur((float)r); }
 GRG_API void blur_passes(int64_t p) { GrassGUI::set_window_blur_passes((int)p); }
 GRG_API void blur_noise(double a) { GrassGUI::set_window_blur_noise((float)a); }
@@ -838,6 +839,11 @@ GRG_API const char* grass_trim(const char* s) {
 }
 GRG_API int64_t grass_strlen(const char* s) {
     return s ? (int64_t)std::strlen(s) : 0;
+}
+GRG_API int64_t grass_str_eq(const char* a, const char* b) {
+    if (a == b) return 1;
+    if (!a || !b) return 0;
+    return (std::strcmp(a, b) == 0) ? 1 : 0;
 }
 GRG_API const char* grass_substr(const char* s, int64_t start, int64_t len) {
     if (!s) return "";
@@ -893,6 +899,47 @@ GRG_API const char* raycast_hit(const char* scene_id, double mx, double my) {
 GRG_API double get_val(const char* id) { return GrassGUI::get_val(id ? id : ""); }
 GRG_API void set_color(const char* id, const char* col) { GrassGUI::set_color(id ? id : "", col ? col : ""); }
 GRG_API void set_bg(const char* id, const char* col) { GrassGUI::set_bg(id ? id : "", col ? col : ""); }
+GRG_API void set_pos(const char* id, int64_t x, int64_t y) { GrassGUI::set_pos(id ? id : "", (int)x, (int)y); }
+GRG_API void set_size(const char* id, int64_t w, int64_t h) { GrassGUI::set_size(id ? id : "", (int)w, (int)h); }
+GRG_API void set_glass(const char* id, const char* preset, double blur_radius, const char* tint_hex, double tint_opacity) {
+    if (!id) return;
+    GrassGUI::set_element_glass_preset(id, GrassGUI::parse_glass_preset(preset ? preset : "frosted"));
+    if (blur_radius >= 0.0) GrassGUI::set_element_glass_blur(id, (float)blur_radius);
+    if (tint_hex && tint_hex[0]) GrassGUI::set_element_glass_tint(id, tint_hex, (float)tint_opacity);
+}
+GRG_API void set_glass_style(const char* id, const char* preset, double blur_radius, const char* tint_hex, double tint_opacity, const char* border_hex, double border_width, double inner_highlight) {
+    if (!id) return;
+    GrassGUI::set_element_glass_preset(id, GrassGUI::parse_glass_preset(preset ? preset : "frosted"));
+    GrassGUI::set_element_glass_blur(id, (float)blur_radius);
+    if (tint_hex && tint_hex[0]) GrassGUI::set_element_glass_tint(id, tint_hex, (float)tint_opacity);
+    if (border_hex && border_hex[0]) GrassGUI::set_element_glass_border(id, border_hex, (float)border_width);
+    GrassGUI::set_element_glass_highlight(id, (float)inner_highlight);
+}
+GRG_API void set_glass_blur(const char* id, double blur_radius) { if (id) GrassGUI::set_element_glass_blur(id, (float)blur_radius); }
+GRG_API void set_glass_tint(const char* id, const char* tint_hex, double tint_opacity) { if (id && tint_hex) GrassGUI::set_element_glass_tint(id, tint_hex, (float)tint_opacity); }
+GRG_API void set_glass_border(const char* id, const char* border_hex, double border_width) { if (id && border_hex) GrassGUI::set_element_glass_border(id, border_hex, (float)border_width); }
+GRG_API void set_glass_highlight(const char* id, double inner_highlight) { if (id) GrassGUI::set_element_glass_highlight(id, (float)inner_highlight); }
+GRG_API void set_glass_noise(const char* id, double noise_intensity, double noise_scale) {
+    if (id) GrassGUI::set_element_glass_noise(id, (float)noise_intensity, (float)noise_scale);
+}
+GRG_API void set_glass_luminosity(const char* id, double luminosity_opacity) {
+    if (id) GrassGUI::set_element_glass_luminosity(id, (float)luminosity_opacity);
+}
+GRG_API void set_glass_refraction(const char* id, double refraction_strength, double edge_thickness) {
+    if (id) GrassGUI::set_element_glass_refraction(id, (float)refraction_strength, (float)edge_thickness);
+}
+GRG_API void set_glass_dispersion(const char* id, double chromatic_aberration) {
+    if (id) GrassGUI::set_element_glass_dispersion(id, (float)chromatic_aberration);
+}
+GRG_API void set_glass_specular(const char* id, double specular_intensity) {
+    if (id) GrassGUI::set_element_glass_specular(id, (float)specular_intensity);
+}
+GRG_API void set_glass_flute(const char* id, double frequency, double amplitude, double angle_rad) {
+    if (id) GrassGUI::set_element_glass_flute(id, (float)frequency, (float)amplitude, (float)angle_rad);
+}
+GRG_API void invalidate_mica_cache(const char* id) {
+    GrassGUI::invalidate_mica_cache(id ? id : "");
+}
 GRG_API void set_visible(const char* id, int64_t vis) { GrassGUI::set_visible(id ? id : "", vis != 0); }
 GRG_API int64_t is_checked(const char* id) { return GrassGUI::is_checked(id ? id : "") ? 1 : 0; }
 GRG_API void add_item(const char* id, const char* item) { GrassGUI::add_list_item(id ? id : "", item ? item : ""); }

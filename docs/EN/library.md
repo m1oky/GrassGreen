@@ -1,12 +1,12 @@
-# GrassGreen v5.0 Standard Library Catalog
+# GrassGreen v5.1.0 Standard Library Catalog
 
-Below is the complete catalog of GrassGreen v5.0 standard libraries and system modules. For the low-level systems stack (`extern "C"`, `export "C"`, `packed struct`, `ptr<T>`, `usize`, x86-64 intrinsics), see [system_stack.md](system_stack.md).
+Below is the catalog of GrassGreen v5.1.0 standard libraries and system modules. For the low-level systems stack (`extern "C"` / `"C++"`, `export "C"` / `"C++"`, `packed struct`, `ptr<T>`, `usize`, x86-64 intrinsics), see [system_stack.md](system_stack.md).
 
 | # | Directive | Purpose | Documentation |
 | :--- | :--- | :--- | :--- |
 | 1 | `!GrassGreen!` | Core runtime library. Primitive & fixed-width types (`u8`–`u64`, `i8`–`i64`, `usize`, `ptr<T>`), `gout`/`gin` streaming I/O, `struct`/`packed struct`, strings, and control flow. | [main.md](main.md) |
 | 2 | `!display!` | **New in v5.0:** high-speed direct pixel rendering & screen capture engine with zero per-frame allocations, SIMD/SSE2 scanlines, `dirty_bits` tracking, DXGI/GDI (Windows), X11 MIT-SHM / `/dev/fb0` (Linux), and 128-bit streaming LFB flushes for RWQos (`--freestanding`). | [display.md](display.md) |
-| 3 | `!interface!` (aliases `!vd!`, `!vd+!`, `!vd++!`) | Native reactive GUI engine VD+ / VD++: windows, rounded corners, tabs, clocks, buttons, sliders, lists, `blur`/`backdrop_blur`, non-blocking `every(ms)` timers, and 2.5D/3D scene support. | [interface.md](interface.md) |
+| 3 | `!interface!` (aliases `!vd!`, `!vd+!`, `!vd++!`) | Vector GUI engine (Direct3D 11, OpenGL 3.3+, Software FB): 11 glass materials, custom SFNT fonts (`load_font` / `font-file`), `align(center)` layout, 2.5D/3D scenes, `every(ms)` timers, and `--gui-located` layout editor. | [interface.md](interface.md) |
 | 4 | `!baremetal!` (aliases `!bm!`, `!kernel!`, `!BareMetal!`, `!vd+!`, `!vd!`) | Bare-metal & RWQos OS environment: VGA/HEX palette, `not_clear` protection, `read_key()`, TUI widgets, `reboot`/`poweroff`, RamFS/VFS (`virtual_struct`), Multiboot 1/2 info (`mb_fb_*`, `mb_mem_kb`), weak page allocator `alloc_page`/`free_page`, and x86-64 intrinsics. | [baremetal.md](baremetal.md) |
 | 5 | `!asm!` | Built-in kernel assembler (`asm { ... }`, `asm("...")`, x86-64 instructions, `CR0`–`CR4` control registers, `lgdt`/`lidt`/`ltr`, `invlpg`, `rdtsc`, `cpuid`, port I/O, and `cli`/`sti`/`hlt`). | [asm.md](asm.md) |
 | 6 | `!mmio!` (aliases `!io!`, `!hw!`) | Direct physical memory access (`mmio_read8/16/32/64`, `mmio_write8/16/32/64`), x86 I/O ports (`inb`/`inw`/`ind`/`outb`/`outw`/`outd`), memory barriers, and `volatile`. | [mmio.md](mmio.md) |

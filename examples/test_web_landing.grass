@@ -21,11 +21,11 @@ page-start
         align(center)
         pad(40)
         neon(#00ffcc)
-        title = Высокопроизводительный Web-движок нового поколения
+        title = Декларативный Web-генератор (!GrassWeb!)
 
         color(#a1a1aa)
         pad(10)
-        p = Создавайте современные реактивные веб-интерфейсы с поддержкой Flexbox, Grid и Glassmorphism прямо на языке GrassGreen.
+        p = Генерация статических HTML5/CSS3/JS интерфейсов с поддержкой Flexbox, Grid и стилей из кода на GrassGreen.
 
         gap(15)
         flex(center)

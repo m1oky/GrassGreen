@@ -45,6 +45,9 @@ std::unique_ptr<FunctionDeclAST> GrassParser::parseFunction(const std::string& r
                 params.emplace_back(ptype, ptok.text, pptr, pspan, ptref);
             } else if (ptype == "void" && pptr == 0 && check(TOK_RPAREN)) {
                 break;
+            } else if (check(TOK_COMMA) || check(TOK_RPAREN)) {
+                std::string anon = "_arg" + std::to_string(params.size());
+                params.emplace_back(ptype, anon, pptr, ptref.span, ptref);
             } else {
                 reportError(peek().span, "E103",
                             tr("ожидалось имя параметра функции '" + name + "'",
@@ -66,6 +69,18 @@ std::unique_ptr<FunctionDeclAST> GrassParser::parseFunction(const std::string& r
                        "Close parameter list with ')'"));
     }
 
+    bool is_const_method = false;
+    bool is_override_kw = false;
+    bool is_final_kw = false;
+    while (peek().kind == TOK_IDENT &&
+           (peek().text == "const" || peek().text == "override" || peek().text == "final" || peek().text == "noexcept")) {
+        std::string kw = advance().text;
+        end_sp = peek(-1).span;
+        if (kw == "const") is_const_method = true;
+        else if (kw == "override") is_override_kw = true;
+        else if (kw == "final") is_final_kw = true;
+    }
+
     std::unique_ptr<BlockStmtAST> body = nullptr;
     if (check(TOK_LBRACE)) {
         body = parseBlock();
@@ -85,6 +100,9 @@ std::unique_ptr<FunctionDeclAST> GrassParser::parseFunction(const std::string& r
     auto fn_node = std::make_unique<FunctionDeclAST>(full_sp, ret_type, ret_ptr, name, std::move(params), std::move(body),
                                                      false, false, false, false, AccessLevel::Default, ret_tref);
     fn_node->is_variadic = is_varargs;
+    fn_node->is_const_method = is_const_method;
+    if (is_override_kw) { fn_node->is_override = true; fn_node->is_virtual = true; }
+    if (is_final_kw) fn_node->is_final = true;
     return fn_node;
 }
 
@@ -105,14 +123,16 @@ std::unique_ptr<FunctionDeclAST> GrassParser::parseConstructor(const std::string
             std::string ptype = "var";
             int pptr = 0;
             TypeRef ptref;
-            if (isTypeName(peek().text) || isVarKeyword(peek().text) ||
-                (peek().kind == TOK_IDENT && (peek(1).kind == TOK_IDENT || peek(1).kind == TOK_STAR || peek(1).kind == TOK_COLON_COLON))) {
+            if (isTypeStart() || isTypeName(peek().text) || isVarKeyword(peek().text)) {
                 parseTypeSpec(ptype, pptr, &ptref);
             }
             if (peek().kind == TOK_IDENT) {
                 auto ptok = advance();
                 SourceSpan pspan = ptref.span.isValid() ? SourceSpan::merge(ptref.span, ptok.span) : ptok.span;
                 params.emplace_back(ptype, ptok.text, pptr, pspan, ptref);
+            } else if (check(TOK_COMMA) || check(TOK_RPAREN)) {
+                std::string anon = "_arg" + std::to_string(params.size());
+                params.emplace_back(ptype, anon, pptr, ptref.span, ptref);
             } else {
                 reportError(peek().span, "E103",
                             tr("ожидалось имя параметра в конструкторе '" + class_name + "'",
@@ -334,6 +354,7 @@ std::unique_ptr<StructDeclAST> GrassParser::parseStruct(bool is_packed) {
             dtor->span = SourceSpan::merge(dspan, dtor->span);
             dtor->is_method = true;
             dtor->is_destructor = true;
+            dtor->is_virtual = dtor->is_virtual || m_virt;
             dtor->access = m_acc;
             methods.push_back(std::move(dtor));
             continue;
@@ -392,9 +413,9 @@ std::unique_ptr<StructDeclAST> GrassParser::parseStruct(bool is_packed) {
                 if (check(TOK_LPAREN)) {
                     auto fn = parseFunction(tname, ptr, fname, type_start, tref);
                     fn->is_method = true;
-                    fn->is_virtual = m_virt;
-                    fn->is_final = m_fin;
-                    fn->is_override = m_over;
+                    fn->is_virtual = fn->is_virtual || m_virt;
+                    fn->is_final = fn->is_final || m_fin;
+                    fn->is_override = fn->is_override || m_over;
                     fn->is_static = m_stat;
                     fn->access = m_acc;
                     methods.push_back(std::move(fn));
@@ -458,6 +479,20 @@ std::unique_ptr<ClassDeclAST> GrassParser::parseClass() {
         }
         if (peek().kind == TOK_IDENT) {
             base_class = advance().text;
+            while (match(TOK_COLON_COLON)) {
+                if (peek().kind == TOK_IDENT) base_class += "::" + advance().text;
+                else break;
+            }
+            while (match(TOK_COMMA)) {
+                if (checkIdent("public") || checkIdent("private") || checkIdent("protected")) advance();
+                if (peek().kind == TOK_IDENT) {
+                    advance();
+                    while (match(TOK_COLON_COLON)) {
+                        if (peek().kind == TOK_IDENT) advance();
+                        else break;
+                    }
+                }
+            }
         } else {
             reportError(peek().span, "E103",
                         tr("ожидалось имя базового класса после ':'",
@@ -537,6 +572,7 @@ std::unique_ptr<ClassDeclAST> GrassParser::parseClass() {
             dtor->span = SourceSpan::merge(dspan, dtor->span);
             dtor->is_method = true;
             dtor->is_destructor = true;
+            dtor->is_virtual = dtor->is_virtual || m_virt;
             dtor->access = m_acc;
             methods.push_back(std::move(dtor));
             continue;
@@ -595,9 +631,9 @@ std::unique_ptr<ClassDeclAST> GrassParser::parseClass() {
                 if (check(TOK_LPAREN)) {
                     auto fn = parseFunction(tname, ptr, fname, type_start, tref);
                     fn->is_method = true;
-                    fn->is_virtual = m_virt;
-                    fn->is_final = m_fin;
-                    fn->is_override = m_over;
+                    fn->is_virtual = fn->is_virtual || m_virt;
+                    fn->is_final = fn->is_final || m_fin;
+                    fn->is_override = fn->is_override || m_over;
                     fn->is_static = m_stat;
                     fn->access = m_acc;
                     methods.push_back(std::move(fn));
@@ -719,6 +755,159 @@ std::unique_ptr<ModuleDeclAST> GrassParser::parseModule() {
     return mod;
 }
 
+static void applyLinkageFlags(DeclAST* decl, bool ext_c, bool exp_c, bool ext_cpp, bool exp_cpp) {
+    if (!decl) return;
+    if (decl->node_kind == NodeKind::FunctionDecl) {
+        auto* fn = static_cast<FunctionDeclAST*>(decl);
+        fn->is_extern_c = fn->is_extern_c || ext_c;
+        fn->is_export_c = fn->is_export_c || exp_c;
+        fn->is_extern_cpp = fn->is_extern_cpp || ext_cpp;
+        fn->is_export_cpp = fn->is_export_cpp || exp_cpp;
+    } else if (decl->node_kind == NodeKind::StructDecl) {
+        auto* st = static_cast<StructDeclAST*>(decl);
+        st->is_extern_c = st->is_extern_c || ext_c;
+        st->is_export_c = st->is_export_c || exp_c;
+        st->is_extern_cpp = st->is_extern_cpp || ext_cpp;
+        st->is_export_cpp = st->is_export_cpp || exp_cpp;
+        for (auto& m : st->methods) {
+            applyLinkageFlags(m.get(), ext_c, exp_c, ext_cpp, exp_cpp);
+        }
+    } else if (decl->node_kind == NodeKind::ClassDecl) {
+        auto* cls = static_cast<ClassDeclAST*>(decl);
+        cls->is_extern_c = cls->is_extern_c || ext_c;
+        cls->is_export_c = cls->is_export_c || exp_c;
+        cls->is_extern_cpp = cls->is_extern_cpp || ext_cpp;
+        cls->is_export_cpp = cls->is_export_cpp || exp_cpp;
+        for (auto& m : cls->methods) {
+            applyLinkageFlags(m.get(), ext_c, exp_c, ext_cpp, exp_cpp);
+        }
+    } else if (decl->node_kind == NodeKind::NamespaceDecl) {
+        auto* ns = static_cast<NamespaceDeclAST*>(decl);
+        for (auto& d : ns->declarations) {
+            applyLinkageFlags(d.get(), ext_c, exp_c, ext_cpp, exp_cpp);
+        }
+        for (auto& s : ns->statements) {
+            if (s && s->node_kind == NodeKind::VarDeclStmt) {
+                auto* vd = static_cast<VarDeclStmtAST*>(s.get());
+                vd->is_extern_c = vd->is_extern_c || ext_c;
+                vd->is_export_c = vd->is_export_c || exp_c;
+                vd->is_extern_cpp = vd->is_extern_cpp || ext_cpp;
+                vd->is_export_cpp = vd->is_export_cpp || exp_cpp;
+            }
+        }
+    }
+}
+
+void GrassParser::parseLinkageBlock(bool mod_extern_c, bool mod_export_c, bool mod_extern_cpp, bool mod_export_cpp,
+                                    std::vector<std::unique_ptr<DeclAST>>& out_decls,
+                                    std::vector<std::unique_ptr<StmtAST>>& out_stmts) {
+    while (!check(TOK_RBRACE) && !isAtEnd()) {
+        if (match(TOK_SEMI)) continue;
+        SourceSpan mod_start = peek().span;
+        bool has_mod = false;
+        bool inner_ext_c = mod_extern_c, inner_exp_c = mod_export_c;
+        bool inner_ext_cpp = mod_extern_cpp, inner_exp_cpp = mod_export_cpp;
+        bool mod_packed = false;
+        while (peek().kind == TOK_IDENT) {
+            if (peek().text == "extern") {
+                has_mod = true;
+                advance();
+                if (check(TOK_STRING) && peek().text == "C++") {
+                    advance();
+                    inner_ext_cpp = true;
+                } else {
+                    if (check(TOK_STRING) && peek().text == "C") advance();
+                    inner_ext_c = true;
+                }
+            } else if (peek().text == "export") {
+                has_mod = true;
+                advance();
+                if (check(TOK_STRING) && peek().text == "C++") {
+                    advance();
+                    inner_exp_cpp = true;
+                } else {
+                    if (check(TOK_STRING) && peek().text == "C") advance();
+                    inner_exp_c = true;
+                }
+            } else if (peek().text == "packed" && peek(1).kind == TOK_IDENT && peek(1).text == "struct") {
+                has_mod = true;
+                advance();
+                mod_packed = true;
+            } else if (isDeclModifierToken(peek().text)) {
+                has_mod = true;
+                advance();
+            } else {
+                break;
+            }
+        }
+        if (has_mod && match(TOK_LBRACE)) {
+            parseLinkageBlock(inner_ext_c, inner_exp_c, inner_ext_cpp, inner_exp_cpp, out_decls, out_stmts);
+            match(TOK_RBRACE);
+            continue;
+        }
+        if (peek().kind == TOK_NAMESPACE || checkIdent("namespace")) {
+            auto inner_ns = parseNamespace();
+            if (inner_ns) {
+                applyLinkageFlags(inner_ns.get(), inner_ext_c, inner_exp_c, inner_ext_cpp, inner_exp_cpp);
+                out_decls.push_back(std::move(inner_ns));
+            }
+        } else if (checkIdent("struct")) {
+            auto st = parseStruct(mod_packed);
+            if (st) {
+                applyLinkageFlags(st.get(), inner_ext_c, inner_exp_c, inner_ext_cpp, inner_exp_cpp);
+                out_decls.push_back(std::move(st));
+            }
+        } else if (checkIdent("class")) {
+            auto cls = parseClass();
+            if (cls) {
+                applyLinkageFlags(cls.get(), inner_ext_c, inner_exp_c, inner_ext_cpp, inner_exp_cpp);
+                out_decls.push_back(std::move(cls));
+            }
+        } else if (checkIdent("enum")) {
+            auto en = parseEnum();
+            if (en) out_decls.push_back(std::move(en));
+        } else if (checkIdent("fn") || checkIdent("fun")) {
+            SourceSpan fn_sp = has_mod ? mod_start : peek().span;
+            advance();
+            if (peek().kind == TOK_IDENT) {
+                std::string fname = advance().text;
+                auto fn = parseFunction("auto", 0, fname, fn_sp);
+                if (fn) {
+                    applyLinkageFlags(fn.get(), inner_ext_c, inner_exp_c, inner_ext_cpp, inner_exp_cpp);
+                    out_decls.push_back(std::move(fn));
+                }
+            }
+        } else if (isTypeStart()) {
+            SourceSpan ts = has_mod ? mod_start : peek().span;
+            std::string tn; int pd = 0; TypeRef tr;
+            parseTypeSpec(tn, pd, &tr);
+            if (peek().kind == TOK_IDENT && peek(1).kind == TOK_LPAREN) {
+                std::string fname = advance().text;
+                auto fn = parseFunction(tn, pd, fname, ts, tr);
+                if (fn) {
+                    applyLinkageFlags(fn.get(), inner_ext_c, inner_exp_c, inner_ext_cpp, inner_exp_cpp);
+                    out_decls.push_back(std::move(fn));
+                }
+            } else if (peek().kind == TOK_IDENT) {
+                auto stmt = parseVarDecl(tn, pd, tr.is_const, ts, tr);
+                if (stmt && stmt->node_kind == NodeKind::VarDeclStmt) {
+                    auto* vd = static_cast<VarDeclStmtAST*>(stmt.get());
+                    vd->is_extern_c = vd->is_extern_c || inner_ext_c;
+                    vd->is_export_c = vd->is_export_c || inner_exp_c;
+                    vd->is_extern_cpp = vd->is_extern_cpp || inner_ext_cpp;
+                    vd->is_export_cpp = vd->is_export_cpp || inner_exp_cpp;
+                }
+                if (stmt) out_stmts.push_back(std::move(stmt));
+            } else {
+                synchronize();
+            }
+        } else {
+            synchronize();
+            if (!check(TOK_RBRACE) && !isAtEnd()) advance();
+        }
+    }
+}
+
 std::unique_ptr<NamespaceDeclAST> GrassParser::parseNamespace() {
     SourceSpan start_sp = advance().span; // consume 'namespace'
     if (peek().kind != TOK_IDENT) {
@@ -761,22 +950,28 @@ std::unique_ptr<NamespaceDeclAST> GrassParser::parseNamespace() {
         bool has_mod = false;
         bool mod_extern_c = false;
         bool mod_export_c = false;
+        bool mod_extern_cpp = false;
+        bool mod_export_cpp = false;
         bool mod_packed = false;
         while (peek().kind == TOK_IDENT) {
             if (peek().text == "extern") {
                 has_mod = true;
                 advance();
-                if (check(TOK_STRING) && peek().text == "C") {
+                if (check(TOK_STRING) && peek().text == "C++") {
                     advance();
-                    mod_extern_c = true;
+                    mod_extern_cpp = true;
                 } else {
+                    if (check(TOK_STRING) && peek().text == "C") advance();
                     mod_extern_c = true;
                 }
             } else if (peek().text == "export") {
                 has_mod = true;
                 advance();
-                if (check(TOK_STRING) && peek().text == "C") {
+                if (check(TOK_STRING) && peek().text == "C++") {
                     advance();
+                    mod_export_cpp = true;
+                } else {
+                    if (check(TOK_STRING) && peek().text == "C") advance();
                     mod_export_c = true;
                 }
             } else if (peek().text == "packed" && peek(1).kind == TOK_IDENT && peek(1).text == "struct") {
@@ -790,46 +985,32 @@ std::unique_ptr<NamespaceDeclAST> GrassParser::parseNamespace() {
                 break;
             }
         }
-        if (mod_extern_c && match(TOK_LBRACE)) {
-            while (!check(TOK_RBRACE) && !isAtEnd()) {
-                if (match(TOK_SEMI)) continue;
-                if (isTypeStart()) {
-                    SourceSpan ts = peek().span;
-                    std::string tn; int pd = 0; TypeRef tr;
-                    parseTypeSpec(tn, pd, &tr);
-                    if (peek().kind == TOK_IDENT && peek(1).kind == TOK_LPAREN) {
-                        std::string fname = advance().text;
-                        auto fn = parseFunction(tn, pd, fname, ts, tr);
-                        if (fn) { fn->is_extern_c = true; decls.push_back(std::move(fn)); }
-                    } else if (peek().kind == TOK_IDENT) {
-                        auto stmt = parseVarDecl(tn, pd, false, ts, tr);
-                        if (stmt && stmt->node_kind == NodeKind::VarDeclStmt) {
-                            static_cast<VarDeclStmtAST*>(stmt.get())->is_extern_c = true;
-                        }
-                        if (stmt) stmts.push_back(std::move(stmt));
-                    } else {
-                        synchronize();
-                    }
-                } else {
-                    synchronize();
-                    if (!check(TOK_RBRACE) && !isAtEnd()) advance();
-                }
-            }
+        if ((mod_extern_c || mod_export_c || mod_extern_cpp || mod_export_cpp) && match(TOK_LBRACE)) {
+            parseLinkageBlock(mod_extern_c, mod_export_c, mod_extern_cpp, mod_export_cpp, decls, stmts);
             match(TOK_RBRACE);
             continue;
         }
         if (peek().kind == TOK_NAMESPACE || checkIdent("namespace")) {
             auto inner_ns = parseNamespace();
-            if (inner_ns) decls.push_back(std::move(inner_ns));
+            if (inner_ns) {
+                applyLinkageFlags(inner_ns.get(), mod_extern_c, mod_export_c, mod_extern_cpp, mod_export_cpp);
+                decls.push_back(std::move(inner_ns));
+            }
         } else if (peek().kind == TOK_USING || checkIdent("using")) {
             auto u = parseUsing();
             if (u) decls.push_back(std::move(u));
         } else if (checkIdent("struct")) {
             auto st = parseStruct(mod_packed);
-            if (st) decls.push_back(std::move(st));
+            if (st) {
+                applyLinkageFlags(st.get(), mod_extern_c, mod_export_c, mod_extern_cpp, mod_export_cpp);
+                decls.push_back(std::move(st));
+            }
         } else if (checkIdent("class")) {
             auto cls = parseClass();
-            if (cls) decls.push_back(std::move(cls));
+            if (cls) {
+                applyLinkageFlags(cls.get(), mod_extern_c, mod_export_c, mod_extern_cpp, mod_export_cpp);
+                decls.push_back(std::move(cls));
+            }
         } else if (checkIdent("enum")) {
             auto en = parseEnum();
             if (en) decls.push_back(std::move(en));
@@ -842,8 +1023,7 @@ std::unique_ptr<NamespaceDeclAST> GrassParser::parseNamespace() {
             std::string fname = (peek().kind == TOK_IDENT) ? advance().text : "";
             auto fn = parseFunction("auto", 0, fname, fn_sp);
             if (fn) {
-                fn->is_extern_c = mod_extern_c;
-                fn->is_export_c = mod_export_c;
+                applyLinkageFlags(fn.get(), mod_extern_c, mod_export_c, mod_extern_cpp, mod_export_cpp);
                 decls.push_back(std::move(fn));
             }
         } else {
@@ -859,14 +1039,17 @@ std::unique_ptr<NamespaceDeclAST> GrassParser::parseNamespace() {
                     std::string fname = advance().text;
                     auto fn = parseFunction(type_name, ptr_depth, fname, type_start, tref);
                     if (fn) {
-                        fn->is_extern_c = mod_extern_c;
-                        fn->is_export_c = mod_export_c;
+                        applyLinkageFlags(fn.get(), mod_extern_c, mod_export_c, mod_extern_cpp, mod_export_cpp);
                         decls.push_back(std::move(fn));
                     }
                 } else if (peek().kind == TOK_IDENT) {
                     auto stmt = parseVarDecl(type_name, ptr_depth, false, type_start, tref);
                     if (stmt && stmt->node_kind == NodeKind::VarDeclStmt) {
-                        static_cast<VarDeclStmtAST*>(stmt.get())->is_extern_c = mod_extern_c;
+                        auto* vd = static_cast<VarDeclStmtAST*>(stmt.get());
+                        vd->is_extern_c = mod_extern_c;
+                        vd->is_export_c = mod_export_c;
+                        vd->is_extern_cpp = mod_extern_cpp;
+                        vd->is_export_cpp = mod_export_cpp;
                     }
                     if (stmt) stmts.push_back(std::move(stmt));
                 } else {
@@ -1002,20 +1185,28 @@ std::unique_ptr<ProgramAST> GrassParser::parseProgram() {
             bool has_mod = false;
             bool mod_extern_c = false;
             bool mod_export_c = false;
+            bool mod_extern_cpp = false;
+            bool mod_export_cpp = false;
             bool mod_packed = false;
             while (peek().kind == TOK_IDENT) {
                 if (peek().text == "extern") {
                     has_mod = true;
                     advance();
-                    if (check(TOK_STRING) && peek().text == "C") {
+                    if (check(TOK_STRING) && peek().text == "C++") {
                         advance();
+                        mod_extern_cpp = true;
+                    } else {
+                        if (check(TOK_STRING) && peek().text == "C") advance();
+                        mod_extern_c = true;
                     }
-                    mod_extern_c = true;
                 } else if (peek().text == "export") {
                     has_mod = true;
                     advance();
-                    if (check(TOK_STRING) && peek().text == "C") {
+                    if (check(TOK_STRING) && peek().text == "C++") {
                         advance();
+                        mod_export_cpp = true;
+                    } else {
+                        if (check(TOK_STRING) && peek().text == "C") advance();
                         mod_export_c = true;
                     }
                 } else if (peek().text == "packed" && peek(1).kind == TOK_IDENT && peek(1).text == "struct") {
@@ -1029,46 +1220,33 @@ std::unique_ptr<ProgramAST> GrassParser::parseProgram() {
                     break;
                 }
             }
-            if (mod_extern_c && match(TOK_LBRACE)) {
-                while (!check(TOK_RBRACE) && !isAtEnd()) {
-                    if (match(TOK_SEMI)) continue;
-                    if (isTypeStart()) {
-                        SourceSpan ts = peek().span;
-                        std::string tn; int pd = 0; TypeRef tr;
-                        parseTypeSpec(tn, pd, &tr);
-                        if (peek().kind == TOK_IDENT && peek(1).kind == TOK_LPAREN) {
-                            std::string fname = advance().text;
-                            auto fn = parseFunction(tn, pd, fname, ts, tr);
-                            if (fn) { fn->is_extern_c = true; program->declarations.push_back(std::move(fn)); }
-                        } else if (peek().kind == TOK_IDENT) {
-                            auto stmt = parseVarDecl(tn, pd, false, ts, tr);
-                            if (stmt && stmt->node_kind == NodeKind::VarDeclStmt) {
-                                static_cast<VarDeclStmtAST*>(stmt.get())->is_extern_c = true;
-                            }
-                            if (stmt) program->statements.push_back(std::move(stmt));
-                        } else {
-                            synchronize();
-                        }
-                    } else {
-                        synchronize();
-                        if (!check(TOK_RBRACE) && !isAtEnd()) advance();
-                    }
-                }
+            if ((mod_extern_c || mod_export_c || mod_extern_cpp || mod_export_cpp) && match(TOK_LBRACE)) {
+                parseLinkageBlock(mod_extern_c, mod_export_c, mod_extern_cpp, mod_export_cpp,
+                                  program->declarations, program->statements);
                 match(TOK_RBRACE);
                 continue;
             }
             if (peek().kind == TOK_NAMESPACE || checkIdent("namespace")) {
                 auto ns = parseNamespace();
-                if (ns) program->declarations.push_back(std::move(ns));
+                if (ns) {
+                    applyLinkageFlags(ns.get(), mod_extern_c, mod_export_c, mod_extern_cpp, mod_export_cpp);
+                    program->declarations.push_back(std::move(ns));
+                }
             } else if (peek().kind == TOK_USING || checkIdent("using")) {
                 auto u = parseUsing();
                 if (u) program->declarations.push_back(std::move(u));
             } else if (checkIdent("struct")) {
                 auto st = parseStruct(mod_packed);
-                if (st) program->declarations.push_back(std::move(st));
+                if (st) {
+                    applyLinkageFlags(st.get(), mod_extern_c, mod_export_c, mod_extern_cpp, mod_export_cpp);
+                    program->declarations.push_back(std::move(st));
+                }
             } else if (checkIdent("class")) {
                 auto cls = parseClass();
-                if (cls) program->declarations.push_back(std::move(cls));
+                if (cls) {
+                    applyLinkageFlags(cls.get(), mod_extern_c, mod_export_c, mod_extern_cpp, mod_export_cpp);
+                    program->declarations.push_back(std::move(cls));
+                }
             } else if (checkIdent("enum")) {
                 auto en = parseEnum();
                 if (en) program->declarations.push_back(std::move(en));
@@ -1088,8 +1266,7 @@ std::unique_ptr<ProgramAST> GrassParser::parseProgram() {
                     std::string fname = advance().text;
                     auto fn = parseFunction("auto", 0, fname, fn_sp);
                     if (fn) {
-                        fn->is_extern_c = mod_extern_c;
-                        fn->is_export_c = mod_export_c;
+                        applyLinkageFlags(fn.get(), mod_extern_c, mod_export_c, mod_extern_cpp, mod_export_cpp);
                         program->declarations.push_back(std::move(fn));
                     }
                 }
@@ -1106,14 +1283,17 @@ std::unique_ptr<ProgramAST> GrassParser::parseProgram() {
                         std::string fname = advance().text;
                         auto fn = parseFunction(type_name, ptr_depth, fname, type_start, tref);
                         if (fn) {
-                            fn->is_extern_c = mod_extern_c;
-                            fn->is_export_c = mod_export_c;
+                            applyLinkageFlags(fn.get(), mod_extern_c, mod_export_c, mod_extern_cpp, mod_export_cpp);
                             program->declarations.push_back(std::move(fn));
                         }
                     } else if (peek().kind == TOK_IDENT) {
                         auto stmt = parseVarDecl(type_name, ptr_depth, false, type_start, tref);
                         if (stmt && stmt->node_kind == NodeKind::VarDeclStmt) {
-                            static_cast<VarDeclStmtAST*>(stmt.get())->is_extern_c = mod_extern_c;
+                            auto* vd = static_cast<VarDeclStmtAST*>(stmt.get());
+                            vd->is_extern_c = mod_extern_c;
+                            vd->is_export_c = mod_export_c;
+                            vd->is_extern_cpp = mod_extern_cpp;
+                            vd->is_export_cpp = mod_export_cpp;
                         }
                         if (stmt) program->statements.push_back(std::move(stmt));
                     } else {

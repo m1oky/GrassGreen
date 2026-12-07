@@ -32,7 +32,7 @@ string BytecodeCompiler::extractParenArgsAsString() {
         }
         consume(TOK_RPAREN, "Ожидалась закрывающая круглая скобка ')'!");
     } else {
-        match(TOK_ASSIGN);
+        (void)(match(TOK_ASSIGN) || match(TOK_COLON));
         if (peek().kind == TOK_STRING || peek().kind == TOK_IDENT || peek().kind == TOK_NUMBER) {
             res = advance().text;
         }
@@ -66,6 +66,7 @@ bool BytecodeCompiler::parseSingleGuiDirective() {
     if (cmd == "tabs" || cmd == "row" || cmd == "col" || cmd == "panel" ||
         cmd == "group" || cmd == "card" || cmd == "grid" || cmd == "vbox" ||
         cmd == "hbox" || cmd == "header-bar") {
+        GrassToken el_tok = peek();
         advance();
         string container_arg = "";
         if (match(TOK_LPAREN)) {
@@ -85,6 +86,9 @@ bool BytecodeCompiler::parseSingleGuiDirective() {
         bool is_visual_container = (cmd == "panel" || cmd == "card" || cmd == "group");
         if (is_visual_container) {
             emitUICmd("begin_container(" + cmd + (container_arg.empty() ? "" : ", " + container_arg) + ")");
+            string el_file = el_tok.span.fileName();
+            if (el_file.empty()) el_file = source_filename;
+            emitUICmd("source_loc(" + to_string((int)el_tok.span.line) + ", !!" + el_file + "!!)");
         }
         if (match(TOK_LBRACE)) {
             while (peek().kind != TOK_RBRACE && peek().kind != TOK_EOF) {
@@ -101,7 +105,8 @@ bool BytecodeCompiler::parseSingleGuiDirective() {
     }
 
     if (cmd == "scene3d") {
-        int s_line = peek().span.line;
+        GrassToken el_tok = peek();
+        int s_line = el_tok.span.line;
         if (!included_libs.count("vdpp")) {
             reportError(s_line, "2.5D и 3D графика доступна только в библиотеке !vd++!");
         }
@@ -114,6 +119,11 @@ bool BytecodeCompiler::parseSingleGuiDirective() {
             if (peek().kind != TOK_LBRACE) scene_id = advance().text;
         }
         emitUICmd("begin_scene3d(" + scene_id + ")");
+        {
+            string el_file = el_tok.span.fileName();
+            if (el_file.empty()) el_file = source_filename;
+            emitUICmd("source_loc(" + to_string(s_line) + ", !!" + el_file + "!!)");
+        }
         if (match(TOK_LBRACE)) {
             while (peek().kind != TOK_RBRACE && peek().kind != TOK_EOF) {
                 if (match(TOK_SEMI)) continue;
@@ -274,7 +284,8 @@ bool BytecodeCompiler::parseSingleGuiDirective() {
     // Элементы интерфейса: button, label, enter, icon, video, svg, clock, progress, slider, checkbox, list
     if (cmd == "button" || cmd == "label" || cmd == "enter" || cmd == "icon" || cmd == "video" || cmd == "svg" || cmd == "clock" ||
         cmd == "progress" || cmd == "slider" || cmd == "checkbox" || cmd == "list" || cmd == "scroll-box") {
-        int el_line = peek().span.line;
+        GrassToken el_tok = peek();
+        int el_line = el_tok.span.line;
         advance();
         string inline_id = "";
         if (peek().kind == TOK_IDENT && peek(1).kind == TOK_ASSIGN) {
@@ -283,6 +294,8 @@ bool BytecodeCompiler::parseSingleGuiDirective() {
         match(TOK_ASSIGN);
 
         string txt = "";
+        vector<GrassToken> expr_tokens;
+        bool has_text_expr = false;
         if (cmd == "clock" && peek().kind == TOK_LBRACE) {
             txt = "HH:mm:ss";
         } else if (cmd == "icon" || cmd == "video" || cmd == "svg") {
@@ -293,7 +306,6 @@ bool BytecodeCompiler::parseSingleGuiDirective() {
                 txt = advance().text;
             }
         } else if (match(TOK_LPAREN)) {
-            vector<GrassToken> expr_tokens;
             int paren_depth = 1;
             while (paren_depth > 0 && peek().kind != TOK_EOF) {
                 if (peek().kind == TOK_LPAREN) paren_depth++;
@@ -306,77 +318,39 @@ bool BytecodeCompiler::parseSingleGuiDirective() {
                 }
                 expr_tokens.push_back(advance());
             }
-            if (expr_tokens.size() == 1 && expr_tokens[0].kind == TOK_STRING) {
-                string s = expr_tokens[0].text;
-                if (s.size() >= 2 && s.front() == '"' && s.back() == '"') s = s.substr(1, s.size() - 2);
-                txt = s;
-            } else if (expr_tokens.size() == 1 && expr_tokens[0].kind == TOK_IDENT) {
-                txt = "{" + expr_tokens[0].text + "}";
+            if (inline_id.empty() && expr_tokens.size() == 1 && expr_tokens[0].kind == TOK_IDENT &&
+                !isKnownVMIdent(expr_tokens[0].text)) {
+                inline_id = expr_tokens[0].text;
             } else {
-                for (size_t ti = 0; ti < expr_tokens.size(); ++ti) {
-                    const auto& tk = expr_tokens[ti];
-                    if (tk.kind == TOK_STRING) {
-                        string s = tk.text;
-                        if (s.size() >= 2 && s.front() == '"' && s.back() == '"') s = s.substr(1, s.size() - 2);
-                        txt += s;
-                    } else if (tk.kind == TOK_IDENT) {
-                        if (tk.text == "to_str" || tk.text == "to_string" || tk.text == "to_num") {
-                            continue;
-                        }
-                        if (ti + 2 < expr_tokens.size() && expr_tokens[ti+1].kind == TOK_LPAREN && expr_tokens[ti+2].kind == TOK_RPAREN) {
-                            txt += "{" + tk.text + "}";
-                            ti += 2;
-                        } else {
-                            txt += "{" + tk.text + "}";
-                        }
-                    } else if (tk.kind == TOK_NUMBER) {
-                        txt += tk.text;
-                    }
-                }
+                has_text_expr = true;
             }
         } else {
-            vector<GrassToken> expr_tokens;
             while (peek().kind != TOK_LBRACE && peek().kind != TOK_SEMI && peek().kind != TOK_EOF) {
                 expr_tokens.push_back(advance());
             }
-            if (expr_tokens.size() == 1 && expr_tokens[0].kind == TOK_STRING) {
-                string s = expr_tokens[0].text;
-                if (s.size() >= 2 && s.front() == '"' && s.back() == '"') s = s.substr(1, s.size() - 2);
-                txt = s;
-            } else if (expr_tokens.size() == 1 && expr_tokens[0].kind == TOK_IDENT) {
-                txt = "{" + expr_tokens[0].text + "}";
+            if (inline_id.empty() && expr_tokens.size() == 1 && expr_tokens[0].kind == TOK_IDENT &&
+                !isKnownVMIdent(expr_tokens[0].text)) {
+                inline_id = expr_tokens[0].text;
             } else {
-                for (size_t ti = 0; ti < expr_tokens.size(); ++ti) {
-                    const auto& tk = expr_tokens[ti];
-                    if (tk.kind == TOK_STRING) {
-                        string s = tk.text;
-                        if (s.size() >= 2 && s.front() == '"' && s.back() == '"') s = s.substr(1, s.size() - 2);
-                        txt += s;
-                    } else if (tk.kind == TOK_IDENT) {
-                        if (tk.text == "to_str" || tk.text == "to_string" || tk.text == "to_num") {
-                            continue;
-                        }
-                        if (ti + 2 < expr_tokens.size() && expr_tokens[ti+1].kind == TOK_LPAREN && expr_tokens[ti+2].kind == TOK_RPAREN) {
-                            txt += "{" + tk.text + "}";
-                            ti += 2;
-                        } else {
-                            txt += "{" + tk.text + "}";
-                        }
-                    } else if (tk.kind == TOK_NUMBER) {
-                        txt += tk.text;
-                    }
-                }
+                has_text_expr = !expr_tokens.empty();
             }
         }
 
         if (cmd == "icon" || cmd == "video" || cmd == "svg") {
             emitUICmd(cmd + "(" + txt + ")");
+        } else if (has_text_expr) {
+            emitUIWrappedCmd(cmd + " !!", expr_tokens, "!!");
         } else {
             emitUICmd(cmd + " !!" + txt + "!!");
         }
 
         if (!inline_id.empty()) {
             emitUICmd("id(" + inline_id + ")");
+        }
+        {
+            string el_file = el_tok.span.fileName();
+            if (el_file.empty()) el_file = source_filename;
+            emitUICmd("source_loc(" + to_string(el_line) + ", !!" + el_file + "!!)");
         }
 
         if (match(TOK_LBRACE)) {
@@ -427,23 +401,34 @@ bool BytecodeCompiler::parseSingleGuiDirective() {
     }
 
     if (cmd == "middle" || cmd == "center" || cmd == "left" || cmd == "right" ||
-        cmd == "shadow" || cmd == "glass" || cmd == "clear" || cmd == "topmost" || cmd == "clock") {
+        cmd == "center-x" || cmd == "center_x" || cmd == "center-y" || cmd == "center_y" ||
+        cmd == "center-xy" || cmd == "center_xy" ||
+        cmd == "shadow" || cmd == "glass" || cmd == "clear" || cmd == "topmost" || cmd == "clock" ||
+        ((cmd == "liquid" || cmd == "mica" || cmd == "smoked" || cmd == "fluted" || cmd == "prism") &&
+         (peek(1).kind == TOK_SEMI || peek(1).kind == TOK_RBRACE || peek(1).kind == TOK_LPAREN))) {
         advance();
-        string norm_cmd = (cmd == "center") ? "middle" : cmd;
+        string norm_cmd = cmd;
+        if (cmd == "center") norm_cmd = "middle";
+        else if (cmd == "center_x") norm_cmd = "center-x";
+        else if (cmd == "center_y") norm_cmd = "center-y";
+        else if (cmd == "center_xy") norm_cmd = "center-xy";
         string arg = "";
         if (match(TOK_LPAREN)) {
             while (peek().kind != TOK_RPAREN && peek().kind != TOK_EOF) arg += advance().text;
             consume(TOK_RPAREN, "Ожидалась закрывающая круглая скобка ')'!");
         }
         match(TOK_SEMI);
-        if (!arg.empty()) emitUICmd(norm_cmd + "(" + arg + ")");
+        if (norm_cmd == "liquid" || norm_cmd == "mica" || norm_cmd == "smoked" || norm_cmd == "fluted" || norm_cmd == "prism") {
+            emitUICmd("glass-preset(" + norm_cmd + ")");
+        }
+        else if (!arg.empty()) emitUICmd(norm_cmd + "(" + arg + ")");
         else emitUICmd(norm_cmd);
         return true;
     }
 
     if (cmd == "surface" || cmd == "auto_size_display" || cmd == "auto-size-display" ||
         cmd == "border-radius-app" || cmd == "border_radius_app" ||
-        cmd == "topmost" || cmd == "z-index" || cmd == "z_index" || cmd == "layer" ||
+        cmd == "topmost" || cmd == "z-index" || cmd == "z_index" || cmd == "layer" || cmd == "z" ||
         cmd == "clock" || cmd == "clock-format" || cmd == "clock_format" || cmd == "time-format" || cmd == "time_format" ||
         cmd == "header" || cmd == "header-color" || cmd == "header_color" ||
         cmd == "header-text-color" || cmd == "header_text_color" ||
@@ -460,9 +445,38 @@ bool BytecodeCompiler::parseSingleGuiDirective() {
         cmd == "engine" || cmd == "vd_plus" || cmd == "vdplus" || cmd == "vdpp" || cmd == "vd_pp" ||
         cmd == "blur" || cmd == "blur-passes" || cmd == "blur_passes" ||
         cmd == "blur-noise" || cmd == "blur_noise" ||
+        cmd == "glass-noise" || cmd == "glass_noise" ||
+        cmd == "noise-scale" || cmd == "noise_scale" ||
+        cmd == "luminosity-opacity" || cmd == "luminosity_opacity" ||
+        cmd == "glass-luminosity" || cmd == "glass_luminosity" ||
         cmd == "blur-vibrancy" || cmd == "blur_vibrancy" ||
         cmd == "blur-tint" || cmd == "blur_tint" ||
         cmd == "backdrop-blur" || cmd == "backdrop_blur" ||
+        cmd == "blur-radius" || cmd == "blur_radius" ||
+        cmd == "glass-preset" || cmd == "glass_preset" ||
+        cmd == "glass-material" || cmd == "glass_material" ||
+        cmd == "glass-style" || cmd == "glass_style" ||
+        cmd == "refraction" || cmd == "glass-refraction" || cmd == "glass_refraction" ||
+        cmd == "refraction-strength" || cmd == "refraction_strength" ||
+        cmd == "edge-thickness" || cmd == "edge_thickness" || cmd == "bevel-width" || cmd == "bevel_width" ||
+        cmd == "dispersion" || cmd == "chromatic-aberration" || cmd == "chromatic_aberration" ||
+        cmd == "glass-dispersion" || cmd == "glass_dispersion" ||
+        cmd == "specular" || cmd == "specular-intensity" || cmd == "specular_intensity" ||
+        cmd == "glass-specular" || cmd == "glass_specular" ||
+        cmd == "glass-flute" || cmd == "glass_flute" ||
+        cmd == "flute-frequency" || cmd == "flute_frequency" ||
+        cmd == "flute-amplitude" || cmd == "flute_amplitude" ||
+        cmd == "flute-angle" || cmd == "flute_angle" ||
+        cmd == "thaw-radius" || cmd == "thaw_radius" ||
+        cmd == "crt-curvature" || cmd == "crt_curvature" ||
+        cmd == "hex-scale" || cmd == "hex_scale" ||
+        cmd == "parallax-depth" || cmd == "parallax_depth" ||
+        cmd == "tint-color" || cmd == "tint_color" ||
+        cmd == "tint-opacity" || cmd == "tint_opacity" ||
+        cmd == "border-color" || cmd == "border_color" ||
+        cmd == "border-width" || cmd == "border_width" ||
+        cmd == "inner-highlight" || cmd == "inner_highlight" ||
+        cmd == "corner-radius" || cmd == "corner_radius" ||
         cmd == "perspective" || cmd == "tilt" || cmd == "depth" ||
         cmd == "rotate-x" || cmd == "rotate_x" || cmd == "rotate-y" || cmd == "rotate_y" ||
         cmd == "rotate-z" || cmd == "rotate_z" || cmd == "hover-tilt" || cmd == "hover_tilt" ||
@@ -471,11 +485,13 @@ bool BytecodeCompiler::parseSingleGuiDirective() {
         cmd == "gradient" || cmd == "glow" || cmd == "border" || cmd == "placeholder" ||
         cmd == "placeholder-color" || cmd == "placeholder_color" ||
         cmd == "hover-color" || cmd == "hover_color" || cmd == "active-color" || cmd == "active_color" ||
-        cmd == "title" || cmd == "name" || cmd == "size" || cmd == "size-top" || cmd == "height" ||
+        cmd == "title" || cmd == "name" || cmd == "text" || cmd == "size" || cmd == "size-top" || cmd == "height" ||
         cmd == "color" || cmd == "bg" || cmd == "background" || cmd == "theme" || cmd == "fon" ||
         cmd == "iconP" || cmd == "id" || cmd == "name_el" || cmd == "window-ob" || cmd == "pos" ||
         cmd == "position" || cmd == "align" || cmd == "text-color" || cmd == "text_color" ||
-        cmd == "button-color" || cmd == "button_color" || cmd == "font-size" || cmd == "font_size" ||
+        cmd == "button-color" || cmd == "button_color" || cmd == "font" ||
+        cmd == "font-file" || cmd == "font_file" || cmd == "font-family" || cmd == "font_family" ||
+        cmd == "font-size" || cmd == "font_size" ||
         cmd == "font-style" || cmd == "font_style" || cmd == "font-weight" || cmd == "font_weight" ||
         cmd == "radius" || cmd == "pad" ||
         cmd == "click-sound" || cmd == "click_sound" || cmd == "click-synth" || cmd == "click_synth" ||
@@ -492,6 +508,36 @@ bool BytecodeCompiler::parseSingleGuiDirective() {
             !included_libs.count("vdpp")) {
             reportError(prop_line, "2.5D и 3D графика доступна только в библиотеке !vd++!");
         }
+        auto extractExprToks = [&]() -> vector<GrassToken> {
+            vector<GrassToken> vtoks;
+            if (match(TOK_LPAREN)) {
+                int pdepth = 1;
+                while (pdepth > 0 && peek().kind != TOK_EOF && peek().kind != TOK_RBRACE) {
+                    if (peek().kind == TOK_LPAREN) pdepth++;
+                    else if (peek().kind == TOK_RPAREN) {
+                        pdepth--;
+                        if (pdepth == 0) { advance(); break; }
+                    }
+                    vtoks.push_back(advance());
+                }
+            } else {
+                (void)(match(TOK_ASSIGN) || match(TOK_COLON));
+                while (peek().kind != TOK_SEMI && peek().kind != TOK_RBRACE && peek().kind != TOK_LBRACE && peek().kind != TOK_EOF) {
+                    vtoks.push_back(advance());
+                }
+            }
+            match(TOK_SEMI);
+            return vtoks;
+        };
+        if (cmd == "title" || cmd == "name" || cmd == "text" || cmd == "placeholder" || cmd == "tooltip") {
+            vector<GrassToken> vtoks = extractExprToks();
+            if (cmd == "title" || cmd == "name" || cmd == "text") {
+                emitUIWrappedCmd(cmd + "(!!", vtoks, "!!)");
+            } else {
+                emitUIWrappedCmd(cmd + "(", vtoks, ")");
+            }
+            return true;
+        }
         string arg = extractParenArgsAsString();
 
         if (cmd == "auto-size-display") cmd = "auto_size_display";
@@ -503,7 +549,7 @@ bool BytecodeCompiler::parseSingleGuiDirective() {
         else if (cmd == "value" || cmd == "percent") cmd = "val";
         else if (cmd == "add_item") cmd = "item";
         else if (cmd == "fullscrean") cmd = "fullscreen";
-        else if (cmd == "z_index" || cmd == "layer") cmd = "z-index";
+        else if (cmd == "z_index" || cmd == "layer" || cmd == "z") cmd = "z-index";
         else if (cmd == "clock_format" || cmd == "time_format" || cmd == "time-format") cmd = "clock-format";
         else if (cmd == "align_all" || cmd == "align-all" || cmd == "center-all" || cmd == "center_all") cmd = "layout";
         else if (cmd == "click_switch") cmd = "click-switch";
@@ -524,14 +570,42 @@ bool BytecodeCompiler::parseSingleGuiDirective() {
         else if (cmd == "header_buttons") cmd = "header-buttons";
         else if (cmd == "window_border") cmd = "window-border";
         else if (cmd == "placeholder_color") cmd = "placeholder-color";
+        else if (cmd == "font_file") cmd = "font-file";
+        else if (cmd == "font_family") cmd = "font-family";
         else if (cmd == "font_size") cmd = "font-size";
         else if (cmd == "font_style") cmd = "font-style";
         else if (cmd == "font_weight") cmd = "font-weight";
         else if (cmd == "blur_passes") cmd = "blur-passes";
         else if (cmd == "blur_noise") cmd = "blur-noise";
+        else if (cmd == "glass_noise") cmd = "glass-noise";
+        else if (cmd == "noise_scale") cmd = "noise-scale";
+        else if (cmd == "luminosity_opacity") cmd = "luminosity-opacity";
+        else if (cmd == "glass_luminosity") cmd = "glass-luminosity";
         else if (cmd == "blur_vibrancy") cmd = "blur-vibrancy";
         else if (cmd == "blur_tint") cmd = "blur-tint";
         else if (cmd == "backdrop_blur") cmd = "backdrop-blur";
+        else if (cmd == "blur_radius") cmd = "blur-radius";
+        else if (cmd == "glass_preset") cmd = "glass-preset";
+        else if (cmd == "glass_material") cmd = "glass-material";
+        else if (cmd == "glass_style") cmd = "glass-style";
+        else if (cmd == "refraction" || cmd == "glass_refraction" || cmd == "refraction-strength" || cmd == "refraction_strength") cmd = "glass-refraction";
+        else if (cmd == "edge_thickness" || cmd == "bevel-width" || cmd == "bevel_width") cmd = "edge-thickness";
+        else if (cmd == "dispersion" || cmd == "chromatic-aberration" || cmd == "chromatic_aberration" || cmd == "glass_dispersion") cmd = "glass-dispersion";
+        else if (cmd == "specular" || cmd == "specular-intensity" || cmd == "specular_intensity" || cmd == "glass_specular") cmd = "glass-specular";
+        else if (cmd == "glass_flute") cmd = "glass-flute";
+        else if (cmd == "flute_frequency") cmd = "flute-frequency";
+        else if (cmd == "flute_amplitude") cmd = "flute-amplitude";
+        else if (cmd == "flute_angle") cmd = "flute-angle";
+        else if (cmd == "thaw_radius") cmd = "thaw-radius";
+        else if (cmd == "crt_curvature") cmd = "crt-curvature";
+        else if (cmd == "hex_scale") cmd = "hex-scale";
+        else if (cmd == "parallax_depth") cmd = "parallax-depth";
+        else if (cmd == "tint_color") cmd = "tint-color";
+        else if (cmd == "tint_opacity") cmd = "tint-opacity";
+        else if (cmd == "border_color") cmd = "border-color";
+        else if (cmd == "border_width") cmd = "border-width";
+        else if (cmd == "inner_highlight") cmd = "inner-highlight";
+        else if (cmd == "corner-radius" || cmd == "corner_radius") cmd = "radius";
         else if (cmd == "rotate_x") cmd = "rotate-x";
         else if (cmd == "rotate_y") cmd = "rotate-y";
         else if (cmd == "rotate_z") cmd = "rotate-z";
@@ -541,9 +615,15 @@ bool BytecodeCompiler::parseSingleGuiDirective() {
         else if (cmd == "action") cmd = "run";
 
         if (cmd == "align") {
-            if (arg == "center" || arg == "middle") emitUICmd("middle");
-            else if (arg == "left") emitUICmd("left");
-            else if (arg == "right") emitUICmd("right");
+            string a = arg;
+            while (!a.empty() && (a.front() == ' ' || a.front() == '"' || a.front() == '\'')) a.erase(a.begin());
+            while (!a.empty() && (a.back() == ' ' || a.back() == '"' || a.back() == '\'')) a.pop_back();
+            for (char& c : a) c = (char)::tolower((unsigned char)c);
+            if (a == "center" || a == "middle" || a == "center-xy" || a == "center_xy" || a == "both") emitUICmd("align(center)");
+            else if (a == "center-x" || a == "center_x") emitUICmd("center-x");
+            else if (a == "center-y" || a == "center_y") emitUICmd("center-y");
+            else if (a == "left") emitUICmd("left");
+            else if (a == "right") emitUICmd("right");
         } else if (cmd == "title" || cmd == "name") {
             emitUICmd(cmd + "(!!" + arg + "!!)");
         } else if (cmd == "header") {
@@ -552,11 +632,10 @@ bool BytecodeCompiler::parseSingleGuiDirective() {
                 while (peek().kind != TOK_RBRACE && peek().kind != TOK_EOF) {
                     if (peek().kind == TOK_IDENT) {
                         string hsub = peek().text;
-                        if (hsub == "title" || hsub == "name") {
+                        if (hsub == "title" || hsub == "name" || hsub == "text") {
                             advance();
-                            string harg = extractParenArgsAsString();
-                            match(TOK_SEMI);
-                            emitUICmd("header-title(!!" + harg + "!!)");
+                            vector<GrassToken> htoks = extractExprToks();
+                            emitUIWrappedCmd("header-title(!!", htoks, "!!)");
                             continue;
                         } else if (hsub == "color" || hsub == "bg" || hsub == "background") {
                             advance();
@@ -626,6 +705,9 @@ void BytecodeCompiler::parseWindowBlock() {
     emitString("#09090b");
     emitString("");
     emitUICmd(included_libs.count("vdpp") ? "engine(vdpp)" : "engine(vd+)");
+    if (!source_filename.empty()) {
+        emitUICmd("source-file-hint(!!" + source_filename + "!!)");
+    }
 
     while (peek().kind != TOK_RBRACE && peek().kind != TOK_EOF) {
         if (!parseSingleGuiDirective()) {

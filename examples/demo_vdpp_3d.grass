@@ -8,8 +8,8 @@ int main() {
     window {
         border-radius-app(20);
         header("glass");
-        title("GrassGreen 5.0 — !vd++! 2.5D & 3D Studio");
-        size(1160, 680);
+        title("GrassGreen 5.1.0 — !vd++! 2.5D & 3D");
+        size(1160, 700);
         color("#090d16");
 
         blur(24);
@@ -18,196 +18,202 @@ int main() {
         blur-noise(0.025);
         blur-vibrancy(1.3);
 
-        // 2.5D Матовая карточка слева с перспективным наклоном при наведении
-        card {
-            id(info_card);
-            window-ob(24, 58);
-            size(310, 598);
-            border-radius(16);
-            perspective(900);
-            rotate-y(6);
-            hover-tilt(10);
-            backdrop-blur(20);
-            blur-passes(4);
-            blur-tint("#11182799");
-            border(1, "#334155");
-            shadow(18, "#000000");
+        panel(workspace) {
+            size(1112, 598);
+            align(center);
+            bg(#090d1600);
 
-            label "GrassGreen 5.0 !vd++!" {
-                window-ob(44, 82);
-                size(270, 32);
-                text-color("#4ade80");
-                font-size(20);
-            }
+            // 2.5D боковая панель с перспективным наклоном при наведении
+            card {
+                id(info_card);
+                window-ob(0, 0);
+                size(310, 598);
+                border-radius(16);
+                perspective(900);
+                rotate-y(6);
+                hover-tilt(10);
+                backdrop-blur(20);
+                blur-passes(4);
+                blur-tint("#11182799");
+                border(1, "#334155");
+                shadow(18, "#000000");
 
-            label "2.5D Карточка + 3D Сцена" {
-                window-ob(44, 114);
-                size(270, 22);
-                text-color("#94a3b8");
-                font-size(13);
-            }
-
-            label "Выбран: нажми на 3D объект" {
-                id(lbl_hit);
-                window-ob(44, 165);
-                size(270, 28);
-                text-color("#f8fafc");
-                font-size(14);
-            }
-
-            label "Кликов по сцене: 0" {
-                id(lbl_clicks);
-                window-ob(44, 198);
-                size(270, 24);
-                text-color("#cbd5e1");
-                font-size(13);
-            }
-
-            button "Подсветить куб" {
-                id(btn_accent);
-                window-ob(48, 250);
-                size(262, 42);
-                border-radius(10);
-                gradient("#22c55e", "#15803d", 90);
-                on_click {
-                    obj_color("hero_cube", "#f59e0b");
-                    light_color("neon", "#38bdf8");
-                    set_text("lbl_hit", "Акцент куба: Янтарь");
+                label "GrassGreen 5.1 !vd++!" {
+                    window-ob(20, 24);
+                    size(270, 32);
+                    text-color("#4ade80");
+                    font-size(20);
                 }
-            }
 
-            button "Переключить FOV (55/78)" {
-                id(btn_fov);
-                window-ob(48, 306);
-                size(262, 42);
-                border-radius(10);
-                button-color("#1e293b");
-                border(1, "#475569");
-                on_click {
-                    if (fov_wide == 0) {
-                        fov_wide = 1;
-                        cam_fov(78);
-                        set_text("lbl_hit", "Камера: FOV 78");
-                    } else {
-                        fov_wide = 0;
-                        cam_fov(55);
-                        set_text("lbl_hit", "Камера: FOV 55");
+                label "2.5D панель и 3D-сцена" {
+                    window-ob(20, 56);
+                    size(270, 22);
+                    text-color("#94a3b8");
+                    font-size(13);
+                }
+
+                label "Выбран: нажмите на 3D-объект" {
+                    id(lbl_hit);
+                    window-ob(20, 107);
+                    size(270, 28);
+                    text-color("#f8fafc");
+                    font-size(14);
+                }
+
+                label "Кликов по сцене: 0" {
+                    id(lbl_clicks);
+                    window-ob(20, 140);
+                    size(270, 24);
+                    text-color("#cbd5e1");
+                    font-size(13);
+                }
+
+                button "Подсветить куб" {
+                    id(btn_accent);
+                    window-ob(24, 192);
+                    size(262, 42);
+                    border-radius(10);
+                    gradient("#22c55e", "#15803d", 90);
+                    on_click {
+                        obj_color("hero_cube", "#f59e0b");
+                        light_color("neon", "#38bdf8");
+                        set_text("lbl_hit", "Цвет куба: #f59e0b");
                     }
                 }
-            }
 
-            button "Сброс объектов" {
-                id(btn_reset);
-                window-ob(48, 362);
-                size(262, 42);
-                border-radius(10);
-                button-color("#1e293b");
-                border(1, "#475569");
-                on_click {
-                    obj_color("hero_cube", "#22c55e");
-                    obj_pos("hero_cube", -1.6, 0.2, 0.0);
-                    light_color("neon", "#34d399");
-                    cam_pos(0.0, 3.2, 8.2);
-                    cam_look(0.0, 0.4, 0.0);
-                    set_text("lbl_hit", "Сцена сброшена");
+                button "Переключить FOV (55/78)" {
+                    id(btn_fov);
+                    window-ob(24, 248);
+                    size(262, 42);
+                    border-radius(10);
+                    button-color("#1e293b");
+                    border(1, "#475569");
+                    on_click {
+                        if (fov_wide == 0) {
+                            fov_wide = 1;
+                            cam_fov(78);
+                            set_text("lbl_hit", "Камера: FOV 78");
+                        } else {
+                            fov_wide = 0;
+                            cam_fov(55);
+                            set_text("lbl_hit", "Камера: FOV 55");
+                        }
+                    }
+                }
+
+                button "Сброс объектов" {
+                    id(btn_reset);
+                    window-ob(24, 304);
+                    size(262, 42);
+                    border-radius(10);
+                    button-color("#1e293b");
+                    border(1, "#475569");
+                    on_click {
+                        obj_color("hero_cube", "#22c55e");
+                        obj_pos("hero_cube", -1.6, 0.2, 0.0);
+                        light_color("neon", "#34d399");
+                        cam_pos(0.0, 3.2, 8.2);
+                        cam_look(0.0, 0.4, 0.0);
+                        set_text("lbl_hit", "Сцена сброшена");
+                    }
+                }
+
+                label "ЛКМ/ПКМ: вращение\nСКМ: панорама\nКолесо: зум" {
+                    window-ob(20, 482);
+                    size(270, 90);
+                    text-color("#64748b");
+                    font-size(12);
                 }
             }
 
-            label "ЛКМ/ПКМ: вращение\nСКМ: панорама\nКолесо: зум" {
-                window-ob(44, 540);
-                size(270, 90);
-                text-color("#64748b");
-                font-size(12);
-            }
-        }
+            // 3D-сцена справа
+            scene3d "main3d" {
+                window-ob(332, 0);
+                size(780, 598);
+                border-radius(16);
+                border(1, "#334155");
 
-        // Полноценная 3D сцена справа
-        scene3d "main3d" {
-            window-ob(356, 58);
-            size(780, 598);
-            border-radius(16);
-            border(1, "#334155");
+                sky("#0f172a", "#020617");
+                fog("#020617", 14, 48);
+                ambient("#334155", 0.45);
 
-            sky("#0f172a", "#020617");
-            fog("#020617", 14, 48);
-            ambient("#334155", 0.45);
+                camera {
+                    pos(0.0, 3.2, 8.2);
+                    look(0.0, 0.4, 0.0);
+                    fov(55);
+                    near(0.1);
+                    far(120);
+                    orbit(true);
+                }
 
-            camera {
-                pos(0.0, 3.2, 8.2);
-                look(0.0, 0.4, 0.0);
-                fov(55);
-                near(0.1);
-                far(120);
-                orbit(true);
-            }
+                sun {
+                    dir(-0.45, -1.0, -0.35);
+                    color("#fff7ed");
+                    intensity(1.25);
+                    shadows(true);
+                }
 
-            sun {
-                dir(-0.45, -1.0, -0.35);
-                color("#fff7ed");
-                intensity(1.25);
-                shadows(true);
-            }
+                light "neon" {
+                    pos(2.2, 2.8, 2.4);
+                    color("#34d399");
+                    range(18.0);
+                    intensity(2.2);
+                }
 
-            light "neon" {
-                pos(2.2, 2.8, 2.4);
-                color("#34d399");
-                range(18.0);
-                intensity(2.2);
-            }
+                plane "floor" {
+                    pos(0.0, -1.1, 0.0);
+                    scale(8.0, 1.0, 8.0);
+                    color("#0f172a");
+                    metal(0.15);
+                    rough(0.65);
+                }
 
-            plane "floor" {
-                pos(0.0, -1.1, 0.0);
-                scale(8.0, 1.0, 8.0);
-                color("#0f172a");
-                metal(0.15);
-                rough(0.65);
-            }
+                cube "hero_cube" {
+                    pos(-1.6, 0.2, 0.0);
+                    scale(1.3, 1.3, 1.3);
+                    spin(12, 32, 0);
+                    color("#22c55e");
+                    metal(0.35);
+                    rough(0.28);
+                }
 
-            cube "hero_cube" {
-                pos(-1.6, 0.2, 0.0);
-                scale(1.3, 1.3, 1.3);
-                spin(12, 32, 0);
-                color("#22c55e");
-                metal(0.35);
-                rough(0.28);
-            }
+                torus "ring" {
+                    pos(0.2, 0.6, -0.4);
+                    rot(25, 0, 0);
+                    scale(1.4, 1.4, 1.4);
+                    spin(18, 42, 10);
+                    color("#38bdf8");
+                    metal(0.8);
+                    rough(0.18);
+                    emission("#0284c7", 0.35);
+                }
 
-            torus "ring" {
-                pos(0.2, 0.6, -0.4);
-                rot(25, 0, 0);
-                scale(1.4, 1.4, 1.4);
-                spin(18, 42, 10);
-                color("#38bdf8");
-                metal(0.8);
-                rough(0.18);
-                emission("#0284c7", 0.35);
-            }
+                sphere "crystal" {
+                    pos(2.1, 0.35, 0.5);
+                    scale(1.35, 1.35, 1.35);
+                    color("#a78bfa99");
+                    glass3d(0.45, 1.5);
+                }
 
-            sphere "crystal" {
-                pos(2.1, 0.35, 0.5);
-                scale(1.35, 1.35, 1.35);
-                color("#a78bfa99");
-                glass3d(0.45, 1.5);
-            }
+                cone "spire" {
+                    pos(0.2, -0.35, 2.1);
+                    scale(0.9, 1.3, 0.9);
+                    spin(0, 28, 0);
+                    color("#f43f5e");
+                    metal(0.4);
+                    rough(0.35);
+                }
 
-            cone "spire" {
-                pos(0.2, -0.35, 2.1);
-                scale(0.9, 1.3, 0.9);
-                spin(0, 28, 0);
-                color("#f43f5e");
-                metal(0.4);
-                rough(0.35);
-            }
-
-            on_click {
-                clicks = clicks + 1;
-                set_text("lbl_clicks", "Кликов по сцене: " + to_str(clicks));
-                take hit = raycast_hit("main3d", gui_mouse_x(), gui_mouse_y());
-                if (hit != "") {
-                    set_text("lbl_hit", "Попадание: " + hit);
-                    obj_color(hit, "#facc15");
-                } else {
-                    set_text("lbl_hit", "Клик мимо объектов");
+                on_click {
+                    clicks = clicks + 1;
+                    set_text("lbl_clicks", "Кликов по сцене: " + to_str(clicks));
+                    take hit = raycast_hit("main3d", gui_mouse_x(), gui_mouse_y());
+                    if (hit != "") {
+                        set_text("lbl_hit", "Объект: " + hit);
+                        obj_color(hit, "#facc15");
+                    } else {
+                        set_text("lbl_hit", "Клик мимо объектов");
+                    }
                 }
             }
         }

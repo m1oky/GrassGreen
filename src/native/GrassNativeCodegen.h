@@ -84,9 +84,17 @@ namespace grass::codegen {
                                      std::string& error) = 0;
     };
 
+    enum class CppAbiMode {
+        Auto = 0,
+        Itanium,
+        Msvc,
+        MinGW
+    };
+
     struct NativeCodegenOptions {
         TargetArch arch = TargetArch::X86_64;
         TargetABI abi = TargetABI::Win64;
+        CppAbiMode cpp_abi = CppAbiMode::Auto;
         int opt_level = 2; // 0, 1, 2, 3
         uint64_t base_address = 0x100000; // RQWos baremetal default
         bool emit_ir = false;
@@ -95,10 +103,14 @@ namespace grass::codegen {
         std::string output_exe_path = "";
         bool run_after_build = false;
         bool freestanding = false;
+        bool emit_shared = false;
         bool verbose = false;
         bool lang_ru = false;
         bool use_gcc = false;
+        std::string linker_mode = "";
         std::string target = "";
+        std::vector<std::string> link_inputs;
+        bool gui_located = false;
     };
 
     struct NativeCodegenResult {
@@ -158,11 +170,18 @@ namespace grass::codegen {
                              const std::string& exe_path,
                              const CompiledUnit& unit,
                              std::string& error);
+        bool link_shared(const std::string& obj_path,
+                         const std::string& lib_path,
+                         const CompiledUnit& unit,
+                         std::string& error);
 
         static TargetArch parse_arch(const std::string& str);
         static TargetABI parse_abi(const std::string& str);
+        static CppAbiMode parse_cpp_abi(const std::string& str);
+        static CppAbiMode resolve_cpp_abi(const NativeCodegenOptions& opts);
         static std::string arch_to_string(TargetArch arch);
         static std::string abi_to_string(TargetABI abi);
+        static std::string cpp_abi_to_string(CppAbiMode mode);
 
     private:
         NativeCodegenOptions options_;

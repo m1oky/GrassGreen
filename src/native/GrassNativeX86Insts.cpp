@@ -46,13 +46,15 @@ namespace grass::codegen {
                 load_binary_gpr(inst->operands[0], inst->operands[1], lhs, rhs);
                 backend::Reg dst = get_loc_reg(inst->result_id);
                 backend::Reg out = (dst != backend::Reg::None && backend::reg_is_gpr(dst)) ? dst : backend::Reg::R11;
+                uint8_t op_sz = (inst->type && inst->type->bit_width() == 32) ? 4 : 8;
                 if (out == rhs) {
-                    encoder.mov_rr(backend::Reg::R9, lhs);
-                    encoder.add_rr(backend::Reg::R9, rhs);
+                    encoder.mov_rr(backend::reg_with_size(backend::Reg::R9, op_sz), backend::reg_with_size(lhs, op_sz));
+                    encoder.add_rr(backend::reg_with_size(backend::Reg::R9, op_sz), backend::reg_with_size(rhs, op_sz));
                     store_val(inst->result_id, backend::Reg::R9);
                 } else {
-                    if (lhs != out) encoder.mov_rr(out, lhs);
-                    encoder.add_rr(out, rhs);
+                    if (lhs != out) encoder.mov_rr(backend::reg_with_size(out, op_sz), backend::reg_with_size(lhs, op_sz));
+                    else if (op_sz == 4) encoder.mov_rr(backend::reg_with_size(out, 4), backend::reg_with_size(out, 4));
+                    encoder.add_rr(backend::reg_with_size(out, op_sz), backend::reg_with_size(rhs, op_sz));
                     store_val(inst->result_id, out);
                 }
                 break;
@@ -62,13 +64,15 @@ namespace grass::codegen {
                 load_binary_gpr(inst->operands[0], inst->operands[1], lhs, rhs);
                 backend::Reg dst = get_loc_reg(inst->result_id);
                 backend::Reg out = (dst != backend::Reg::None && backend::reg_is_gpr(dst)) ? dst : backend::Reg::R11;
+                uint8_t op_sz = (inst->type && inst->type->bit_width() == 32) ? 4 : 8;
                 if (out == rhs) {
-                    encoder.mov_rr(backend::Reg::R9, lhs);
-                    encoder.sub_rr(backend::Reg::R9, rhs);
+                    encoder.mov_rr(backend::reg_with_size(backend::Reg::R9, op_sz), backend::reg_with_size(lhs, op_sz));
+                    encoder.sub_rr(backend::reg_with_size(backend::Reg::R9, op_sz), backend::reg_with_size(rhs, op_sz));
                     store_val(inst->result_id, backend::Reg::R9);
                 } else {
-                    if (lhs != out) encoder.mov_rr(out, lhs);
-                    encoder.sub_rr(out, rhs);
+                    if (lhs != out) encoder.mov_rr(backend::reg_with_size(out, op_sz), backend::reg_with_size(lhs, op_sz));
+                    else if (op_sz == 4) encoder.mov_rr(backend::reg_with_size(out, 4), backend::reg_with_size(out, 4));
+                    encoder.sub_rr(backend::reg_with_size(out, op_sz), backend::reg_with_size(rhs, op_sz));
                     store_val(inst->result_id, out);
                 }
                 break;
@@ -78,13 +82,15 @@ namespace grass::codegen {
                 load_binary_gpr(inst->operands[0], inst->operands[1], lhs, rhs);
                 backend::Reg dst = get_loc_reg(inst->result_id);
                 backend::Reg out = (dst != backend::Reg::None && backend::reg_is_gpr(dst)) ? dst : backend::Reg::R11;
+                uint8_t op_sz = (inst->type && inst->type->bit_width() == 32) ? 4 : 8;
                 if (out == rhs) {
-                    encoder.mov_rr(backend::Reg::R9, lhs);
-                    encoder.imul_rr(backend::Reg::R9, rhs);
+                    encoder.mov_rr(backend::reg_with_size(backend::Reg::R9, op_sz), backend::reg_with_size(lhs, op_sz));
+                    encoder.imul_rr(backend::reg_with_size(backend::Reg::R9, op_sz), backend::reg_with_size(rhs, op_sz));
                     store_val(inst->result_id, backend::Reg::R9);
                 } else {
-                    if (lhs != out) encoder.mov_rr(out, lhs);
-                    encoder.imul_rr(out, rhs);
+                    if (lhs != out) encoder.mov_rr(backend::reg_with_size(out, op_sz), backend::reg_with_size(lhs, op_sz));
+                    else if (op_sz == 4) encoder.mov_rr(backend::reg_with_size(out, 4), backend::reg_with_size(out, 4));
+                    encoder.imul_rr(backend::reg_with_size(out, op_sz), backend::reg_with_size(rhs, op_sz));
                     store_val(inst->result_id, out);
                 }
                 break;
@@ -148,18 +154,68 @@ namespace grass::codegen {
                 store_val(inst->result_id, backend::Reg::RDX);
                 break;
             }
+            case ir::IROp::UDiv: {
+                backend::Reg lhs = load_val(inst->operands[0], backend::Reg::RAX);
+                backend::Reg rhs = load_val(inst->operands[1], backend::Reg::R10);
+                if (rhs == backend::Reg::RAX || rhs == backend::Reg::RDX) {
+                    encoder.mov_rr(backend::Reg::R10, rhs);
+                    rhs = backend::Reg::R10;
+                }
+                uint8_t op_sz = (inst->type && inst->type->bit_width() == 32) ? 4 : 8;
+                backend::LabelId non_zero_lbl = encoder.create_label();
+                backend::LabelId done_lbl = encoder.create_label();
+                encoder.test_rr(backend::reg_with_size(rhs, op_sz), backend::reg_with_size(rhs, op_sz));
+                encoder.jcc_label(backend::CondCode::NE, non_zero_lbl);
+                encoder.xor_rr(backend::Reg::RAX, backend::Reg::RAX);
+                encoder.jmp_label(done_lbl);
+                encoder.bind_label(non_zero_lbl);
+                if (lhs != backend::Reg::RAX || op_sz == 4) {
+                    encoder.mov_rr(backend::reg_with_size(backend::Reg::RAX, op_sz), backend::reg_with_size(lhs, op_sz));
+                }
+                encoder.xor_rr(backend::Reg::RDX, backend::Reg::RDX);
+                encoder.div_r(backend::reg_with_size(rhs, op_sz));
+                encoder.bind_label(done_lbl);
+                store_val(inst->result_id, backend::Reg::RAX);
+                break;
+            }
+            case ir::IROp::URem: {
+                backend::Reg lhs = load_val(inst->operands[0], backend::Reg::RAX);
+                backend::Reg rhs = load_val(inst->operands[1], backend::Reg::R10);
+                if (rhs == backend::Reg::RAX || rhs == backend::Reg::RDX) {
+                    encoder.mov_rr(backend::Reg::R10, rhs);
+                    rhs = backend::Reg::R10;
+                }
+                uint8_t op_sz = (inst->type && inst->type->bit_width() == 32) ? 4 : 8;
+                backend::LabelId non_zero_lbl = encoder.create_label();
+                backend::LabelId done_lbl = encoder.create_label();
+                encoder.test_rr(backend::reg_with_size(rhs, op_sz), backend::reg_with_size(rhs, op_sz));
+                encoder.jcc_label(backend::CondCode::NE, non_zero_lbl);
+                encoder.xor_rr(backend::Reg::RDX, backend::Reg::RDX);
+                encoder.jmp_label(done_lbl);
+                encoder.bind_label(non_zero_lbl);
+                if (lhs != backend::Reg::RAX || op_sz == 4) {
+                    encoder.mov_rr(backend::reg_with_size(backend::Reg::RAX, op_sz), backend::reg_with_size(lhs, op_sz));
+                }
+                encoder.xor_rr(backend::Reg::RDX, backend::Reg::RDX);
+                encoder.div_r(backend::reg_with_size(rhs, op_sz));
+                encoder.bind_label(done_lbl);
+                store_val(inst->result_id, backend::Reg::RDX);
+                break;
+            }
             case ir::IROp::And: {
                 backend::Reg lhs, rhs;
                 load_binary_gpr(inst->operands[0], inst->operands[1], lhs, rhs);
                 backend::Reg dst = get_loc_reg(inst->result_id);
                 backend::Reg out = (dst != backend::Reg::None && backend::reg_is_gpr(dst)) ? dst : backend::Reg::R11;
+                uint8_t op_sz = (inst->type && inst->type->bit_width() == 32) ? 4 : 8;
                 if (out == rhs) {
-                    encoder.mov_rr(backend::Reg::R9, lhs);
-                    encoder.and_rr(backend::Reg::R9, rhs);
+                    encoder.mov_rr(backend::reg_with_size(backend::Reg::R9, op_sz), backend::reg_with_size(lhs, op_sz));
+                    encoder.and_rr(backend::reg_with_size(backend::Reg::R9, op_sz), backend::reg_with_size(rhs, op_sz));
                     store_val(inst->result_id, backend::Reg::R9);
                 } else {
-                    if (lhs != out) encoder.mov_rr(out, lhs);
-                    encoder.and_rr(out, rhs);
+                    if (lhs != out) encoder.mov_rr(backend::reg_with_size(out, op_sz), backend::reg_with_size(lhs, op_sz));
+                    else if (op_sz == 4) encoder.mov_rr(backend::reg_with_size(out, 4), backend::reg_with_size(out, 4));
+                    encoder.and_rr(backend::reg_with_size(out, op_sz), backend::reg_with_size(rhs, op_sz));
                     store_val(inst->result_id, out);
                 }
                 break;
@@ -169,13 +225,15 @@ namespace grass::codegen {
                 load_binary_gpr(inst->operands[0], inst->operands[1], lhs, rhs);
                 backend::Reg dst = get_loc_reg(inst->result_id);
                 backend::Reg out = (dst != backend::Reg::None && backend::reg_is_gpr(dst)) ? dst : backend::Reg::R11;
+                uint8_t op_sz = (inst->type && inst->type->bit_width() == 32) ? 4 : 8;
                 if (out == rhs) {
-                    encoder.mov_rr(backend::Reg::R9, lhs);
-                    encoder.or_rr(backend::Reg::R9, rhs);
+                    encoder.mov_rr(backend::reg_with_size(backend::Reg::R9, op_sz), backend::reg_with_size(lhs, op_sz));
+                    encoder.or_rr(backend::reg_with_size(backend::Reg::R9, op_sz), backend::reg_with_size(rhs, op_sz));
                     store_val(inst->result_id, backend::Reg::R9);
                 } else {
-                    if (lhs != out) encoder.mov_rr(out, lhs);
-                    encoder.or_rr(out, rhs);
+                    if (lhs != out) encoder.mov_rr(backend::reg_with_size(out, op_sz), backend::reg_with_size(lhs, op_sz));
+                    else if (op_sz == 4) encoder.mov_rr(backend::reg_with_size(out, 4), backend::reg_with_size(out, 4));
+                    encoder.or_rr(backend::reg_with_size(out, op_sz), backend::reg_with_size(rhs, op_sz));
                     store_val(inst->result_id, out);
                 }
                 break;
@@ -185,13 +243,15 @@ namespace grass::codegen {
                 load_binary_gpr(inst->operands[0], inst->operands[1], lhs, rhs);
                 backend::Reg dst = get_loc_reg(inst->result_id);
                 backend::Reg out = (dst != backend::Reg::None && backend::reg_is_gpr(dst)) ? dst : backend::Reg::R11;
+                uint8_t op_sz = (inst->type && inst->type->bit_width() == 32) ? 4 : 8;
                 if (out == rhs) {
-                    encoder.mov_rr(backend::Reg::R9, lhs);
-                    encoder.xor_rr(backend::Reg::R9, rhs);
+                    encoder.mov_rr(backend::reg_with_size(backend::Reg::R9, op_sz), backend::reg_with_size(lhs, op_sz));
+                    encoder.xor_rr(backend::reg_with_size(backend::Reg::R9, op_sz), backend::reg_with_size(rhs, op_sz));
                     store_val(inst->result_id, backend::Reg::R9);
                 } else {
-                    if (lhs != out) encoder.mov_rr(out, lhs);
-                    encoder.xor_rr(out, rhs);
+                    if (lhs != out) encoder.mov_rr(backend::reg_with_size(out, op_sz), backend::reg_with_size(lhs, op_sz));
+                    else if (op_sz == 4) encoder.mov_rr(backend::reg_with_size(out, 4), backend::reg_with_size(out, 4));
+                    encoder.xor_rr(backend::reg_with_size(out, op_sz), backend::reg_with_size(rhs, op_sz));
                     store_val(inst->result_id, out);
                 }
                 break;
@@ -200,8 +260,10 @@ namespace grass::codegen {
                 backend::Reg dst = get_loc_reg(inst->result_id);
                 backend::Reg out = (dst != backend::Reg::None && backend::reg_is_gpr(dst)) ? dst : backend::Reg::R11;
                 backend::Reg src = load_val(inst->operands[0], out);
-                if (src != out) encoder.mov_rr(out, src);
-                encoder.neg_r(out);
+                uint8_t op_sz = (inst->type && inst->type->bit_width() == 32) ? 4 : 8;
+                if (src != out) encoder.mov_rr(backend::reg_with_size(out, op_sz), backend::reg_with_size(src, op_sz));
+                else if (op_sz == 4) encoder.mov_rr(backend::reg_with_size(out, 4), backend::reg_with_size(out, 4));
+                encoder.neg_r(backend::reg_with_size(out, op_sz));
                 store_val(inst->result_id, out);
                 break;
             }
@@ -209,26 +271,52 @@ namespace grass::codegen {
                 backend::Reg dst = get_loc_reg(inst->result_id);
                 backend::Reg out = (dst != backend::Reg::None && backend::reg_is_gpr(dst)) ? dst : backend::Reg::R11;
                 backend::Reg src = load_val(inst->operands[0], out);
-                if (src != out) encoder.mov_rr(out, src);
-                encoder.not_r(out);
+                uint8_t op_sz = (inst->type && inst->type->bit_width() == 32) ? 4 : 8;
+                if (src != out) encoder.mov_rr(backend::reg_with_size(out, op_sz), backend::reg_with_size(src, op_sz));
+                else if (op_sz == 4) encoder.mov_rr(backend::reg_with_size(out, 4), backend::reg_with_size(out, 4));
+                encoder.not_r(backend::reg_with_size(out, op_sz));
                 store_val(inst->result_id, out);
                 break;
             }
             case ir::IROp::Shl: {
                 backend::Reg lhs = load_val(inst->operands[0], backend::Reg::RAX);
                 backend::Reg rhs = load_val(inst->operands[1], backend::Reg::RCX);
-                if (lhs != backend::Reg::RAX) encoder.mov_rr(backend::Reg::RAX, lhs);
+                if (rhs == backend::Reg::RAX) {
+                    encoder.mov_rr(backend::Reg::R10, rhs);
+                    rhs = backend::Reg::R10;
+                }
+                uint8_t op_sz = (inst->type && inst->type->bit_width() == 32) ? 4 : 8;
+                if (lhs != backend::Reg::RAX || op_sz == 4) encoder.mov_rr(backend::reg_with_size(backend::Reg::RAX, op_sz), backend::reg_with_size(lhs, op_sz));
                 if (rhs != backend::Reg::RCX) encoder.mov_rr(backend::Reg::RCX, rhs);
-                encoder.shl_rcl(backend::Reg::RAX);
+                encoder.shl_rcl(backend::reg_with_size(backend::Reg::RAX, op_sz));
+                store_val(inst->result_id, backend::Reg::RAX);
+                break;
+            }
+            case ir::IROp::LShr: {
+                backend::Reg lhs = load_val(inst->operands[0], backend::Reg::RAX);
+                backend::Reg rhs = load_val(inst->operands[1], backend::Reg::RCX);
+                if (rhs == backend::Reg::RAX) {
+                    encoder.mov_rr(backend::Reg::R10, rhs);
+                    rhs = backend::Reg::R10;
+                }
+                uint8_t op_sz = (inst->type && inst->type->bit_width() == 32) ? 4 : 8;
+                if (lhs != backend::Reg::RAX || op_sz == 4) encoder.mov_rr(backend::reg_with_size(backend::Reg::RAX, op_sz), backend::reg_with_size(lhs, op_sz));
+                if (rhs != backend::Reg::RCX) encoder.mov_rr(backend::Reg::RCX, rhs);
+                encoder.shr_rcl(backend::reg_with_size(backend::Reg::RAX, op_sz));
                 store_val(inst->result_id, backend::Reg::RAX);
                 break;
             }
             case ir::IROp::AShr: {
                 backend::Reg lhs = load_val(inst->operands[0], backend::Reg::RAX);
                 backend::Reg rhs = load_val(inst->operands[1], backend::Reg::RCX);
-                if (lhs != backend::Reg::RAX) encoder.mov_rr(backend::Reg::RAX, lhs);
+                if (rhs == backend::Reg::RAX) {
+                    encoder.mov_rr(backend::Reg::R10, rhs);
+                    rhs = backend::Reg::R10;
+                }
+                uint8_t op_sz = (inst->type && inst->type->bit_width() == 32) ? 4 : 8;
+                if (lhs != backend::Reg::RAX || op_sz == 4) encoder.mov_rr(backend::reg_with_size(backend::Reg::RAX, op_sz), backend::reg_with_size(lhs, op_sz));
                 if (rhs != backend::Reg::RCX) encoder.mov_rr(backend::Reg::RCX, rhs);
-                encoder.sar_rcl(backend::Reg::RAX);
+                encoder.sar_rcl(backend::reg_with_size(backend::Reg::RAX, op_sz));
                 store_val(inst->result_id, backend::Reg::RAX);
                 break;
             }
@@ -237,7 +325,9 @@ namespace grass::codegen {
                 load_binary_gpr(inst->operands[0], inst->operands[1], lhs, rhs);
                 backend::Reg dst = get_loc_reg(inst->result_id);
                 backend::Reg out = (dst != backend::Reg::None && backend::reg_is_gpr(dst)) ? dst : backend::Reg::R11;
-                encoder.cmp_rr(lhs, rhs);
+                ir::IRType* op0_t = fn->get_value(inst->operands[0]).type;
+                uint8_t cmp_sz = (op0_t && op0_t->bit_width() == 32) ? 4 : 8;
+                encoder.cmp_rr(backend::reg_with_size(lhs, cmp_sz), backend::reg_with_size(rhs, cmp_sz));
                 backend::CondCode cc = icmp_to_cond_code(inst->icmp_cond);
                 encoder.setcc_r(cc, backend::Reg::R11B);
                 encoder.movzx_rr8(out, backend::Reg::R11B);
@@ -303,31 +393,50 @@ namespace grass::codegen {
             case ir::IROp::GetElementPtr: {
                 backend::Reg dst = get_loc_reg(inst->result_id);
                 backend::Reg out = (dst != backend::Reg::None && backend::reg_is_gpr(dst)) ? dst : backend::Reg::R11;
-                backend::Reg base = load_val(inst->operands[0], backend::Reg::RAX);
-                encoder.mov_rr(out, base);
                 if (inst->gep_field_index >= 0) {
+                    backend::Reg base = load_val(inst->operands[0], backend::Reg::RAX);
+                    if (out != base) encoder.mov_rr(out, base);
                     int64_t byte_off = static_cast<int64_t>(inst->gep_field_index) * 8;
                     ir::IRType* base_t = fn->get_value(inst->operands[0]).type;
-                    if (base_t && base_t->element_type && base_t->element_type->is_struct()) {
-                        byte_off = static_cast<int64_t>(base_t->element_type->get_field_offset(static_cast<uint32_t>(inst->gep_field_index)));
+                    ir::IRType* st_t = (base_t && base_t->is_struct())
+                        ? base_t
+                        : ((base_t && base_t->element_type && base_t->element_type->is_struct()) ? base_t->element_type : nullptr);
+                    if (st_t) {
+                        byte_off = static_cast<int64_t>(st_t->get_field_offset(static_cast<uint32_t>(inst->gep_field_index)));
                     }
                     if (byte_off != 0) {
                         encoder.add_ri(out, static_cast<int32_t>(byte_off));
                     }
                 } else if (inst->operands.size() > 1) {
+                    backend::Reg base, idx;
+                    load_binary_gpr(inst->operands[0], inst->operands[1], base, idx);
                     int64_t elem_sz = 8;
+                    ir::IRType* gep_t = inst->type;
                     ir::IRType* base_t = fn->get_value(inst->operands[0]).type;
-                    if (base_t && base_t->element_type) {
+                    if (gep_t && gep_t->element_type && !gep_t->element_type->is_void()) {
+                        elem_sz = static_cast<int64_t>(gep_t->element_type->size());
+                        if (elem_sz <= 0) elem_sz = 1;
+                    } else if (base_t && base_t->element_type && !base_t->element_type->is_void()) {
                         elem_sz = static_cast<int64_t>(base_t->element_type->size());
                         if (elem_sz <= 0) elem_sz = 1;
                     }
-                    backend::Reg idx = load_val(inst->operands[1], backend::Reg::R10);
                     if (elem_sz != 1) {
-                        encoder.imul_rri(backend::Reg::R10, idx, static_cast<int32_t>(elem_sz));
-                        encoder.add_rr(out, backend::Reg::R10);
+                        encoder.imul_rri(backend::Reg::R9, idx, static_cast<int32_t>(elem_sz));
+                        if (out != base) encoder.mov_rr(out, base);
+                        encoder.add_rr(out, backend::Reg::R9);
                     } else {
-                        encoder.add_rr(out, idx);
+                        if (out == idx) {
+                            encoder.mov_rr(backend::Reg::R9, base);
+                            encoder.add_rr(backend::Reg::R9, idx);
+                            encoder.mov_rr(out, backend::Reg::R9);
+                        } else {
+                            if (out != base) encoder.mov_rr(out, base);
+                            encoder.add_rr(out, idx);
+                        }
                     }
+                } else {
+                    backend::Reg base = load_val(inst->operands[0], backend::Reg::RAX);
+                    if (out != base) encoder.mov_rr(out, base);
                 }
                 store_val(inst->result_id, out);
                 break;

@@ -1,12 +1,12 @@
-# Список стандартных библиотек GrassGreen v5.0
+# Список стандартных библиотек GrassGreen v5.1.0
 
-Ниже приведён полный каталог стандартных библиотек и системных модулей GrassGreen v5.0. Подробная спецификация низкоуровневого стека (`extern "C"`, `export "C"`, `packed struct`, `ptr<T>`, `usize`, x86-64 интринсики) вынесена в [system_stack.md](system_stack.md).
+Ниже приведён каталог стандартных библиотек и системных модулей GrassGreen v5.1.0. Спецификация низкоуровневого стека (`extern "C"` / `"C++"`, `export "C"` / `"C++"`, `packed struct`, `ptr<T>`, `usize`, x86-64 интринсики) вынесена в [system_stack.md](system_stack.md).
 
 | № | Директива | Назначение | Документация |
 | :--- | :--- | :--- | :--- |
 | 1 | `!GrassGreen!` | Главная библиотека ядра. Базовые типы (`u8`–`u64`, `i8`–`i64`, `usize`, `ptr<T>`), потоковый ввод-вывод `gout`/`gin`, структуры `struct`/`packed struct`, строки и управление потоком исполнения. | [main.md](main.md) |
 | 2 | `!display!` | **Новое в v5.0:** высокоскоростной прямой вывод графики и захват экрана с нулевыми аллокациями в кадре, SIMD/SSE2-конвейером, трекингом `dirty_bits`, DXGI/GDI (Windows), X11 MIT-SHM / `/dev/fb0` (Linux) и 128-битным streaming-сбросом в LFB для ОС RWQos (`--freestanding`). | [display.md](display.md) |
-| 3 | `!interface!` (алиасы `!vd!`, `!vd+!`, `!vd++!`) | Нативный графический интерфейс VD+ / VD++: окна, скругления, табы, часы, кнопки, слайдеры, списки, размытие `blur`/`backdrop_blur`, реактивные таймеры `every(ms)` и 2.5D/3D-сцена. | [interface.md](interface.md) |
+| 3 | `!interface!` (алиасы `!vd!`, `!vd+!`, `!vd++!`) | Векторный GUI-движок (Direct3D 11, OpenGL 3.3+, Software FB): 11 стеклянных материалов, кастомные SFNT-шрифты (`load_font` / `font-file`), центрирование `align(center)`, 2.5D/3D-сцены, таймеры `every(ms)` и редактор `--gui-located`. | [interface.md](interface.md) |
 | 4 | `!baremetal!` (алиасы `!bm!`, `!kernel!`, `!BareMetal!`, `!vd+!`, `!vd!`) | Окружение голого железа и ОС RWQos: палитра VGA/HEX, защита `not_clear`, `read_key()`, TUI-виджеты, `reboot`/`poweroff`, RamFS/VFS (`virtual_struct`), доступ к Multiboot 1/2 (`mb_fb_*`, `mb_mem_kb`), слабый страничный аллокатор `alloc_page`/`free_page` и x86-64 интринсики. | [baremetal.md](baremetal.md) |
 | 5 | `!asm!` | Встроенный ассемблер ядра (`asm { ... }`, `asm("...")`, x86-64 инструкции, системные регистры `CR0`–`CR4`, таблицы `lgdt`/`lidt`/`ltr`, `invlpg`, `rdtsc`, `cpuid`, порты и прерывания `cli`/`sti`/`hlt`). | [asm.md](asm.md) |
 | 6 | `!mmio!` (алиасы `!io!`, `!hw!`) | Прямой доступ к физической памяти (`mmio_read8/16/32/64`, `mmio_write8/16/32/64`), порты ввода-вывода x86 (`inb`/`inw`/`ind`/`outb`/`outw`/`outd`), барьеры памяти и `volatile`. | [mmio.md](mmio.md) |

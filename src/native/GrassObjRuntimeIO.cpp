@@ -4,7 +4,7 @@ namespace grass::backend {
 
     void inject_win64_rt_io(Win64RuntimeCtx& ctx) {
         // 1. _start (Entry Point Wrapper): calls main and exits via ExitProcess(eax) with zero CRT dependency
-        if (ctx.defined_symbols.count("main") > 0 && ctx.defined_symbols.count("_start") == 0) {
+        if (!ctx.is_dll && ctx.defined_symbols.count("main") > 0 && ctx.defined_symbols.count("_start") == 0) {
             std::vector<uint8_t> code = {
                 0x48, 0x83, 0xEC, 0x28,             // 0: sub rsp, 40
                 0xE8, 0x00, 0x00, 0x00, 0x00,       // 4: call main
@@ -34,9 +34,10 @@ namespace grass::backend {
             emit({0x48, 0x39, 0xC1});                                     // cmp rcx, rax
             emit({0x77, 0x00}); size_t ja_p = code.size() - 1;            // ja .ret_zero
             emit({0x48, 0x83, 0xEC, 0x28});                               // sub rsp, 40
-            emit({0x49, 0x89, 0xC8});                                     // mov r8, rcx (size)
+            emit({0x48, 0x89, 0x4C, 0x24, 0x20});                         // mov [rsp+32], rcx (save size)
             size_t rel_heap = code.size() + 1;
             emit({0xE8, 0x00, 0x00, 0x00, 0x00});                         // call GetProcessHeap
+            emit({0x4C, 0x8B, 0x44, 0x24, 0x20});                         // mov r8, [rsp+32] (restore size)
             emit({0x48, 0x89, 0xC1});                                     // mov rcx, rax (hHeap)
             emit({0xBA, 0x08, 0x00, 0x00, 0x00});                         // mov edx, 8 (HEAP_ZERO_MEMORY)
             size_t rel_alloc = code.size() + 1;
@@ -61,19 +62,20 @@ namespace grass::backend {
             (ctx.needed_symbols.count("free") > 0 && ctx.defined_symbols.count("free") == 0)) {
             std::vector<uint8_t> code = {
                 0x48, 0x85, 0xC9,                   // 0: test rcx, rcx
-                0x74, 0x1A,                         // 3: jz +26 (.ret at 31)
+                0x74, 0x21,                         // 3: jz +33 (.ret at 38)
                 0x48, 0x83, 0xEC, 0x28,             // 5: sub rsp, 40
-                0x49, 0x89, 0xC8,                   // 9: mov r8, rcx (ptr)
-                0xE8, 0x00, 0x00, 0x00, 0x00,       // 12: call GetProcessHeap
-                0x48, 0x89, 0xC1,                   // 17: mov rcx, rax (hHeap)
-                0x31, 0xD2,                         // 20: xor edx, edx
-                0xE8, 0x00, 0x00, 0x00, 0x00,       // 22: call HeapFree
-                0x48, 0x83, 0xC4, 0x28,             // 27: add rsp, 40
-                0xC3                                // 31: ret
+                0x48, 0x89, 0x4C, 0x24, 0x20,       // 9: mov [rsp+32], rcx (save ptr)
+                0xE8, 0x00, 0x00, 0x00, 0x00,       // 14: call GetProcessHeap
+                0x4C, 0x8B, 0x44, 0x24, 0x20,       // 19: mov r8, [rsp+32] (restore ptr)
+                0x48, 0x89, 0xC1,                   // 24: mov rcx, rax (hHeap)
+                0x31, 0xD2,                         // 27: xor edx, edx
+                0xE8, 0x00, 0x00, 0x00, 0x00,       // 29: call HeapFree
+                0x48, 0x83, 0xC4, 0x28,             // 34: add rsp, 40
+                0xC3                                // 38: ret
             };
             std::vector<RelocEntry> rels = {
-                { SectionKind::Text, 13, "GetProcessHeap", RelocType::Rel32, -4 },
-                { SectionKind::Text, 23, "HeapFree", RelocType::Rel32, -4 }
+                { SectionKind::Text, 15, "GetProcessHeap", RelocType::Rel32, -4 },
+                { SectionKind::Text, 30, "HeapFree", RelocType::Rel32, -4 }
             };
             if (ctx.needed_symbols.count("grass_free") > 0) ctx.append_function("grass_free", code, rels);
             if (ctx.needed_symbols.count("free") > 0 && !ctx.is_extern_c_declared("free")) ctx.append_function("free", code, rels);
@@ -87,20 +89,21 @@ namespace grass::backend {
                 0x31, 0xC0,                         // 5: xor eax, eax
                 0xC3,                               // 7: ret
                 0x48, 0x83, 0xEC, 0x28,             // 8: sub rsp, 40
-                0x49, 0x89, 0xC8,                   // 12: mov r8, rcx (ptr)
-                0xE8, 0x00, 0x00, 0x00, 0x00,       // 15: call GetProcessHeap
-                0x48, 0x89, 0xC1,                   // 20: mov rcx, rax (hHeap)
-                0x31, 0xD2,                         // 23: xor edx, edx
-                0xE8, 0x00, 0x00, 0x00, 0x00,       // 25: call HeapFree
-                0x85, 0xC0,                         // 30: test eax, eax
-                0x0F, 0x95, 0xC0,                   // 32: setnz al
-                0x0F, 0xB6, 0xC0,                   // 35: movzx eax, al
-                0x48, 0x83, 0xC4, 0x28,             // 38: add rsp, 40
-                0xC3                                // 42: ret
+                0x48, 0x89, 0x4C, 0x24, 0x20,       // 12: mov [rsp+32], rcx (save ptr)
+                0xE8, 0x00, 0x00, 0x00, 0x00,       // 17: call GetProcessHeap
+                0x4C, 0x8B, 0x44, 0x24, 0x20,       // 22: mov r8, [rsp+32] (restore ptr)
+                0x48, 0x89, 0xC1,                   // 27: mov rcx, rax (hHeap)
+                0x31, 0xD2,                         // 30: xor edx, edx
+                0xE8, 0x00, 0x00, 0x00, 0x00,       // 32: call HeapFree
+                0x85, 0xC0,                         // 37: test eax, eax
+                0x0F, 0x95, 0xC0,                   // 39: setnz al
+                0x0F, 0xB6, 0xC0,                   // 42: movzx eax, al
+                0x48, 0x83, 0xC4, 0x28,             // 45: add rsp, 40
+                0xC3                                // 49: ret
             };
             std::vector<RelocEntry> rels = {
-                { SectionKind::Text, 16, "GetProcessHeap", RelocType::Rel32, -4 },
-                { SectionKind::Text, 26, "HeapFree", RelocType::Rel32, -4 }
+                { SectionKind::Text, 18, "GetProcessHeap", RelocType::Rel32, -4 },
+                { SectionKind::Text, 33, "HeapFree", RelocType::Rel32, -4 }
             };
             ctx.append_function("memory_free_block", code, rels);
         }

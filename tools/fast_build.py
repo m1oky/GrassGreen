@@ -65,6 +65,11 @@ SRCS = [
     "src/native/GrassObjRuntimeIO.cpp",
     "src/native/GrassObjRuntimeSys.cpp",
     "src/native/GrassElfWriter.cpp",
+    "third_party/cppabi-kit/src/calling_conv.cpp",
+    "third_party/cppabi-kit/src/itanium_mangler.cpp",
+    "third_party/cppabi-kit/src/layout.cpp",
+    "third_party/cppabi-kit/src/msvc_mangler.cpp",
+    "src/native/cpp_abi_bridge.cpp",
     "src/vm/GrassVM.cpp",
     "src/vm/builtins/BuiltinCore.cpp",
     "src/vm/builtins/BuiltinMedia.cpp",
@@ -144,7 +149,7 @@ def compile_file(src):
         return (src, True, "")
 
     cmd = [
-        "g++", "-std=c++20", "-O3", "-Isrc", "-Iinclude", "-MMD", "-MF", d_path,
+        "g++", "-std=c++20", "-O3", "-Isrc", "-Iinclude", "-Ithird_party/cppabi-kit/include", "-MMD", "-MF", d_path,
         "-c", src, "-o", obj_path
     ]
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)

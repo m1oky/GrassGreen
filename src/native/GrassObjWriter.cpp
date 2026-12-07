@@ -21,15 +21,19 @@ namespace grass::backend {
     uint16_t GrassObjWriter::coff_reloc_type(TargetArch arch, RelocType type) {
         if (arch == TargetArch::X86_64) {
             switch (type) {
-                case RelocType::Rel32: return COFF_REL_AMD64_REL32;
-                case RelocType::Abs64: return COFF_REL_AMD64_ADDR64;
-                case RelocType::Abs32: return COFF_REL_AMD64_ADDR32;
+                case RelocType::Rel32:    return COFF_REL_AMD64_REL32;
+                case RelocType::Plt32:    return COFF_REL_AMD64_REL32;
+                case RelocType::GotPcRel: return COFF_REL_AMD64_REL32;
+                case RelocType::Abs64:    return COFF_REL_AMD64_ADDR64;
+                case RelocType::Abs32:    return COFF_REL_AMD64_ADDR32;
             }
         } else {
             switch (type) {
-                case RelocType::Rel32: return COFF_REL_I386_REL32;
-                case RelocType::Abs32: return COFF_REL_I386_DIR32;
-                case RelocType::Abs64: return COFF_REL_I386_DIR32;
+                case RelocType::Rel32:    return COFF_REL_I386_REL32;
+                case RelocType::Plt32:    return COFF_REL_I386_REL32;
+                case RelocType::GotPcRel: return COFF_REL_I386_REL32;
+                case RelocType::Abs32:    return COFF_REL_I386_DIR32;
+                case RelocType::Abs64:    return COFF_REL_I386_DIR32;
             }
         }
         return 0;
@@ -42,15 +46,19 @@ namespace grass::backend {
     uint32_t GrassObjWriter::elf_reloc_type(TargetArch arch, RelocType type) {
         if (arch == TargetArch::X86_64) {
             switch (type) {
-                case RelocType::Rel32: return ELF_R_X86_64_PC32;
-                case RelocType::Abs64: return ELF_R_X86_64_64;
-                case RelocType::Abs32: return ELF_R_X86_64_32;
+                case RelocType::Rel32:    return ELF_R_X86_64_PC32;
+                case RelocType::Plt32:    return ELF_R_X86_64_PLT32;
+                case RelocType::GotPcRel: return ELF_R_X86_64_GOTPCREL;
+                case RelocType::Abs64:    return ELF_R_X86_64_64;
+                case RelocType::Abs32:    return ELF_R_X86_64_32;
             }
         } else {
             switch (type) {
-                case RelocType::Rel32: return ELF_R_386_PC32;
-                case RelocType::Abs32: return ELF_R_386_32;
-                case RelocType::Abs64: return ELF_R_386_32;
+                case RelocType::Rel32:    return ELF_R_386_PC32;
+                case RelocType::Plt32:    return ELF_R_386_PC32;
+                case RelocType::GotPcRel: return ELF_R_386_PC32;
+                case RelocType::Abs32:    return ELF_R_386_32;
+                case RelocType::Abs64:    return ELF_R_386_32;
             }
         }
         return 0;
@@ -127,6 +135,7 @@ namespace grass::backend {
             int16_t section_number = 0;
             uint32_t ptr_raw_data = 0;
             uint32_t ptr_relocs = 0;
+            bool is_drectve = false;
         };
 
         std::vector<SectionData> sections;
@@ -172,13 +181,29 @@ namespace grass::backend {
             sections.push_back(sec);
         }
 
-        // Add .drectve section to automatically pull in system libraries when linking
-        if (include_directives) {
+        // Add .drectve section to automatically pull in system libraries and export symbols when linking
+        std::vector<const SymbolDef*> exported_syms;
+        for (const auto& s : unit.symbols) {
+            if (s.is_exported && !s.is_external) {
+                exported_syms.push_back(&s);
+            }
+        }
+        if (include_directives || !exported_syms.empty()) {
             SectionData sec;
             sec.kind = SectionKind::RoData;
             sec.name = ".drectve";
-            sec.characteristics = 0x00100A00; // IMAGE_SCN_LNK_INFO | IMAGE_SCN_LNK_REMOVE | ALIGN_1BYTE
-            std::string drectve_str = " -defaultlib:kernel32.lib -defaultlib:ws2_32.lib -defaultlib:user32.lib ";
+            sec.characteristics = COFF_SCN_LNK_INFO | COFF_SCN_LNK_REMOVE | COFF_SCN_ALIGN_1BYTES;
+            sec.is_drectve = true;
+            std::string drectve_str;
+            if (include_directives) {
+                drectve_str = " -defaultlib:kernel32.lib -defaultlib:ws2_32.lib -defaultlib:user32.lib";
+            }
+            for (const SymbolDef* es : exported_syms) {
+                drectve_str += " -export:" + es->name;
+                if (es->section != SectionKind::Text) {
+                    drectve_str += ",DATA";
+                }
+            }
             sec.raw_bytes.assign(drectve_str.begin(), drectve_str.end());
             sec.section_number = next_sec_num++;
             sections.push_back(sec);
@@ -186,6 +211,7 @@ namespace grass::backend {
 
         std::unordered_map<SectionKind, int16_t> sec_kind_to_num;
         for (const auto& sec : sections) {
+            if (sec.is_drectve) continue;
             if (!sec_kind_to_num.count(sec.kind)) {
                 sec_kind_to_num[sec.kind] = sec.section_number;
             }
@@ -193,6 +219,7 @@ namespace grass::backend {
 
         for (const auto& rel : unit.relocations) {
             for (auto& sec : sections) {
+                if (sec.is_drectve) continue;
                 if (sec.kind == rel.section) {
                     sec.relocs.push_back(rel);
                     break;
@@ -201,9 +228,10 @@ namespace grass::backend {
         }
 
         for (auto& sec : sections) {
+            if (sec.is_drectve) continue;
             for (const auto& rel : sec.relocs) {
                 size_t off = static_cast<size_t>(rel.offset);
-                if (rel.type == RelocType::Rel32) {
+                if (rel.type == RelocType::Rel32 || rel.type == RelocType::Plt32 || rel.type == RelocType::GotPcRel) {
                     int32_t inline_addend = static_cast<int32_t>(rel.addend + 4);
                     if (inline_addend != 0 && off + 4 <= sec.raw_bytes.size()) {
                         int32_t curr = 0;
@@ -326,7 +354,7 @@ namespace grass::backend {
                 sym.value = 0;
                 sym.section_number = 0;
                 sym.storage_class = COFF_SYM_CLASS_EXTERNAL;
-                sym.type = (rel.type == RelocType::Rel32) ? COFF_SYM_TYPE_FUNC : COFF_SYM_TYPE_NULL;
+                sym.type = (rel.type == RelocType::Rel32 || rel.type == RelocType::Plt32) ? COFF_SYM_TYPE_FUNC : COFF_SYM_TYPE_NULL;
                 sym.number_of_aux_symbols = 0;
                 sym_to_index[rel.symbol_name] = static_cast<uint32_t>(symbols.size());
                 symbols.push_back(sym);
@@ -543,7 +571,7 @@ namespace grass::backend {
             uint64_t sym_addr = it->second;
             int64_t computed = 0;
 
-            if (rel.type == RelocType::Rel32) {
+            if (rel.type == RelocType::Rel32 || rel.type == RelocType::Plt32 || rel.type == RelocType::GotPcRel) {
                 int64_t disp = static_cast<int64_t>(sym_addr + rel.addend) - static_cast<int64_t>(site_addr);
                 computed = disp;
                 out.patch_i32(patch_off, static_cast<int32_t>(disp));
@@ -677,7 +705,7 @@ namespace grass::backend {
         any_injected = true;
     }
 
-    bool GrassObjWriter::inject_missing_win64_runtime(CompiledUnit& unit) {
+    bool GrassObjWriter::inject_missing_win64_runtime(CompiledUnit& unit, bool is_dll) {
         for (int pass = 0; pass < 8; ++pass) {
             bool any_injected = false;
             std::unordered_set<std::string> defined_symbols;
@@ -694,7 +722,7 @@ namespace grass::backend {
                 }
             }
 
-            Win64RuntimeCtx ctx{ unit, defined_symbols, needed_symbols, any_injected };
+            Win64RuntimeCtx ctx{ unit, defined_symbols, needed_symbols, any_injected, is_dll };
             inject_win64_rt_io(ctx);
             inject_win64_rt_sys(ctx);
 

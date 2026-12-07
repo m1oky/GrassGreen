@@ -42,12 +42,21 @@ static bool isUIDSLCallbackName(const std::string& t) {
 static bool isUIDSLPropertyName(const std::string& t) {
     if (t.find('-') != std::string::npos) return true;
     if (t.rfind("animate-", 0) == 0) return true;
-    return t == "title" || t == "name" || t == "name_el" || t == "size" || t == "height" ||
+    return t == "title" || t == "name" || t == "text" || t == "name_el" || t == "size" || t == "height" ||
            t == "color" || t == "bg" || t == "background" || t == "theme" || t == "fon" ||
            t == "header" || t == "iconP" || t == "id" || t == "pos" || t == "position" || t == "align" ||
            t == "radius" || t == "border_radius" || t == "pad" || t == "shadow" || t == "glass" || t == "topmost" ||
            t == "blur" || t == "blur_passes" || t == "blur_noise" || t == "blur_vibrancy" ||
-           t == "blur_tint" || t == "backdrop_blur" ||
+           t == "blur_tint" || t == "backdrop_blur" || t == "blur_radius" ||
+           t == "glass_preset" || t == "glass_material" || t == "glass_style" ||
+           t == "refraction" || t == "glass_refraction" || t == "refraction_strength" ||
+           t == "edge_thickness" || t == "bevel_width" ||
+           t == "dispersion" || t == "chromatic_aberration" || t == "glass_dispersion" ||
+           t == "specular" || t == "specular_intensity" || t == "glass_specular" ||
+           t == "glass_flute" || t == "flute_frequency" || t == "flute_amplitude" || t == "flute_angle" ||
+           t == "mica" || t == "smoked" || t == "fluted" || t == "prism" || t == "liquid" ||
+           t == "tint_color" || t == "tint_opacity" || t == "border_color" ||
+           t == "border_width" || t == "inner_highlight" || t == "corner_radius" ||
            t == "perspective" || t == "tilt" || t == "depth" ||
            t == "rotate_x" || t == "rotate_y" || t == "rotate_z" || t == "hover_tilt" ||
            t == "sky" || t == "fog" || t == "ambient" ||
@@ -55,9 +64,11 @@ static bool isUIDSLPropertyName(const std::string& t) {
            t == "auto_size_display" || t == "layout" || t == "engine" || t == "vd_plus" ||
            t == "vdplus" || t == "vdpp" || t == "vd_pp" || t == "particles" || t == "animate" || t == "gradient" ||
            t == "glow" || t == "border" || t == "placeholder" || t == "tooltip" ||
+           t == "font" || t == "font_file" || t == "font_family" ||
+           t == "font_size" || t == "font_style" || t == "font_weight" ||
            t == "cursor" || t == "disabled" || t == "val" || t == "value" || t == "percent" ||
            t == "item" || t == "add_item" || t == "switch" || t == "switch_tab" ||
-           t == "run" || t == "action" || t == "middle" || t == "center" || t == "left" ||
+           t == "run" || t == "action" || t == "middle" || t == "center" || t == "center_x" || t == "center_y" || t == "center_xy" || t == "left" ||
            t == "right" || t == "clock" || t == "clear" || t == "show";
 }
 
@@ -162,7 +173,9 @@ std::unique_ptr<StmtAST> GrassParser::parseUIDSLBlock(bool is_window) {
                 continue;
             }
 
-            if (peek().kind == TOK_IDENT && isUIDSLPropertyName(peek().text)) {
+            if (peek().kind == TOK_IDENT &&
+                (isUIDSLPropertyName(peek().text) ||
+                 (peek().text == "liquid" && (peek(1).kind == TOK_SEMI || peek(1).kind == TOK_RBRACE || peek(1).kind == TOK_LPAREN)))) {
                 SourceSpan prop_sp = peek().span;
                 std::string prop = advance().text;
                 if (isVdppOnly25DPropertyName(prop)) {
@@ -177,6 +190,10 @@ std::unique_ptr<StmtAST> GrassParser::parseUIDSLBlock(bool is_window) {
                     while (pdepth > 0 && !isAtEnd()) {
                         if (peek().kind == TOK_LPAREN) pdepth++;
                         else if (peek().kind == TOK_RPAREN) pdepth--;
+                        advance();
+                    }
+                } else if (match(TOK_COLON) || match(TOK_ASSIGN)) {
+                    while (!check(TOK_SEMI) && !check(TOK_RBRACE) && !isAtEnd()) {
                         advance();
                     }
                 }

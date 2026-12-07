@@ -253,6 +253,7 @@ namespace grass::backend {
                 sym.st_name = strtab.add_elf(s.name);
                 uint8_t bind = s.is_weak ? ELF_STB_WEAK : ELF_STB_GLOBAL;
                 sym.st_info = (bind << 4) | ((s.section == SectionKind::Text) ? ELF_STT_FUNC : ELF_STT_OBJECT);
+                sym.st_other = s.is_hidden ? ELF_STV_HIDDEN : ELF_STV_DEFAULT;
                 sym.st_shndx = get_section_shndx(s.section);
                 sym.st_value = s.offset;
                 sym.st_size = s.size;
@@ -280,7 +281,7 @@ namespace grass::backend {
             if (sym_index_map.find(rel.symbol_name) == sym_index_map.end()) {
                 Elf64_Sym sym{};
                 sym.st_name = strtab.add_elf(rel.symbol_name);
-                sym.st_info = (ELF_STB_GLOBAL << 4) | ((rel.type == RelocType::Rel32) ? ELF_STT_FUNC : ELF_STT_NOTYPE);
+                sym.st_info = (ELF_STB_GLOBAL << 4) | ((rel.type == RelocType::Rel32 || rel.type == RelocType::Plt32) ? ELF_STT_FUNC : ELF_STT_NOTYPE);
                 sym.st_shndx = 0;
                 sym.st_value = 0;
                 sym.st_size = 0;
@@ -699,6 +700,7 @@ namespace grass::backend {
                 sym.st_size = static_cast<uint32_t>(s.size);
                 uint8_t bind = s.is_weak ? ELF_STB_WEAK : ELF_STB_GLOBAL;
                 sym.st_info = (bind << 4) | ((s.section == SectionKind::Text) ? ELF_STT_FUNC : ELF_STT_OBJECT);
+                sym.st_other = s.is_hidden ? ELF_STV_HIDDEN : ELF_STV_DEFAULT;
                 sym.st_shndx = get_section_shndx(s.section);
                 sym_index_map[s.name] = first_global_idx + static_cast<uint32_t>(global_symbols.size());
                 global_symbols.push_back(sym);
@@ -726,7 +728,7 @@ namespace grass::backend {
                 sym.st_name = strtab.add_elf(rel.symbol_name);
                 sym.st_value = 0;
                 sym.st_size = 0;
-                sym.st_info = (ELF_STB_GLOBAL << 4) | ((rel.type == RelocType::Rel32) ? ELF_STT_FUNC : ELF_STT_NOTYPE);
+                sym.st_info = (ELF_STB_GLOBAL << 4) | ((rel.type == RelocType::Rel32 || rel.type == RelocType::Plt32) ? ELF_STT_FUNC : ELF_STT_NOTYPE);
                 sym.st_shndx = 0;
                 sym_index_map[rel.symbol_name] = first_global_idx + static_cast<uint32_t>(global_symbols.size());
                 global_symbols.push_back(sym);

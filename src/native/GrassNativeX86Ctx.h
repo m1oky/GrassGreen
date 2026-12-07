@@ -6,6 +6,7 @@ namespace grass::codegen {
 
     backend::Reg phys_reg_to_backend(ir::PhysReg pr, TargetArch arch);
     backend::CondCode icmp_to_cond_code(ir::ICmpCond cond);
+    backend::Reg cppabi_reg_to_backend_reg(cppabi::Register r);
 
     struct X86FuncCodegen {
         const NativeCodegenOptions& options;
@@ -21,6 +22,8 @@ namespace grass::codegen {
         int32_t phi_scratch_base = 0;
         std::unordered_map<ir::BasicBlock*, backend::LabelId>& bb_labels;
         backend::LabelId epilogue_label = 0;
+        int32_t sret_save_offset = 0;
+        const std::unordered_map<const ir::IRInst*, int32_t>& call_sret_offsets;
 
         backend::Reg get_loc_reg(ir::ValueId val) const;
         int32_t get_spill_offset(ir::ValueId val) const;

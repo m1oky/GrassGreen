@@ -379,6 +379,26 @@ namespace grass::backend {
         }
     }
 
+    void GrassX86Encoder::mov_got_symbol(Reg reg, const std::string& symbol) {
+        validate_arch_gpr(reg);
+        if (arch_ != TargetArch::X86_64 || reg_size(reg) != 8) {
+            throw std::invalid_argument("mov_got_symbol requires 64-bit register in 64-bit mode");
+        }
+        // mov reg, qword ptr [rip + 0] (GOTPCREL)
+        emit_rex(true, reg_is_ext(reg), false, false);
+        emit_u8(0x8B);
+        uint8_t modrm = static_cast<uint8_t>((0 << 6) | ((reg_raw_index(reg) & 7) << 3) | 5);
+        emit_u8(modrm);
+        RelocEntry re;
+        re.section = SectionKind::Text;
+        re.offset = code_.size();
+        re.symbol_name = symbol;
+        re.type = RelocType::GotPcRel;
+        re.addend = -4;
+        relocations_.push_back(re);
+        emit_u32(0);
+    }
+
     void GrassX86Encoder::mov_symbol_addr(Reg reg, const std::string& symbol) {
         validate_arch_gpr(reg);
         if (arch_ == TargetArch::X86_64) {

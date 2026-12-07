@@ -204,11 +204,16 @@ void BytecodeCompiler::checkBuiltinLibraryRequirement(const string& fn, int line
              fn == "border_radius_app" || fn == "border-radius-app" ||
              fn == "blur" || fn == "blur_passes" || fn == "blur_noise" ||
              fn == "blur_vibrancy" || fn == "blur_tint" || fn == "backdrop_blur" ||
-             fn == "vdpp_info" ||
+             fn == "vdpp_info" || fn == "load_font" ||
              fn == "switch_tab" || fn == "switch" ||
              fn == "fullscreen" || fn == "fullscrean" ||
              fn == "set_text" || fn == "get_text" || fn == "set_val" || fn == "get_val" ||
-             fn == "set_color" || fn == "set_bg" || fn == "set_visible" ||
+             fn == "set_color" || fn == "set_bg" || fn == "set_pos" || fn == "set_size" || fn == "set_visible" ||
+             fn == "set_glass" || fn == "set_glass_style" || fn == "set_glass_blur" ||
+             fn == "set_glass_tint" || fn == "set_glass_border" || fn == "set_glass_highlight" ||
+             fn == "set_glass_noise" || fn == "set_glass_luminosity" ||
+             fn == "set_glass_refraction" || fn == "set_glass_dispersion" || fn == "set_glass_specular" ||
+             fn == "set_glass_flute" || fn == "invalidate_mica_cache" ||
              fn == "hide" || fn == "show" || fn == "is_checked" ||
              fn == "add_item" || fn == "clear_list" || fn == "get_selected" ||
              fn == "on_timer") {
@@ -413,7 +418,10 @@ bool BytecodeCompiler::isVarKeyword(const string& s) {
            s == "f32" || s == "f64" || s == "char" || s == "byte" || s == "size_t" || s == "usize";
 }
 
-void BytecodeCompiler::emitByte(uint8_t b) { code.push_back(b); }
+void BytecodeCompiler::emitByte(uint8_t b) {
+    last_emitted_op_ = b;
+    code.push_back(b);
+}
 
 void BytecodeCompiler::pushVMScope() {
     vm_scopes_.emplace_back();
@@ -620,6 +628,7 @@ void BytecodeCompiler::popVMScope(bool emit_cleanups) {
 }
 
 void BytecodeCompiler::emitU32(uint32_t v) {
+    last_emitted_op_ = 0;
     uint8_t bytes[4];
     memcpy(bytes, &v, 4);
     for (int i = 0; i < 4; ++i) code.push_back(bytes[i]);
@@ -632,12 +641,17 @@ void BytecodeCompiler::patchU32(size_t offset, uint32_t v) {
 }
 
 void BytecodeCompiler::emitDouble(double d) {
+    last_emitted_op_ = 0;
     uint8_t bytes[8];
     memcpy(bytes, &d, 8);
     for (int i = 0; i < 8; ++i) code.push_back(bytes[i]);
 }
 
 void BytecodeCompiler::emitString(const string& s) {
+    if (last_emitted_op_ == OP_DEF_VAR || last_emitted_op_ == OP_STORE_VAR) {
+        known_vm_vars_.insert(s);
+    }
+    last_emitted_op_ = 0;
     emitU32((uint32_t)s.size());
     for (char c : s) code.push_back((uint8_t)c);
 }
@@ -645,6 +659,93 @@ void BytecodeCompiler::emitString(const string& s) {
 void BytecodeCompiler::emitUICmd(const string& cmd_line) {
     emitByte(OP_UI_CMD);
     emitString(cmd_line);
+}
+
+bool BytecodeCompiler::isKnownVMIdent(const std::string& id) const {
+    if (known_vm_vars_.count(id) || user_functions.count(id) || enum_types_.count(id) || extern_c_globals_.count(id)) {
+        return true;
+    }
+    return !resolveUserFunc(id).empty();
+}
+
+void BytecodeCompiler::emitVMTokenSliceExpr(std::vector<GrassToken> expr_tokens) {
+    if (expr_tokens.empty()) {
+        emitByte(OP_CONST_STR);
+        emitString("");
+        return;
+    }
+    expr_tokens.emplace_back(TOK_EOF, "", 0.0);
+    std::vector<GrassToken> saved_toks = std::move(tokens);
+    size_t saved_cur = cur;
+    tokens = std::move(expr_tokens);
+    cur = 0;
+    parseExpression();
+    tokens = std::move(saved_toks);
+    cur = saved_cur;
+}
+
+void BytecodeCompiler::emitVMStringWithInterp(const std::string& s) {
+    std::vector<StringInterpPart> parts;
+    if (!splitInterpolatedString(s, [&](const std::string& id) { return isKnownVMIdent(id); }, parts) || parts.empty()) {
+        emitByte(OP_CONST_STR);
+        emitString(s);
+        return;
+    }
+    bool have_lhs = false;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (parts[i].is_expr) {
+            if (!have_lhs) {
+                emitByte(OP_CONST_STR);
+                emitString("");
+                have_lhs = true;
+            }
+            emitVMTokenSliceExpr(parts[i].expr_tokens);
+            emitByte(OP_ADD);
+        } else {
+            emitByte(OP_CONST_STR);
+            emitString(parts[i].text);
+            if (have_lhs) {
+                emitByte(OP_ADD);
+            } else {
+                have_lhs = true;
+            }
+        }
+    }
+}
+
+void BytecodeCompiler::emitUIWrappedCmd(const std::string& cmd_prefix, const std::vector<GrassToken>& expr_tokens, const std::string& cmd_suffix) {
+    if (expr_tokens.empty()) {
+        emitUICmd(cmd_prefix + cmd_suffix);
+        return;
+    }
+    if (expr_tokens.size() == 1 && expr_tokens[0].kind == TOK_STRING) {
+        std::string s = expr_tokens[0].text;
+        if (s.size() >= 2 && s.front() == '"' && s.back() == '"') s = s.substr(1, s.size() - 2);
+        std::vector<StringInterpPart> parts;
+        if (!splitInterpolatedString(s, [&](const std::string& id) { return isKnownVMIdent(id); }, parts)) {
+            emitUICmd(cmd_prefix + s + cmd_suffix);
+            return;
+        }
+    }
+    emitByte(OP_CONST_STR);
+    emitString(cmd_prefix);
+    if (expr_tokens.size() == 1 && expr_tokens[0].kind == TOK_STRING) {
+        std::string s = expr_tokens[0].text;
+        if (s.size() >= 2 && s.front() == '"' && s.back() == '"') s = s.substr(1, s.size() - 2);
+        emitVMStringWithInterp(s);
+    } else {
+        emitVMTokenSliceExpr(expr_tokens);
+    }
+    emitByte(OP_ADD);
+    if (!cmd_suffix.empty()) {
+        emitByte(OP_CONST_STR);
+        emitString(cmd_suffix);
+        emitByte(OP_ADD);
+    }
+    emitByte(OP_CALL_BUILTIN);
+    emitString("gui_cmd");
+    emitByte(1);
+    emitByte(OP_POP);
 }
 
 std::string BytecodeCompiler::resolveUserFunc(const std::string& name) const {

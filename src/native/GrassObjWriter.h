@@ -29,10 +29,15 @@ namespace grass::backend {
     constexpr uint32_t COFF_SCN_CNT_CODE               = 0x00000020;
     constexpr uint32_t COFF_SCN_CNT_INITIALIZED_DATA   = 0x00000040;
     constexpr uint32_t COFF_SCN_CNT_UNINITIALIZED_DATA = 0x00000080;
+    constexpr uint32_t COFF_SCN_LNK_INFO               = 0x00000200;
+    constexpr uint32_t COFF_SCN_LNK_REMOVE             = 0x00000800;
+    constexpr uint32_t COFF_SCN_ALIGN_1BYTES           = 0x00100000;
     constexpr uint32_t COFF_SCN_ALIGN_16BYTES          = 0x00500000;
+    constexpr uint32_t COFF_SCN_MEM_DISCARDABLE        = 0x02000000;
     constexpr uint32_t COFF_SCN_MEM_EXECUTE            = 0x20000000;
     constexpr uint32_t COFF_SCN_MEM_READ               = 0x40000000;
     constexpr uint32_t COFF_SCN_MEM_WRITE              = 0x80000000;
+    constexpr uint16_t COFF_FILE_DLL                   = 0x2000;
 
     constexpr uint16_t COFF_REL_AMD64_ADDR64   = 0x0001;
     constexpr uint16_t COFF_REL_AMD64_ADDR32   = 0x0002;
@@ -196,6 +201,7 @@ namespace grass::backend {
     constexpr uint8_t  ELF_OSABI_SYSV = 0;
 
     constexpr uint16_t ELF_ET_REL = 1;
+    constexpr uint16_t ELF_ET_DYN = 3;
     constexpr uint16_t ELF_EM_386    = 3;
     constexpr uint16_t ELF_EM_X86_64 = 62;
 
@@ -204,8 +210,11 @@ namespace grass::backend {
     constexpr uint32_t ELF_SHT_SYMTAB   = 2;
     constexpr uint32_t ELF_SHT_STRTAB   = 3;
     constexpr uint32_t ELF_SHT_RELA     = 4;
+    constexpr uint32_t ELF_SHT_HASH     = 5;
+    constexpr uint32_t ELF_SHT_DYNAMIC  = 6;
     constexpr uint32_t ELF_SHT_NOBITS   = 8;
     constexpr uint32_t ELF_SHT_REL      = 9;
+    constexpr uint32_t ELF_SHT_DYNSYM   = 11;
 
     constexpr uint64_t ELF_SHF_WRITE     = 0x1;
     constexpr uint64_t ELF_SHF_ALLOC     = 0x2;
@@ -216,17 +225,24 @@ namespace grass::backend {
     constexpr uint8_t  ELF_STB_GLOBAL = 1;
     constexpr uint8_t  ELF_STB_WEAK   = 2;
 
+    constexpr uint8_t  ELF_STV_DEFAULT   = 0;
+    constexpr uint8_t  ELF_STV_INTERNAL  = 1;
+    constexpr uint8_t  ELF_STV_HIDDEN    = 2;
+    constexpr uint8_t  ELF_STV_PROTECTED = 3;
+
     constexpr uint8_t  ELF_STT_NOTYPE  = 0;
     constexpr uint8_t  ELF_STT_OBJECT  = 1;
     constexpr uint8_t  ELF_STT_FUNC    = 2;
     constexpr uint8_t  ELF_STT_SECTION = 3;
     constexpr uint8_t  ELF_STT_FILE    = 4;
 
-    constexpr uint32_t ELF_R_X86_64_NONE  = 0;
-    constexpr uint32_t ELF_R_X86_64_64    = 1;
-    constexpr uint32_t ELF_R_X86_64_PC32  = 2;
-    constexpr uint32_t ELF_R_X86_64_PLT32 = 4;
-    constexpr uint32_t ELF_R_X86_64_32    = 10;
+    constexpr uint32_t ELF_R_X86_64_NONE     = 0;
+    constexpr uint32_t ELF_R_X86_64_64       = 1;
+    constexpr uint32_t ELF_R_X86_64_PC32     = 2;
+    constexpr uint32_t ELF_R_X86_64_PLT32    = 4;
+    constexpr uint32_t ELF_R_X86_64_RELATIVE = 8;
+    constexpr uint32_t ELF_R_X86_64_GOTPCREL = 9;
+    constexpr uint32_t ELF_R_X86_64_32       = 10;
 
     constexpr uint32_t ELF_R_386_NONE = 0;
     constexpr uint32_t ELF_R_386_32   = 1;
@@ -597,7 +613,15 @@ namespace grass::backend {
                                              std::string* out_error = nullptr,
                                              const std::string& entry_point_name = "main");
 
-        static bool inject_missing_win64_runtime(CompiledUnit& unit);
+        static bool write_pe_dll(const CompiledUnit& unit,
+                                 const std::string& dll_name,
+                                 BinaryBuffer& out,
+                                 std::string* out_error = nullptr);
+        static bool write_pe_dll_file(const CompiledUnit& unit,
+                                      const std::string& filename,
+                                      std::string* out_error = nullptr);
+
+        static bool inject_missing_win64_runtime(CompiledUnit& unit, bool is_dll = false);
 
         static bool generate_import_table(const std::vector<WinLibraryImport>& imports,
                                           uint32_t idata_rva,

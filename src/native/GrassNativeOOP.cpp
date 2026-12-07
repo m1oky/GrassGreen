@@ -30,7 +30,12 @@ namespace grass::native {
     }
 
     GrassNativeOOP::GrassNativeOOP(ir::IRModule& module, GrassNativeMemory* memory)
-        : module_(module), memory_(memory ? memory : &default_memory_) {
+        : module_(module), memory_(memory ? memory : &default_memory_), bridge_(module.cpp_abi_target) {
+    }
+
+    void GrassNativeOOP::set_cpp_abi_target(cppabi::TargetAbi target) {
+        module_.cpp_abi_target = target;
+        bridge_.set_target(target);
     }
 
     std::string GrassNativeOOP::mangle_method_name(const std::string& class_name, const std::string& method_name) const {
@@ -47,26 +52,44 @@ namespace grass::native {
     }
 
     void GrassNativeOOP::begin_class(const std::string& name, const std::string& base_class) {
+        std::vector<std::string> bases;
+        if (!base_class.empty()) bases.push_back(base_class);
+        begin_class(name, bases);
+    }
+
+    void GrassNativeOOP::begin_class(const std::string& name, const std::vector<std::string>& base_classes) {
         is_building_ = true;
         current_class_ = OOPClassDef{};
         current_class_.name = name;
-        current_class_.base_name = base_class;
+        current_class_.base_classes = base_classes;
+        current_class_.base_name = base_classes.empty() ? "" : base_classes.front();
         current_class_.is_class = true;
 
-        if (!base_class.empty()) {
-            auto b_it = classes_.find(base_class);
+        for (size_t bi = 0; bi < base_classes.size(); ++bi) {
+            const std::string& bname = base_classes[bi];
+            if (bname.empty()) continue;
+            auto b_it = classes_.find(bname);
             if (b_it != classes_.end()) {
                 const OOPClassDef& base = b_it->second;
-                current_class_.has_vtable = base.has_vtable;
-                current_class_.vptr_offset = base.vptr_offset;
-                current_class_.vtable_slots = base.vtable_slots;
-                current_class_.vtable_method_names = base.vtable_method_names;
+                if (bi == 0 || !current_class_.has_vtable) {
+                    if (base.has_vtable) {
+                        current_class_.has_vtable = true;
+                        current_class_.vptr_offset = base.vptr_offset;
+                    }
+                }
+                if (bi == 0) {
+                    current_class_.vtable_slots = base.vtable_slots;
+                    current_class_.vtable_method_names = base.vtable_method_names;
+                }
 
-                // Inherit fields from base class
+                // Inherit fields from base class (skip secondary __vptr from field map)
                 for (const auto& bf : base.fields) {
+                    if (bf.name == "__vptr" && bi > 0) continue;
                     OOPField inherited_f = bf;
                     inherited_f.is_inherited = true;
-                    current_class_.field_indices[inherited_f.name] = current_class_.fields.size();
+                    if (current_class_.field_indices.find(inherited_f.name) == current_class_.field_indices.end()) {
+                        current_class_.field_indices[inherited_f.name] = current_class_.fields.size();
+                    }
                     current_class_.fields.push_back(inherited_f);
                 }
                 // Inherit non-constructor, non-destructor methods from base class
@@ -74,18 +97,39 @@ namespace grass::native {
                     if (bm.is_destructor || bm.is_constructor || bm.name == "dtor" || bm.name.rfind("ctor", 0) == 0) {
                         continue;
                     }
-                    current_class_.method_indices[bm.name] = current_class_.methods.size();
-                    current_class_.methods.push_back(bm);
+                    OOPMethod inherited_m = bm;
+                    inherited_m.is_inherited = true;
+                    if (inherited_m.defining_class.empty()) inherited_m.defining_class = base.name;
+                    if (current_class_.method_indices.find(inherited_m.name) == current_class_.method_indices.end()) {
+                        current_class_.method_indices[inherited_m.name] = current_class_.methods.size();
+                        current_class_.methods.push_back(inherited_m);
+                    }
+                }
+                if (base.has_destructor) {
+                    current_class_.has_destructor = true;
                 }
             }
         }
     }
 
-    void GrassNativeOOP::add_field(const std::string& field_name, ir::IRType* field_type) {
+    void GrassNativeOOP::set_current_class_linkage(const std::vector<cppabi::ScopeEntry>& scopes,
+                                                   const std::string& qualified_name,
+                                                   bool is_extern_cpp,
+                                                   bool is_export_cpp) {
+        if (!is_building_) return;
+        current_class_.scopes = scopes;
+        current_class_.qualified_name = qualified_name;
+        current_class_.is_extern_cpp = is_extern_cpp;
+        current_class_.is_export_cpp = is_export_cpp;
+    }
+
+    void GrassNativeOOP::add_field(const std::string& field_name, ir::IRType* field_type,
+                                   const grass::codegen::CppTypeQual& qual) {
         if (!is_building_) return;
         OOPField f;
         f.name = field_name;
         f.type = field_type;
+        f.cpp_qual = qual;
         if (field_type && field_type->is_pointer() && module_.arch == backend::TargetArch::X86_32) {
             f.alignment = current_class_.is_packed ? 1 : 4;
             f.size = 4;
@@ -104,7 +148,11 @@ namespace grass::native {
                                     const std::vector<std::string>& param_names,
                                     bool is_virtual,
                                     bool is_override,
-                                    bool is_static) {
+                                    bool is_static,
+                                    bool is_const,
+                                    bool is_declaration_only,
+                                    const grass::codegen::CppTypeQual& ret_qual,
+                                    const std::vector<grass::codegen::CppTypeQual>& param_quals) {
         if (!is_building_) return;
         OOPMethod m;
         m.name = method_name;
@@ -115,6 +163,23 @@ namespace grass::native {
         m.is_virtual = is_virtual || is_override;
         m.is_override = is_override;
         m.is_static = is_static;
+        m.is_const = is_const;
+        m.is_declaration_only = is_declaration_only;
+        m.is_extern_cpp = current_class_.is_extern_cpp;
+        m.is_export_cpp = current_class_.is_export_cpp;
+        m.ret_qual = ret_qual;
+        m.param_quals = param_quals;
+        m.is_constructor = (method_name == "ctor" || method_name.rfind("ctor_", 0) == 0);
+        m.is_inherited = false;
+        m.is_user_provided = true;
+        m.defining_class = current_class_.name;
+
+        auto existing_it = current_class_.method_indices.find(method_name);
+        if (existing_it != current_class_.method_indices.end() &&
+            current_class_.methods[existing_it->second].is_virtual) {
+            m.is_virtual = true;
+            m.is_override = true;
+        }
 
         if (m.is_virtual) {
             current_class_.has_vtable = true;
@@ -153,16 +218,35 @@ namespace grass::native {
         current_class_.methods.push_back(m);
     }
 
-    void GrassNativeOOP::add_destructor() {
+    void GrassNativeOOP::add_destructor(bool is_virtual) {
         if (!is_building_) return;
         current_class_.has_destructor = true;
         current_class_.has_explicit_destructor = true;
+        bool inherits_virtual_dtor = false;
+        for (const auto& bname : current_class_.base_classes) {
+            const auto* bcd = get_class(bname);
+            if (bcd) {
+                const auto* bdtor = bcd->find_method("dtor");
+                if (bdtor && bdtor->is_virtual) inherits_virtual_dtor = true;
+            }
+        }
+        bool effective_virtual = is_virtual || inherits_virtual_dtor;
+        if (effective_virtual) {
+            current_class_.has_vtable = true;
+        }
         if (current_class_.find_method("dtor")) return;
         OOPMethod m;
         m.name = "dtor";
         m.mangled_name = get_destructor_name(current_class_.name);
         m.return_type = module_.context.get_void_type();
         m.is_destructor = true;
+        m.is_virtual = effective_virtual;
+        m.is_override = inherits_virtual_dtor;
+        m.is_inherited = false;
+        m.is_user_provided = true;
+        m.is_extern_cpp = current_class_.is_extern_cpp;
+        m.is_export_cpp = current_class_.is_export_cpp;
+        m.defining_class = current_class_.name;
         current_class_.method_indices[m.name] = current_class_.methods.size();
         current_class_.methods.push_back(m);
     }
@@ -242,6 +326,89 @@ namespace grass::native {
             current_class_.methods.push_back(m);
         }
 
+        if (!current_class_.is_packed) {
+            const grass::codegen::BridgedClassAbi& bridged = bridge_.synchronize_class(current_class_);
+            total = bridged.layout.size;
+            current_class_.total_size = bridged.layout.size;
+            current_class_.alignment = bridged.layout.alignment;
+            current_class_.vptr_offset = bridged.layout.vptr_offset;
+            current_class_.base_offsets.clear();
+            for (const auto& bl : bridged.layout.base_layouts) {
+                current_class_.base_offsets[bl.base_name] = bl.offset;
+            }
+            size_t flat_idx = 0;
+            for (auto& f : current_class_.fields) {
+                if (f.name == "__vptr") {
+                    f.offset = bridged.layout.vptr_offset;
+                    f.size = 8;
+                    f.alignment = 8;
+                } else if (flat_idx < bridged.flattened_fields.size()) {
+                    f.offset = bridged.flattened_fields[flat_idx].offset;
+                    f.size = bridged.flattened_fields[flat_idx].size;
+                    f.alignment = bridged.flattened_fields[flat_idx].alignment;
+                    ++flat_idx;
+                }
+            }
+            for (auto& m : current_class_.methods) {
+                m.is_extern_cpp = m.is_extern_cpp || current_class_.is_extern_cpp;
+                m.is_export_cpp = m.is_export_cpp || current_class_.is_export_cpp;
+                auto mit = bridged.lowered_methods.find(m.name);
+                if (mit != bridged.lowered_methods.end()) {
+                    m.cpp_mangled_name = mit->second.mangled_name;
+                    if (current_class_.is_extern_cpp && !m.cpp_mangled_name.empty()) {
+                        m.mangled_name = m.cpp_mangled_name;
+                    }
+                }
+            }
+            current_class_.static_vtables = bridged.vtables;
+            current_class_.thunks = bridged.thunks;
+
+            if (!current_class_.is_extern_cpp) {
+                for (const auto& vt : bridged.vtables) {
+                    ir::IRModule::IRStaticVTable irvt;
+                    irvt.symbol_name = vt.symbol_name;
+                    irvt.address_point_symbol = "__gg_vtap_" + vt.symbol_name +
+                        (vt.is_secondary ? ("$" + vt.base_name) : "");
+                    irvt.class_name = vt.class_name;
+                    irvt.base_name = vt.base_name;
+                    irvt.subobject_offset = vt.subobject_offset;
+                    irvt.address_point_byte_offset = vt.address_point_byte_offset;
+                    irvt.offset_to_top = vt.offset_to_top;
+                    irvt.rtti_symbol = vt.rtti_symbol;
+                    irvt.metadata_prefix_slots = vt.metadata_prefix_slots;
+                    irvt.slots = vt.slots;
+                    irvt.is_secondary = vt.is_secondary;
+                    irvt.is_export = current_class_.is_export_cpp;
+                    irvt.is_extern = false;
+                    bool updated = false;
+                    for (auto& existing_vt : module_.static_vtables) {
+                        if (existing_vt.symbol_name == irvt.symbol_name &&
+                            existing_vt.is_secondary == irvt.is_secondary &&
+                            existing_vt.base_name == irvt.base_name) {
+                            existing_vt = irvt;
+                            updated = true;
+                            break;
+                        }
+                    }
+                    if (!updated) {
+                        module_.static_vtables.push_back(std::move(irvt));
+                    }
+                }
+                for (const auto& td : bridged.thunks) {
+                    bool dup = false;
+                    for (const auto& existing_td : module_.cpp_thunks) {
+                        if (existing_td.thunk_symbol == td.thunk_symbol) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        module_.cpp_thunks.push_back(td);
+                    }
+                }
+            }
+        }
+
         // Build IR struct type
         std::vector<ir::IRType*> f_types;
         std::vector<std::string> f_names;
@@ -262,6 +429,9 @@ namespace grass::native {
         current_class_.ir_struct_type = st;
 
         classes_[current_class_.name] = current_class_;
+        if (!current_class_.qualified_name.empty() && current_class_.qualified_name != current_class_.name) {
+            classes_[current_class_.qualified_name] = current_class_;
+        }
         is_building_ = false;
         return classes_[current_class_.name];
     }
@@ -327,15 +497,43 @@ namespace grass::native {
         const OOPMethod* md = cd->find_method(method_name);
         if (!md) return nullptr;
 
-        ir::IRFunction* fn = module_.create_function(md->mangled_name, md->return_type);
-        ir::IRType* this_type = module_.context.get_ptr_type(cd->ir_struct_type);
-        fn->add_argument("this", this_type);
+        ir::IRFunction* fn = module_.get_function(md->mangled_name);
+        if (!fn) {
+            fn = module_.create_function(md->mangled_name, md->return_type);
+            if (!md->is_static) {
+                ir::IRType* this_type = module_.context.get_ptr_type(cd->ir_struct_type);
+                fn->add_argument("this", this_type);
+            }
 
-        for (size_t i = 0; i < md->param_types.size(); ++i) {
-            std::string pname = (i < md->param_names.size() && !md->param_names[i].empty())
-                                ? md->param_names[i]
-                                : ("arg_" + std::to_string(i));
-            fn->add_argument(pname, md->param_types[i]);
+            for (size_t i = 0; i < md->param_types.size(); ++i) {
+                std::string pname = (i < md->param_names.size() && !md->param_names[i].empty())
+                                    ? md->param_names[i]
+                                    : ("arg_" + std::to_string(i));
+                fn->add_argument(pname, md->param_types[i]);
+            }
+        }
+        fn->is_extern_cpp = fn->is_extern_cpp || md->is_extern_cpp || cd->is_extern_cpp;
+        fn->is_export_cpp = fn->is_export_cpp || md->is_export_cpp || cd->is_export_cpp;
+        fn->is_constructor = md->is_constructor;
+        fn->is_destructor = md->is_destructor;
+        fn->is_virtual = md->is_virtual;
+        fn->owner_class = cd->name;
+        if (fn->is_extern_cpp || md->is_declaration_only) {
+            fn->is_declaration = true;
+        }
+
+        if (const auto* bca = bridge_.get_class_abi(class_name)) {
+            auto lit = bca->lowered_methods.find(method_name);
+            if (lit != bca->lowered_methods.end()) {
+                fn->cpp_lowered = std::make_shared<cppabi::LoweredFunction>(lit->second);
+            }
+            auto vit = bca->method_variants.find(method_name);
+            if (vit != bca->method_variants.end()) {
+                fn->cpp_ctor_base_alias = md->is_constructor ? vit->second.base_sym : "";
+                fn->cpp_dtor_base_alias = md->is_destructor ? vit->second.base_sym : "";
+                fn->cpp_dtor_deleting_alias = vit->second.deleting_sym;
+                fn->cpp_dtor_scalar_deleting_alias = vit->second.scalar_deleting_sym;
+            }
         }
         return fn;
     }
@@ -356,10 +554,22 @@ namespace grass::native {
         }
 
         std::vector<ir::ValueId> args;
-        args.reserve(user_args.size() + 1);
-        args.push_back(instance_ptr);
+        if (!md->is_static) {
+            args.reserve(user_args.size() + 1);
+            args.push_back(instance_ptr);
+        }
         args.insert(args.end(), user_args.begin(), user_args.end());
-        return builder.create_call(md->mangled_name, md->return_type, args, name);
+        ir::ValueId res = builder.create_call(md->mangled_name, md->return_type, args, name);
+        if (auto* bb = builder.get_insert_block(); bb && !bb->instructions.empty()) {
+            if (const auto* bca = bridge_.get_class_abi(class_name)) {
+                auto lit = bca->lowered_methods.find(method_name);
+                if (lit != bca->lowered_methods.end()) {
+                    bb->instructions.back()->cpp_lowered_call =
+                        std::make_shared<cppabi::LoweredFunction>(lit->second);
+                }
+            }
+        }
+        return res;
     }
 
     ir::ValueId GrassNativeOOP::emit_call_virtual(ir::IRBuilder& builder,
@@ -373,18 +583,49 @@ namespace grass::native {
         const OOPMethod* md = cd->find_method(method_name);
         if (!md || md->vtable_index < 0) return ir::kInvalidValueId;
 
-        ir::ValueId vptr_slot = emit_field_gep(builder, instance_ptr, class_name, "__vptr", "vptr_slot");
+        uint64_t vptr_off = cd->vptr_offset;
+        uint64_t vt_byte_off = static_cast<uint64_t>(md->vtable_index) * 8;
+        std::shared_ptr<cppabi::LoweredVirtualCall> vcall_meta;
+        if (bridge_.get_record(class_name)) {
+            try {
+                auto vc = bridge_.lower_virtual_call(class_name, *md);
+                vptr_off = vc.vptr_offset;
+                vt_byte_off = vc.vtable_byte_offset;
+                vcall_meta = std::make_shared<cppabi::LoweredVirtualCall>(std::move(vc));
+            } catch (...) {
+            }
+        }
+
+        ir::ValueId vptr_slot = (vptr_off == 0)
+            ? emit_field_gep(builder, instance_ptr, class_name, "__vptr", "vptr_slot")
+            : memory_->emit_ptr_add(builder, instance_ptr, builder.create_const_i64(static_cast<int64_t>(vptr_off)), "vptr_slot");
+        if (vptr_slot == ir::kInvalidValueId) {
+            vptr_slot = builder.create_bitcast(instance_ptr, module_.context.get_ptr_type(module_.context.get_ptr_type()), "vptr_slot");
+        } else {
+            vptr_slot = builder.create_bitcast(vptr_slot, module_.context.get_ptr_type(module_.context.get_ptr_type()), "vptr_slot_ptr");
+        }
         ir::ValueId vptr = builder.create_load(vptr_slot, "vptr_val");
 
-        ir::ValueId slot_off = builder.create_const_i64(static_cast<int64_t>(md->vtable_index * 8));
+        ir::ValueId slot_off = builder.create_const_i64(static_cast<int64_t>(vt_byte_off));
         ir::ValueId slot_ptr = memory_->emit_ptr_add(builder, vptr, slot_off, "slot_ptr");
+        slot_ptr = builder.create_bitcast(slot_ptr, module_.context.get_ptr_type(module_.context.get_ptr_type()), "slot_ptr_fn");
         ir::ValueId fn_ptr = builder.create_load(slot_ptr, "vfn_ptr");
 
         std::vector<ir::ValueId> args;
         args.reserve(user_args.size() + 1);
         args.push_back(instance_ptr);
         args.insert(args.end(), user_args.begin(), user_args.end());
-        return builder.create_indirect_call(fn_ptr, md->return_type, args, name);
+        ir::ValueId res = builder.create_indirect_call(fn_ptr, md->return_type, args, name);
+        if (auto* bb = builder.get_insert_block(); bb && !bb->instructions.empty() && vcall_meta) {
+            auto* cinst = bb->instructions.back().get();
+            cinst->cpp_virtual_call = vcall_meta;
+            auto lf = std::make_shared<cppabi::LoweredFunction>();
+            lf->target = vcall_meta->target;
+            lf->mangled_name = vcall_meta->mangled_slot_symbol;
+            lf->call_abi = vcall_meta->call_abi;
+            cinst->cpp_lowered_call = lf;
+        }
+        return res;
     }
 
     ir::ValueId GrassNativeOOP::emit_get_function_pointer(ir::IRBuilder& builder,
@@ -398,7 +639,31 @@ namespace grass::native {
                                           ir::ValueId instance_ptr,
                                           const std::string& class_name) {
         const OOPClassDef* cd = get_class(class_name);
-        if (!cd || !cd->has_vtable || cd->vtable_slots.empty()) {
+        if (!cd || !cd->has_vtable || cd->is_extern_cpp) {
+            return;
+        }
+
+        if (!cd->static_vtables.empty()) {
+            ir::IRType* ptr_t = module_.context.get_ptr_type();
+            ir::IRType* ptr_ptr_t = module_.context.get_ptr_type(ptr_t);
+            for (const auto& sv : cd->static_vtables) {
+                std::string ap_sym = "__gg_vtap_" + sv.symbol_name +
+                    (sv.is_secondary ? ("$" + sv.base_name) : "");
+                ir::ValueId vt_ptr = builder.create_call(ap_sym, ptr_t, {}, "vt_ptr");
+                ir::ValueId vptr_slot = ir::kInvalidValueId;
+                if (sv.subobject_offset == 0 && cd->find_field("__vptr")) {
+                    vptr_slot = emit_field_gep(builder, instance_ptr, class_name, "__vptr", "vptr_field");
+                } else {
+                    ir::ValueId off_c = builder.create_const_i64(static_cast<int64_t>(sv.subobject_offset));
+                    vptr_slot = memory_->emit_ptr_add(builder, instance_ptr, off_c, "sec_vptr_field");
+                    vptr_slot = builder.create_bitcast(vptr_slot, ptr_ptr_t, "sec_vptr_ptr");
+                }
+                builder.create_store(vt_ptr, vptr_slot);
+            }
+            return;
+        }
+
+        if (cd->vtable_slots.empty()) {
             return;
         }
 

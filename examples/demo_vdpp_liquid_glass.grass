@@ -1,0 +1,395 @@
+!GrassGreen!
+!vd++!
+
+int main() {
+    take orb_x = 60;
+    take orb_y = 84;
+    take orb_vx = 4;
+    take orb_vy = 3;
+
+    take cyan_x = 610;
+    take cyan_vx = -3;
+
+    take em_x = 320;
+    take em_vy = 2;
+    take em_y = 200;
+
+    take boosted_refract = 0;
+    take high_prism = 1;
+    take droplet_blur = 10.0;
+    take high_spec = 0;
+
+    window {
+        size-top(1080, 680);
+        title("GrassGreen !vd++! — Liquid Glass");
+        bg(#060A14);
+        border-radius-app(18);
+        header("glass");
+        header-color(#090F1D);
+        header-text-color(#F8FAFC);
+
+        panel(stage) {
+            size(1020, 580);
+            align(center);
+            corner-radius(22);
+            gradient(#091124, #170F2E, 135);
+            border(1, #1E293B);
+
+            panel(stripe_cyan) {
+                window-ob(20, 96);
+                size(980, 16);
+                corner-radius(8);
+                gradient(#06B6D4, #38BDF8, 0);
+            }
+
+            panel(stripe_magenta) {
+                window-ob(20, 246);
+                size(980, 16);
+                corner-radius(8);
+                gradient(#EC4899, #F43F5E, 0);
+            }
+
+            panel(stripe_amber) {
+                window-ob(20, 396);
+                size(980, 16);
+                corner-radius(8);
+                gradient(#F59E0B, #FACC15, 0);
+            }
+
+            panel(orb_magenta) {
+                window-ob(60, 84);
+                size(240, 240);
+                corner-radius(120);
+                gradient(#EC4899, #8B5CF6, 45);
+                glow(24, #EC4899);
+            }
+
+            panel(orb_cyan) {
+                window-ob(610, 134);
+                size(260, 200);
+                corner-radius(100);
+                gradient(#06B6D4, #3B82F6, 120);
+                glow(20, #22D3EE);
+            }
+
+            panel(orb_emerald) {
+                window-ob(320, 200);
+                size(210, 190);
+                corner-radius(95);
+                gradient(#10B981, #FACC15, 60);
+            }
+
+            label(bg_headline) {
+                window-ob(30, 20);
+                size(960, 32);
+                middle();
+                name("Liquid Glass — Edge Refraction & Chromatic Dispersion");
+                font-size(18);
+                text-color(#FACC15);
+            }
+
+            label(bg_letters) {
+                window-ob(30, 168);
+                size(960, 36);
+                middle();
+                name("0 1 2 3 4 5 6 7 8 9   A B C D E F G H I J K L M N O P Q R S T");
+                font-size(21);
+                text-color(#38BDF8);
+            }
+
+            label(bg_sub) {
+                window-ob(30, 320);
+                size(960, 32);
+                middle();
+                name("Move cursor to inspect bevel specular response");
+                font-size(17);
+                text-color(#4ADE80);
+            }
+
+            // Card A: Liquid Lens
+            panel(card_crystal) {
+                window-ob(24, 96);
+                size(306, 340);
+                corner-radius(26);
+                glass-preset("liquid");
+                blur-radius(6);
+                tint-color(#F0F8FF);
+                tint-opacity(0.07);
+                border-color(#FFFFFF);
+                border-width(1);
+                inner-highlight(0.55);
+                glass-refraction(0.32, 18);
+                glass-dispersion(0.018);
+                glass-specular(0.80);
+
+                label(lbl_a_title) {
+                    window-ob(22, 24);
+                    size(262, 30);
+                    name("Liquid Lens");
+                    font-size(20);
+                    text-color(#FFFFFF);
+                }
+
+                label(lbl_a_meta) {
+                    window-ob(22, 62);
+                    size(262, 58);
+                    name("Blur: 6 px   Refract: 0.32\nBevel: 18 px  Disp: 0.018");
+                    font-size(13);
+                    text-color(#E2E8F0);
+                }
+
+                button(btn_a_boost) {
+                    window-ob(22, 276);
+                    size(262, 44);
+                    corner-radius(22);
+                    glass-preset("liquid");
+                    blur-radius(4);
+                    tint-color(#E0F2FE);
+                    tint-opacity(0.10);
+                    glass-refraction(0.42, 16);
+                    glass-dispersion(0.025);
+                    glass-specular(0.95);
+                    name("Toggle Refraction (0.32 / 0.48)");
+                    text-color(#FFFFFF);
+                    on_click {
+                        if (boosted_refract == 0) {
+                            boosted_refract = 1;
+                            set_glass_refraction("card_crystal", 0.48, 22.0);
+                            set_text("lbl_a_meta", "Blur: 6 px   Refract: 0.48\nBevel: 22 px  Disp: 0.018");
+                        } else {
+                            boosted_refract = 0;
+                            set_glass_refraction("card_crystal", 0.32, 18.0);
+                            set_text("lbl_a_meta", "Blur: 6 px   Refract: 0.32\nBevel: 18 px  Disp: 0.018");
+                        }
+                    }
+                }
+            }
+
+            // Card B: Liquid Prism
+            panel(card_prism) {
+                window-ob(357, 96);
+                size(306, 340);
+                corner-radius(28);
+                glass-preset: liquid;
+                blur-radius(8);
+                tint-color(#E0F2FE);
+                tint-opacity(0.09);
+                border-color(#FFFFFF);
+                border-width(1);
+                inner-highlight(0.60);
+                glass-refraction(0.42, 20);
+                glass-dispersion(0.028);
+                glass-specular(0.90);
+
+                label(lbl_b_title) {
+                    window-ob(22, 24);
+                    size(262, 30);
+                    name("Liquid Prism");
+                    font-size(20);
+                    text-color(#FFFFFF);
+                }
+
+                label(lbl_b_meta) {
+                    window-ob(22, 62);
+                    size(262, 58);
+                    name("Blur: 8 px   Refract: 0.42\nBevel: 20 px  Disp: 0.028");
+                    font-size(13);
+                    text-color(#E0F2FE);
+                }
+
+                button(btn_b_disp) {
+                    window-ob(22, 276);
+                    size(262, 44);
+                    corner-radius(22);
+                    liquid;
+                    blur-radius(5);
+                    tint-color(#F0F8FF);
+                    tint-opacity(0.10);
+                    glass-refraction(0.38, 15);
+                    glass-dispersion(0.030);
+                    glass-specular(1.05);
+                    name("Toggle Dispersion");
+                    text-color(#FFFFFF);
+                    on_click {
+                        if (high_prism == 1) {
+                            high_prism = 0;
+                            set_glass_dispersion("card_prism", 0.008);
+                            set_text("lbl_b_meta", "Blur: 8 px   Refract: 0.42\nBevel: 20 px  Disp: 0.008");
+                        } else {
+                            high_prism = 1;
+                            set_glass_dispersion("card_prism", 0.028);
+                            set_text("lbl_b_meta", "Blur: 8 px   Refract: 0.42\nBevel: 20 px  Disp: 0.028");
+                        }
+                    }
+                }
+            }
+
+            // Card C: Liquid Pill
+            panel(card_droplet) {
+                window-ob(690, 96);
+                size(306, 340);
+                corner-radius(32);
+                liquid;
+                blur-radius(10);
+                tint-color(#F8FAFC);
+                tint-opacity(0.11);
+                border-color(#FFFFFF);
+                border-width(1);
+                inner-highlight(0.58);
+                glass-refraction(0.38, 22);
+                glass-dispersion(0.022);
+                glass-specular(0.85);
+
+                label(lbl_c_title) {
+                    window-ob(22, 24);
+                    size(262, 30);
+                    name("Liquid Pill");
+                    font-size(20);
+                    text-color(#FFFFFF);
+                }
+
+                label(lbl_c_meta) {
+                    window-ob(22, 62);
+                    size(262, 58);
+                    name("Blur: 10 px  Refract: 0.38\nBevel: 22 px  Disp: 0.022");
+                    font-size(13);
+                    text-color(#F1F5F9);
+                }
+
+                button(btn_c_blur_minus) {
+                    window-ob(22, 276);
+                    size(124, 44);
+                    corner-radius(22);
+                    glass-preset("liquid");
+                    blur-radius(4);
+                    tint-opacity(0.09);
+                    glass-refraction(0.35, 14);
+                    glass-specular(0.90);
+                    name("- Blur");
+                    text-color(#FFFFFF);
+                    on_click {
+                        droplet_blur = droplet_blur - 2.0;
+                        if (droplet_blur < 0.0) { droplet_blur = 0.0; }
+                        set_glass_blur("card_droplet", droplet_blur);
+                    }
+                }
+
+                button(btn_c_blur_plus) {
+                    window-ob(160, 276);
+                    size(124, 44);
+                    corner-radius(22);
+                    glass-preset("liquid");
+                    blur-radius(4);
+                    tint-opacity(0.09);
+                    glass-refraction(0.35, 14);
+                    glass-specular(0.90);
+                    name("+ Blur");
+                    text-color(#FFFFFF);
+                    on_click {
+                        droplet_blur = droplet_blur + 2.0;
+                        if (droplet_blur > 24.0) { droplet_blur = 24.0; }
+                        set_glass_blur("card_droplet", droplet_blur);
+                    }
+                }
+            }
+
+            // Bottom dock
+            panel(dock_liquid) {
+                window-ob(130, 474);
+                size(760, 74);
+                center-x();
+                corner-radius(37);
+                glass-preset("liquid");
+                blur-radius(7);
+                tint-color(#F0F8FF);
+                tint-opacity(0.08);
+                border-color(#FFFFFF);
+                border-width(1);
+                inner-highlight(0.62);
+                glass-refraction(0.36, 18);
+                glass-dispersion(0.024);
+                glass-specular(0.95);
+
+                button(btn_dock_spec) {
+                    window-ob(26, 15);
+                    size(220, 44);
+                    corner-radius(22);
+                    glass-preset("liquid");
+                    blur-radius(5);
+                    tint-opacity(0.10);
+                    glass-refraction(0.40, 14);
+                    glass-dispersion(0.020);
+                    glass-specular(1.10);
+                    name("Toggle Specular");
+                    text-color(#FFFFFF);
+                    on_click {
+                        if (high_spec == 0) {
+                            high_spec = 1;
+                            set_glass_specular("dock_liquid", 1.45);
+                            set_glass_specular("card_crystal", 1.35);
+                        } else {
+                            high_spec = 0;
+                            set_glass_specular("dock_liquid", 0.95);
+                            set_glass_specular("card_crystal", 0.80);
+                        }
+                    }
+                }
+
+                label(lbl_dock_info) {
+                    window-ob(266, 15);
+                    size(228, 44);
+                    middle();
+                    name("Liquid Dock");
+                    font-size(16);
+                    text-color(#F8FAFC);
+                }
+
+                button(btn_dock_clear) {
+                    window-ob(514, 15);
+                    size(220, 44);
+                    corner-radius(22);
+                    glass-preset("liquid");
+                    blur-radius(2);
+                    tint-opacity(0.06);
+                    glass-refraction(0.44, 16);
+                    glass-dispersion(0.028);
+                    glass-specular(1.00);
+                    name("Reset Defaults");
+                    text-color(#FFFFFF);
+                    on_click {
+                        boosted_refract = 0;
+                        high_prism = 1;
+                        droplet_blur = 10.0;
+                        high_spec = 0;
+                        set_glass("card_crystal", "liquid", 6.0, "#F0F8FF", 0.07);
+                        set_glass_refraction("card_crystal", 0.32, 18.0);
+                        set_glass_dispersion("card_crystal", 0.018);
+                        set_glass_specular("card_crystal", 0.80);
+                        set_glass_dispersion("card_prism", 0.028);
+                        set_glass_blur("card_droplet", 10.0);
+                        set_glass_specular("dock_liquid", 0.95);
+                        set_text("lbl_a_meta", "Blur: 6 px   Refract: 0.32\nBevel: 18 px  Disp: 0.018");
+                        set_text("lbl_b_meta", "Blur: 8 px   Refract: 0.42\nBevel: 20 px  Disp: 0.028");
+                    }
+                }
+            }
+        }
+
+        every(16) {
+            orb_x = orb_x + orb_vx;
+            orb_y = orb_y + orb_vy;
+            if (orb_x > 730 || orb_x < 24) { orb_vx = -orb_vx; }
+            if (orb_y > 310 || orb_y < 40) { orb_vy = -orb_vy; }
+            set_pos("orb_magenta", orb_x, orb_y);
+
+            cyan_x = cyan_x + cyan_vx;
+            if (cyan_x > 710 || cyan_x < 30) { cyan_vx = -cyan_vx; }
+            set_pos("orb_cyan", cyan_x, 134);
+
+            em_y = em_y + em_vy;
+            if (em_y > 360 || em_y < 80) { em_vy = -em_vy; }
+            set_pos("orb_emerald", em_x, em_y);
+        }
+    }
+    return 0;
+}

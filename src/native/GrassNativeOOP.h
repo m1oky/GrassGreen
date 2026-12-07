@@ -13,6 +13,7 @@
 #include "native/GrassBackendTypes.h"
 #include "native/GrassIR.h"
 #include "native/GrassNativeMemory.h"
+#include "native/cpp_abi_bridge.hpp"
 
 namespace grass::native {
 
@@ -24,6 +25,7 @@ namespace grass::native {
         uint64_t size = 0;
         uint64_t alignment = 1;
         bool is_inherited = false;
+        grass::codegen::CppTypeQual cpp_qual;
     };
 
     // Represents a method in a class
@@ -39,14 +41,30 @@ namespace grass::native {
         int32_t vtable_index = -1;
         bool is_constructor = false;
         bool is_destructor = false;
+        bool is_inherited = false;
+        bool is_user_provided = true;
+        bool is_const = false;
+        bool is_extern_cpp = false;
+        bool is_export_cpp = false;
+        bool is_declaration_only = false;
+        std::string defining_class;
+        std::string cpp_mangled_name;
+        grass::codegen::CppTypeQual ret_qual;
+        std::vector<grass::codegen::CppTypeQual> param_quals;
     };
 
     // Represents the complete compiled layout and metadata of a struct or class
     struct OOPClassDef {
         std::string name;
+        std::string qualified_name;
         std::string base_name;
+        std::vector<std::string> base_classes;
+        std::vector<cppabi::ScopeEntry> scopes;
+        std::unordered_map<std::string, uint64_t> base_offsets;
         bool is_class = true;
         bool is_packed = false;
+        bool is_extern_cpp = false;
+        bool is_export_cpp = false;
         bool has_vtable = false;
         bool has_destructor = false;
         bool has_explicit_destructor = false;
@@ -62,6 +80,8 @@ namespace grass::native {
 
         std::vector<std::string> vtable_slots; // Function names placed in vtable order
         std::vector<std::string> vtable_method_names; // Base method names matching vtable slots
+        std::vector<grass::codegen::StaticVTableInfo> static_vtables;
+        std::vector<cppabi::ThunkDescriptor> thunks;
         ir::IRType* ir_struct_type = nullptr;
 
         const OOPField* find_field(const std::string& field_name) const;
@@ -102,9 +122,18 @@ namespace grass::native {
         // Begin definition of struct or class
         void begin_struct(const std::string& name, bool is_packed = false);
         void begin_class(const std::string& name, const std::string& base_class = "");
+        void begin_class(const std::string& name, const std::vector<std::string>& base_classes);
+        void set_current_class_linkage(const std::vector<cppabi::ScopeEntry>& scopes,
+                                       const std::string& qualified_name,
+                                       bool is_extern_cpp,
+                                       bool is_export_cpp);
+        void set_cpp_abi_target(cppabi::TargetAbi target);
+        grass::codegen::CppAbiBridge& abi_bridge() { return bridge_; }
+        const grass::codegen::CppAbiBridge& abi_bridge() const { return bridge_; }
 
         // Add field to current struct/class being declared
-        void add_field(const std::string& field_name, ir::IRType* field_type);
+        void add_field(const std::string& field_name, ir::IRType* field_type,
+                       const grass::codegen::CppTypeQual& qual = {});
 
         // Add method to current class
         void add_method(const std::string& method_name,
@@ -113,12 +142,16 @@ namespace grass::native {
                         const std::vector<std::string>& param_names = {},
                         bool is_virtual = false,
                         bool is_override = false,
-                        bool is_static = false);
+                        bool is_static = false,
+                        bool is_const = false,
+                        bool is_declaration_only = false,
+                        const grass::codegen::CppTypeQual& ret_qual = {},
+                        const std::vector<grass::codegen::CppTypeQual>& param_quals = {});
 
         // Add constructor / destructor
         void add_constructor(const std::vector<ir::IRType*>& param_types = {},
                              const std::vector<std::string>& param_names = {});
-        void add_destructor();
+        void add_destructor(bool is_virtual = false);
 
         // Finalize layout calculation (computes alignment, padding, offsets, vtable slots, and registers IRType)
         const OOPClassDef& finalize_class();
@@ -312,6 +345,7 @@ namespace grass::native {
 
         std::unordered_map<std::string, OOPClassDef> classes_;
         std::unordered_map<std::string, ModuleExport> registered_modules_;
+        grass::codegen::CppAbiBridge bridge_;
         std::unordered_set<std::string> imported_modules_;
 
         // Active class definition state
